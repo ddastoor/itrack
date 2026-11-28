@@ -14,6 +14,14 @@ from typing import Any, NoReturn, Sequence
 import uvicorn
 
 from itrack_core.api import create_app
+from itrack_core.discovery import (
+    TOP_LEVEL_HELP_TEXT,
+    ZERO_ARG_TEXT,
+    build_options_payload,
+    build_self_learn_payload,
+    render_options_manual,
+    render_self_learn_prompt,
+)
 from itrack_core.exporter import export_issues, import_issues_json
 from itrack_core.models import (
     FEATURES_CATALOG,
@@ -37,7 +45,7 @@ from itrack_core.server_ctl import (
     start_server,
     stop_server,
 )
-from itrack_core.storage import IssueStore, resolve_data_dir
+from itrack_core.storage import IssueStore, init_workspace, resolve_data_dir
 
 
 class _ITrackArgumentParser(argparse.ArgumentParser):
@@ -53,7 +61,7 @@ def _build_global_parent() -> _ITrackArgumentParser:
         "--data-dir",
         dest="data_dir",
         default=argparse.SUPPRESS,
-        help="Override backing data directory (default: ITRACK_DATA_DIR or ./.itrack_data).",
+        help="Override backing data directory (default: ITRACK_DATA_DIR or ./itrack-issues).",
     )
     parent.add_argument(
         "--json",
@@ -214,8 +222,17 @@ def build_parser() -> _ITrackArgumentParser:
         prog="itrack.py",
         description="iTrack — Unified CLI & Web UI Issue Tracker",
         parents=[global_parent],
+        add_help=False,
     )
+    parser.add_argument("-h", "--help", dest="top_help", action="store_true", help="Show discovery help and exit.")
     parser.add_argument("-V", "--version", action="store_true", help="Show version and exit.")
+    parser.add_argument("--options", action="store_true", help="Show exhaustive human CLI options manual and exit.")
+    parser.add_argument("--self-learn", action="store_true", help="Show AI agent self-learning training prompt and exit.")
+    parser.add_argument(
+        "--init",
+        action="store_true",
+        help="Initialize and verify an iTrack workspace directory (default: ./itrack-issues) and exit.",
+    )
 
     subparsers = parser.add_subparsers(dest="command", metavar="<subcommand>")
 
@@ -708,20 +725,93 @@ def _run_foreground_server(data_dir_arg: str | None, host: str, port: int, open_
 def run_cli(argv: Sequence[str] | None = None) -> int:
     """Execute CLI command and return POSIX exit code (0, 1, or 2)."""
     argv_list = list(sys.argv[1:] if argv is None else argv)
+    if len(argv_list) == 0:
+        sys.stdout.write(ZERO_ARG_TEXT + "\n")
+        return 0
+
     wants_json_hint = "--json" in argv_list
     parser = build_parser()
 
     try:
         args = parser.parse_args(argv_list)
+        has_options = bool(getattr(args, "options", False))
+        has_self_learn = bool(getattr(args, "self_learn", False))
+        has_init = bool(getattr(args, "init", False))
+        has_version = bool(getattr(args, "version", False))
+        has_top_help = bool(getattr(args, "top_help", False))
+        has_command = getattr(args, "command", None) is not None
+
+        if has_options and has_self_learn:
+            raise ValidationError("Cannot combine --options and --self-learn.")
+        if (has_options or has_self_learn) and has_command:
+            raise ValidationError("--options and --self-learn cannot be combined with a subcommand.")
+        if has_init and (has_options or has_self_learn):
+            raise ValidationError("Cannot combine --init with --options or --self-learn.")
+        if has_init and has_command:
+            raise ValidationError("--init cannot be combined with a subcommand.")
+        if has_init and (has_version or has_top_help):
+            raise ValidationError("--init cannot be combined with --version or --help.")
+
+        json_mode = bool(getattr(args, "json_output", False))
+
         if getattr(args, "version", False):
-            if getattr(args, "json_output", False):
+            if json_mode:
                 _print_json({"version": VERSION})
             else:
                 sys.stdout.write(f"itrack {VERSION}\n")
             return 0
 
-        json_mode = bool(getattr(args, "json_output", False))
+        if getattr(args, "options", False):
+            if json_mode:
+                _print_json(build_options_payload())
+            else:
+                sys.stdout.write(render_options_manual())
+            return 0
+
+        if getattr(args, "self_learn", False):
+            if json_mode:
+                _print_json(build_self_learn_payload())
+            else:
+                sys.stdout.write(render_self_learn_prompt())
+            return 0
+
+        if getattr(args, "top_help", False):
+            if getattr(args, "command", None) is None:
+                if json_mode:
+                    _print_json(
+                        {
+                            "ok": True,
+                            "step": "help",
+                            "version": VERSION,
+                            "human_command": "itrack.py --options",
+                            "agent_command": "itrack.py --self-learn",
+                            "message": TOP_LEVEL_HELP_TEXT,
+                        }
+                    )
+                else:
+                    sys.stdout.write(TOP_LEVEL_HELP_TEXT + "\n")
+                return 0
+            sub_tokens = [tok for tok in argv_list if tok not in ("-h", "--help")] + ["--help"]
+            parser.parse_args(sub_tokens)
+            return 0
+
         data_dir_arg = getattr(args, "data_dir", None)
+        if has_init:
+            res = init_workspace(data_dir_arg)
+            if json_mode:
+                _print_json(res)
+            else:
+                state_desc = (
+                    "already initialized and verified"
+                    if res["already_initialized"]
+                    else "initialized and verified"
+                )
+                sys.stdout.write(
+                    f"iTrack workspace {state_desc}: {res['data_dir']} "
+                    f"(workspace_id={res['workspace_id']}, marker={res['marker_file']}, db={res['db_path']})\n"
+                )
+            return 0
+
         raw_actor = getattr(args, "actor", None)
         env_actor = os.environ.get("ITRACK_USER")
         explicit_actor = (
@@ -732,9 +822,36 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
         actor = explicit_actor or "anonymous"
         handler = getattr(args, "_handler", None)
 
-        if handler in (None, "help"):
+        if handler is None:
             if json_mode:
-                _print_json({"version": VERSION, "features": FEATURES_CATALOG, "usage": parser.format_help()})
+                _print_json(
+                    {
+                        "ok": True,
+                        "step": "entry",
+                        "version": VERSION,
+                        "next_command": "itrack.py --help",
+                        "message": ZERO_ARG_TEXT,
+                    }
+                )
+            else:
+                sys.stdout.write(ZERO_ARG_TEXT + "\n")
+            return 0
+
+        if handler == "help":
+            if json_mode:
+                _print_json(
+                    {
+                        "version": VERSION,
+                        "features": FEATURES_CATALOG,
+                        "usage": parser.format_help(),
+                        "self_discovery": {
+                            "entry": "itrack.py",
+                            "help": "itrack.py --help",
+                            "options": "itrack.py --options",
+                            "self_learn": "itrack.py --self-learn",
+                        },
+                    }
+                )
             else:
                 sys.stdout.write(parser.format_help())
             return 0

@@ -40,7 +40,15 @@ from itrack_core.richtext import (
     sanitize_rich_html,
     validate_mandatory_rich_text,
 )
-from itrack_core.storage import IssueStore, resolve_data_dir
+from itrack_core.storage import (
+    DEFAULT_DATA_DIR_NAME,
+    PROVENANCE_MARKER_FILENAME,
+    IssueStore,
+    ensure_itrack_directory,
+    init_workspace,
+    resolve_data_dir,
+    verify_itrack_directory,
+)
 
 
 class TestModelsAndValidators:
@@ -123,7 +131,10 @@ class TestModelsAndValidators:
 
         monkeypatch.delenv("ITRACK_DATA_DIR", raising=False)
         default_dir = resolve_data_dir(None)
-        assert default_dir.name == ".itrack_data"
+        assert DEFAULT_DATA_DIR_NAME == "itrack-issues"
+        assert default_dir.name == "itrack-issues"
+        proj_dir = tmp_path / "proj_root"
+        assert resolve_data_dir(None, base_dir=proj_dir) == (proj_dir / "itrack-issues").resolve()
 
 
 class TestRichTextFormattingValidationAndSanitization:
@@ -566,6 +577,62 @@ class TestIssueStoreLifecycleSearchSortAndAudit:
         assert any("comment" in et and "add" in et for et in event_types)
         assert any("comment" in et and ("edit" in et or "update" in et) for et in event_types)
         assert any("comment" in et and ("delete" in et or "remove" in et) for et in event_types)
+
+    def test_workspace_init_provenance_idempotency_and_foreign_dir_rejection(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("ITRACK_DATA_DIR", raising=False)
+        proj = tmp_path / "workspace_proj"
+        proj.mkdir()
+
+        first = init_workspace(None, base_dir=proj)
+        ws_dir = proj / "itrack-issues"
+        assert first["ok"] is True
+        assert first["initialized"] is True
+        assert first["created"] is True
+        assert first["already_initialized"] is False
+        assert first["verified"] is True
+        assert first["provenance_source"] == "created"
+        assert Path(first["data_dir"]) == ws_dir.resolve()
+        assert (ws_dir / PROVENANCE_MARKER_FILENAME).is_file()
+        assert (ws_dir / "itrack.db").is_file()
+        assert (ws_dir / "assets").is_dir()
+
+        ver = verify_itrack_directory(ws_dir)
+        assert ver["valid_provenance"] is True
+        assert ver["provenance_source"] == "marker"
+
+        second = init_workspace(ws_dir)
+        assert second["created"] is False
+        assert second["already_initialized"] is True
+        assert second["provenance_source"] == "marker_and_db"
+        assert second["workspace_id"] == first["workspace_id"]
+        assert second["created_at"] == first["created_at"]
+
+        s = IssueStore(ws_dir)
+        try:
+            prov = s.provenance_info()
+            assert prov["app"] == "itrack"
+            assert prov["marker"] == "itrack-data-dir"
+            assert prov["workspace_id"] == first["workspace_id"]
+            assert prov["provenance_verified"] is True
+            meta = s.get_metadata_options()
+            assert meta["workspace"]["workspace_id"] == first["workspace_id"]
+        finally:
+            s.close()
+
+        # Non-empty foreign directory rejected without creating marker or DB
+        foreign = tmp_path / "foreign_notes"
+        foreign.mkdir()
+        (foreign / "notes.txt").write_text("do not overwrite", encoding="utf-8")
+        with pytest.raises(ConflictError) as exc_info:
+            init_workspace(foreign)
+        assert exc_info.value.code == "foreign_directory"
+        with pytest.raises(ConflictError):
+            ensure_itrack_directory(foreign)
+        with pytest.raises(ConflictError):
+            IssueStore(foreign)
+        assert [p.name for p in foreign.iterdir()] == ["notes.txt"]
 
 
 class TestExportAndImportPortability:

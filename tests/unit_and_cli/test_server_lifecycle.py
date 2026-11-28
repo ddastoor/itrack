@@ -181,15 +181,19 @@ class TestServerLifecycleUnitAndCLI:
         assert h_json["pid"] == os.getpid()
         assert h_json["version"] == itrack_core.VERSION
         assert Path(h_json["data_dir"]).resolve() == cli_runner.default_data_dir.resolve()
+        assert h_json["provenance_verified"] is True
+        assert isinstance(h_json["workspace_id"], str) and len(h_json["workspace_id"]) == 32
 
         feats_api = api_client.get("/api/features").json()
-        assert feats_api["total"] == 18
+        assert feats_api["total"] == 20
         slugs = {f["slug"] for f in feats_api["features"]}
         assert "background-server-management" in slugs
         assert "attachments" in slugs
+        assert "cli-self-discovery-ladder" in slugs
+        assert "workspace-init-provenance" in slugs
 
         feats_cli = cli_runner.run_json("features")
-        assert feats_cli["total"] == 18
+        assert feats_cli["total"] == 20
         assert any(f["slug"] == "background-server-management" for f in feats_cli["features"])
 
         feats_human = cli_runner.run_ok("features").stdout
@@ -319,10 +323,12 @@ class TestServerLifecycleUnitAndCLI:
                 assert h_data["pid"] == pid
                 assert h_data["version"] == itrack_core.VERSION
                 assert Path(h_data["data_dir"]).resolve() == data_dir.resolve()
+                assert h_data["provenance_verified"] is True
+                assert isinstance(h_data["workspace_id"], str) and len(h_data["workspace_id"]) == 32
 
                 feat_resp = client.get(f"{url}/api/features")
                 assert feat_resp.status_code == 200
-                assert feat_resp.json()["total"] == 18
+                assert feat_resp.json()["total"] == 20
 
                 ui_resp = client.get(f"{url}/")
                 assert ui_resp.status_code == 200
@@ -937,3 +943,58 @@ class TestServerLifecycleUnitAndCLI:
             ("127.0.0.1", 9102),
             ("127.0.0.1", 9103),
         ]
+
+    def test_foreign_directory_rejected_before_lock_and_stop_does_not_write_lock(
+        self, tmp_path: Path
+    ) -> None:
+        foreign = tmp_path / "foreign_project"
+        foreign.mkdir()
+        readme = foreign / "README.md"
+        readme.write_text("Foreign user folder\n", encoding="utf-8")
+
+        try:
+            with pytest.raises(ConflictError) as exc_start:
+                start_server(foreign, port=0)
+            assert exc_start.value.code == "foreign_directory"
+            assert exc_start.value.exit_code == 1
+            assert exc_start.value.status_code == 409
+
+            with pytest.raises(ConflictError) as exc_restart:
+                restart_server(foreign, port=0)
+            assert exc_restart.value.code == "foreign_directory"
+
+            runner = CLIRunner(foreign)
+            for cmd in (
+                ("server", "start", "--port", "0", "--json"),
+                ("start", "--port", "0", "--json"),
+                ("ui", "--background", "--port", "0", "--json"),
+            ):
+                res = runner.run(*cmd)
+                assert res.returncode == 1
+                err_payload = res.json()
+                assert err_payload["ok"] is False
+                assert err_payload["error"] == "foreign_directory"
+                assert err_payload["exit_code"] == 1
+                assert "Error:" in res.stderr
+
+            srv_proc = subprocess.run(
+                [PYTHON_BIN, "-B", str(REPO_ROOT / "itrack-server.py"), "--data-dir", str(foreign), "--port", "0"],
+                cwd=str(REPO_ROOT),
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            assert srv_proc.returncode == 1
+            assert "Error:" in srv_proc.stderr
+
+            # stop_server on foreign dir without server.pid / server.json must NOT create server.lock
+            stop_res = stop_server(foreign)
+            assert stop_res["status"] == "not_running"
+            stop_cli = runner.run_json("server", "stop")
+            assert stop_cli["status"] == "not_running"
+
+            # Verify zero files were written into foreign directory
+            assert [p.name for p in foreign.iterdir()] == ["README.md"]
+            assert readme.read_text(encoding="utf-8") == "Foreign user folder\n"
+        finally:
+            stop_server(foreign, force=True)

@@ -23,15 +23,46 @@ class TestCLISubcommandsValidationAndRichText:
         ver = cli_runner.run_ok("--version")
         assert ver.stdout.strip() != ""
 
+        zero = cli_runner.run_ok()
+        assert zero.stdout == "Run:\n    itrack.py --help\n"
+        assert "init" not in zero.stdout.lower() and "--init" not in zero.stdout
+
         hlp = cli_runner.run_ok("--help")
-        assert "create" in hlp.stdout and "list" in hlp.stdout
+        assert hlp.stdout == (
+            "Run\n"
+            "    - itrack.py --options      ;; if you are a human\n"
+            "    - itrack.py --self-learn   ;; if you are an agent.\n"
+        )
+        assert "init" not in hlp.stdout.lower() and "--init" not in hlp.stdout
+        assert cli_runner.run_ok("-h").stdout == hlp.stdout
+
+        sub_hlp = cli_runner.run_ok("create", "--help")
+        assert "create" in sub_hlp.stdout and "--summary" in sub_hlp.stdout
+
+        opts_txt = cli_runner.run_ok("--options").stdout
+        assert "create" in opts_txt and "list" in opts_txt and "itrack.py --init [--data-dir <PATH>] [--json]" in opts_txt
+        assert "itrack.py init" not in opts_txt
+
+        sl_txt = cli_runner.run_ok("--self-learn").stdout
+        assert "itrack.py --init" in sl_txt and "--json" in sl_txt
+        assert "itrack.py init" not in sl_txt
 
         feat_human = cli_runner.run_ok("features")
         assert "create" in feat_human.stdout.lower() and "comment" in feat_human.stdout.lower()
 
         feat_json = cli_runner.run_json("features")
         features_list = feat_json["features"] if isinstance(feat_json, dict) and "features" in feat_json else feat_json
-        assert isinstance(features_list, list) and len(features_list) >= 8
+        assert isinstance(features_list, list) and len(features_list) == 20
+        assert feat_json["total"] == 20
+        slugs = {f["slug"] for f in features_list}
+        assert "cli-self-discovery-ladder" in slugs
+        assert "workspace-init-provenance" in slugs
+        ws_feat = next(f for f in features_list if f["slug"] == "workspace-init-provenance")
+        assert ws_feat["cli_command"] == "itrack.py --init [--data-dir <PATH>] [--json]"
+
+        bad_init = cli_runner.run("init", "--json")
+        assert bad_init.returncode == 1
+        assert bad_init.json()["error"] == "usage_error"
 
         help_cmd_json = cli_runner.run_json("help")
         assert help_cmd_json is not None

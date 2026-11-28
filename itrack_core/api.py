@@ -70,11 +70,14 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
+        prov = store.provenance_info()
         return {
             "status": "ok",
             "data_dir": str(store.data_dir),
             "pid": os.getpid(),
             "version": VERSION,
+            "workspace_id": prov["workspace_id"],
+            "provenance_verified": True,
         }
 
     @app.get("/api/features")

@@ -447,4 +447,18 @@ FEATURES_CATALOG: list[dict[str, str]] = [
         "ui_location": "Create/Edit modals, Issue Detail -> Attachments section & Comments",
         "cli_command": "itrack.py attachment add|list|download|remove <N> ... | --attach / --remove-attachment",
     },
+    {
+        "slug": "cli-self-discovery-ladder",
+        "title": "CLI Self-Discovery Ladder (--options & --self-learn)",
+        "description": "Guides humans and AI agents from zero-argument invocation through --help to the exhaustive --options manual and --self-learn training prompt.",
+        "ui_location": "Top bar -> Features / Help button (features-view)",
+        "cli_command": "itrack.py | itrack.py --help | itrack.py --options [--json] | itrack.py --self-learn [--json]",
+    },
+    {
+        "slug": "workspace-init-provenance",
+        "title": "Workspace Initialization & Ownership Provenance",
+        "description": "Initializes itrack-issues with explicit .itrack-marker.json and SQLite provenance metadata while rejecting unrelated non-empty directories safely.",
+        "ui_location": "Features / Help modal workspace provenance header & /api/health",
+        "cli_command": "itrack.py --init [--data-dir <PATH>] [--json]",
+    },
 ]

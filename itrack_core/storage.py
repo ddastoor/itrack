@@ -9,6 +9,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Sequence
@@ -26,6 +27,7 @@ from itrack_core.models import (
     VALID_PRIORITIES,
     VALID_RELATIONSHIP_TYPES,
     VALID_STATUSES,
+    VERSION,
     ValidationError,
     normalize_filter_bound,
     normalize_label_list,
@@ -48,6 +50,47 @@ from itrack_core.richtext import (
 )
 
 DEFAULT_REPO_ROOT: Path = Path(__file__).resolve().parent.parent
+DEFAULT_DATA_DIR_NAME: str = "itrack-issues"
+PROVENANCE_MARKER_FILENAME: str = ".itrack-marker.json"
+PROVENANCE_APP_ID: str = "itrack"
+PROVENANCE_MARKER_TYPE: str = "itrack-data-dir"
+PROVENANCE_SCHEMA_VERSION: int = 1
+ITRACK_KNOWN_DATA_DIR_ENTRIES: frozenset[str] = frozenset(
+    {
+        PROVENANCE_MARKER_FILENAME,
+        "itrack.db",
+        "itrack.db-wal",
+        "itrack.db-shm",
+        "itrack.db-journal",
+        "assets",
+        "server.pid",
+        "server.json",
+        "server.log",
+        "server.lock",
+    }
+)
+ITRACK_RUNTIME_ONLY_ENTRIES: frozenset[str] = frozenset(
+    {"server.pid", "server.json", "server.log", "server.lock"}
+)
+
+_WORKSPACE_LOCKS_GUARD = threading.Lock()
+_WORKSPACE_LOCKS: dict[Path, threading.RLock] = {}
+
+
+def _get_workspace_lock(target: Path) -> threading.RLock:
+    """Return a per-workspace re-entrant lock keyed by resolved path."""
+    key = target.resolve()
+    with _WORKSPACE_LOCKS_GUARD:
+        lock = _WORKSPACE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _WORKSPACE_LOCKS[key] = lock
+        return lock
+
+
+def _is_sqlite_lock_error(exc: sqlite3.OperationalError) -> bool:
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
 
 _ASSET_ID_SAFE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _SAFE_EXT_RE = re.compile(r"^\.[a-z0-9]{1,10}$")
@@ -89,14 +132,332 @@ _MIME_BY_EXT: dict[str, str] = {
 }
 
 
-def resolve_data_dir(cli_data_dir: str | Path | None = None) -> Path:
-    """Resolve data directory in priority: explicit arg -> ITRACK_DATA_DIR -> <repo_root>/.itrack_data."""
+def resolve_data_dir(
+    cli_data_dir: str | Path | None = None,
+    *,
+    base_dir: str | Path | None = None,
+) -> Path:
+    """Resolve data directory in priority: explicit arg -> ITRACK_DATA_DIR -> <base_dir>/itrack-issues."""
     if cli_data_dir is not None and str(cli_data_dir).strip():
         return Path(cli_data_dir).expanduser().resolve()
     env_dir = os.environ.get("ITRACK_DATA_DIR", "").strip()
     if env_dir:
         return Path(env_dir).expanduser().resolve()
-    return (DEFAULT_REPO_ROOT / ".itrack_data").resolve()
+    root = Path(base_dir).expanduser().resolve() if base_dir is not None else Path.cwd().resolve()
+    return (root / DEFAULT_DATA_DIR_NAME).resolve()
+
+
+def _validate_marker_file(marker_path: Path, target: Path) -> dict[str, Any]:
+    if not marker_path.is_file():
+        raise ConflictError(
+            f"Invalid iTrack provenance marker at '{marker_path}': expected a regular file.",
+            code="invalid_provenance",
+        )
+    try:
+        raw = marker_path.read_text(encoding="utf-8")
+        parsed = json.loads(raw)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ConflictError(
+            f"Corrupted iTrack provenance marker in '{target}': {exc}",
+            code="invalid_provenance",
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise ConflictError(
+            f"Invalid iTrack provenance marker in '{target}': expected JSON object.",
+            code="invalid_provenance",
+        )
+    schema_ver = parsed.get("schema_version")
+    workspace_id = parsed.get("workspace_id")
+    created_at = parsed.get("created_at")
+    if (
+        parsed.get("app") != PROVENANCE_APP_ID
+        or parsed.get("marker") != PROVENANCE_MARKER_TYPE
+        or isinstance(schema_ver, bool)
+        or not isinstance(schema_ver, int)
+        or schema_ver < 1
+        or not isinstance(workspace_id, str)
+        or not workspace_id.strip()
+        or not isinstance(created_at, str)
+        or not created_at.strip()
+    ):
+        raise ConflictError(
+            f"Invalid iTrack provenance metadata in '{marker_path}': directory is not a valid iTrack workspace.",
+            code="invalid_provenance",
+        )
+    return parsed
+
+
+def _inspect_sqlite_provenance(db_path: Path) -> dict[str, str] | None:
+    if not db_path.is_file():
+        return None
+    for attempt in range(10):
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=5000;")
+            tables = {
+                r["name"]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view');").fetchall()
+            }
+            if "itrack_meta" in tables:
+                meta_rows = {
+                    str(r["key"]): str(r["value"])
+                    for r in conn.execute("SELECT key, value FROM itrack_meta;").fetchall()
+                }
+                if meta_rows.get("app") == PROVENANCE_APP_ID:
+                    return meta_rows
+                return None
+            if {"counters", "issues", "issues_fts"}.issubset(tables):
+                row = conn.execute("SELECT 1 FROM counters WHERE name = 'issue_number';").fetchone()
+                if row is not None:
+                    return {}
+            return None
+        except sqlite3.OperationalError as exc:
+            if _is_sqlite_lock_error(exc) and attempt < 9:
+                time.sleep(0.02)
+                continue
+            return None
+        except sqlite3.Error:
+            return None
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return None
+
+
+def verify_itrack_directory(
+    data_dir: str | Path | None = None,
+    *,
+    base_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Verify without mutating disk whether `data_dir` is safe/valid for iTrack."""
+    target = resolve_data_dir(data_dir, base_dir=base_dir)
+    if target.exists() and not target.is_dir():
+        raise ValidationError(
+            f"Data directory path '{target}' exists and is not a directory.",
+            code="invalid_data_dir",
+        )
+    if not target.exists():
+        return {
+            "exists": False,
+            "empty": True,
+            "valid_provenance": False,
+            "provenance_source": "absent",
+            "data_dir": str(target),
+            "marker": None,
+        }
+
+    tmp_prefix = f"{PROVENANCE_MARKER_FILENAME}.tmp."
+    entries = [p for p in target.iterdir() if not p.name.startswith(tmp_prefix)]
+    if not entries:
+        return {
+            "exists": True,
+            "empty": True,
+            "valid_provenance": False,
+            "provenance_source": "empty",
+            "data_dir": str(target),
+            "marker": None,
+        }
+
+    marker_path = target / PROVENANCE_MARKER_FILENAME
+    if marker_path.exists():
+        marker_dict = _validate_marker_file(marker_path, target)
+        db_path = target / "itrack.db"
+        if db_path.exists():
+            db_meta = _inspect_sqlite_provenance(db_path)
+            if db_meta is None:
+                for _ in range(10):
+                    time.sleep(0.02)
+                    db_meta = _inspect_sqlite_provenance(db_path)
+                    if db_meta is not None:
+                        break
+            if db_meta is None:
+                try:
+                    db_size = db_path.stat().st_size
+                except OSError:
+                    db_size = 1
+                if db_size > 0:
+                    raise ConflictError(
+                        f"Directory '{target}' contains an unrecognized or corrupted 'itrack.db' despite provenance marker.",
+                        code="invalid_provenance",
+                    )
+        return {
+            "exists": True,
+            "empty": False,
+            "valid_provenance": True,
+            "provenance_source": "marker",
+            "data_dir": str(target),
+            "marker": marker_dict,
+        }
+
+    names = {p.name for p in entries}
+    unknown = sorted(names - ITRACK_KNOWN_DATA_DIR_ENTRIES)
+    if unknown:
+        raise ConflictError(
+            f"Refusing to use non-empty foreign directory '{target}' lacking iTrack provenance "
+            f"(unexpected entries: {', '.join(unknown[:5])}).",
+            code="foreign_directory",
+        )
+
+    if "itrack.db" in names:
+        db_meta = _inspect_sqlite_provenance(target / "itrack.db")
+        if db_meta is None:
+            raise ConflictError(
+                f"Refusing to adopt '{target}': existing 'itrack.db' is not a recognized iTrack database.",
+                code="foreign_directory",
+            )
+        return {
+            "exists": True,
+            "empty": False,
+            "valid_provenance": True,
+            "provenance_source": "legacy_db",
+            "data_dir": str(target),
+            "marker": None,
+            "db_meta": db_meta,
+        }
+
+    if names.issubset(ITRACK_RUNTIME_ONLY_ENTRIES):
+        server_json = target / "server.json"
+        if server_json.is_file():
+            try:
+                parsed_meta = json.loads(server_json.read_text(encoding="utf-8"))
+                if isinstance(parsed_meta, dict) and not any(
+                    k in parsed_meta for k in ("pid", "data_dir", "host", "port")
+                ):
+                    raise ConflictError(
+                        f"Refusing to use foreign directory '{target}': 'server.json' does not belong to iTrack.",
+                        code="foreign_directory",
+                    )
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                pass
+        return {
+            "exists": True,
+            "empty": False,
+            "valid_provenance": True,
+            "provenance_source": "runtime_state",
+            "data_dir": str(target),
+            "marker": None,
+        }
+
+    raise ConflictError(
+        f"Refusing to use non-empty directory '{target}' without valid iTrack provenance.",
+        code="foreign_directory",
+    )
+
+
+def ensure_itrack_directory(
+    data_dir: str | Path | None = None,
+    *,
+    base_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Verify directory safety and atomically stamp `.itrack-marker.json` if missing."""
+    resolved_target = resolve_data_dir(data_dir, base_dir=base_dir)
+    with _get_workspace_lock(resolved_target):
+        check = verify_itrack_directory(resolved_target)
+        target = Path(check["data_dir"])
+        target.mkdir(parents=True, exist_ok=True)
+        marker_path = target / PROVENANCE_MARKER_FILENAME
+
+        if check["marker"] is not None:
+            return {
+                "created_marker": False,
+                "provenance_source": check["provenance_source"],
+                "marker": check["marker"],
+                "data_dir": str(target),
+            }
+
+        db_meta = check.get("db_meta") if isinstance(check.get("db_meta"), dict) else {}
+        marker_payload: dict[str, Any] = {
+            "app": PROVENANCE_APP_ID,
+            "marker": PROVENANCE_MARKER_TYPE,
+            "schema_version": PROVENANCE_SCHEMA_VERSION,
+            "app_version": VERSION,
+            "workspace_id": (db_meta.get("workspace_id") or "").strip() or uuid.uuid4().hex,
+            "created_at": (db_meta.get("created_at") or "").strip() or utc_now_iso(),
+            "created_by": "itrack",
+            "data_dir_name": target.name,
+        }
+        tmp_path = target / f"{PROVENANCE_MARKER_FILENAME}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+        created_marker = False
+        try:
+            with tmp_path.open("w", encoding="utf-8") as fh:
+                fh.write(json.dumps(marker_payload, indent=2) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            try:
+                os.link(tmp_path, marker_path)
+                created_marker = True
+            except FileExistsError:
+                recheck = verify_itrack_directory(target)
+                return {
+                    "created_marker": False,
+                    "provenance_source": recheck["provenance_source"],
+                    "marker": recheck["marker"],
+                    "data_dir": str(target),
+                }
+        finally:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        return {
+            "created_marker": created_marker,
+            "provenance_source": check["provenance_source"],
+            "marker": marker_payload,
+            "data_dir": str(target),
+        }
+
+
+def init_workspace(
+    data_dir: str | Path | None = None,
+    *,
+    base_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Initialize and verify an iTrack workspace directory with marker and SQLite metadata."""
+    target = resolve_data_dir(data_dir, base_dir=base_dir)
+    with _get_workspace_lock(target):
+        marker_existed = (target / PROVENANCE_MARKER_FILENAME).is_file()
+        db_existed = (target / "itrack.db").is_file()
+        prov = ensure_itrack_directory(target)
+        store = IssueStore(target)
+        try:
+            info = store.provenance_info()
+        finally:
+            store.close()
+
+    already_initialized = bool(marker_existed and db_existed)
+    created = not already_initialized
+    if already_initialized:
+        prov_source = "marker_and_db"
+    elif prov["provenance_source"] == "legacy_db":
+        prov_source = "migrated_legacy_db"
+    elif prov["provenance_source"] == "runtime_state":
+        prov_source = "migrated_runtime_state"
+    else:
+        prov_source = "created"
+
+    return {
+        "ok": True,
+        "initialized": True,
+        "created": created,
+        "already_initialized": already_initialized,
+        "verified": True,
+        "provenance_source": prov_source,
+        "data_dir": str(target),
+        "marker_file": str(target / PROVENANCE_MARKER_FILENAME),
+        "db_path": str(target / "itrack.db"),
+        "assets_dir": str(target / "assets"),
+        "app": info["app"],
+        "marker": info["marker"],
+        "schema_version": info["schema_version"],
+        "workspace_id": info["workspace_id"],
+        "created_at": info["created_at"],
+    }
 
 
 def _normalize_multi_filter(
@@ -208,19 +569,20 @@ class IssueStore:
 
     def __init__(self, data_dir: str | Path | None = None) -> None:
         self._data_dir = resolve_data_dir(data_dir)
-        self._data_dir.mkdir(parents=True, exist_ok=True)
         self._assets_dir = self._data_dir / "assets"
-        self._assets_dir.mkdir(parents=True, exist_ok=True)
         self._db_path = self._data_dir / "itrack.db"
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(
-            str(self._db_path),
-            check_same_thread=False,
-            isolation_level=None,
-            timeout=15.0,
-        )
-        self._conn.row_factory = sqlite3.Row
-        self._init_db()
+        with _get_workspace_lock(self._data_dir):
+            self._provenance = ensure_itrack_directory(self._data_dir)
+            self._assets_dir.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(
+                str(self._db_path),
+                check_same_thread=False,
+                isolation_level=None,
+                timeout=15.0,
+            )
+            self._conn.row_factory = sqlite3.Row
+            self._init_db()
 
     @property
     def data_dir(self) -> Path:
@@ -243,12 +605,28 @@ class IssueStore:
 
     def _init_db(self) -> None:
         with self._lock:
-            cur = self._conn.cursor()
-            cur.execute("PRAGMA journal_mode=WAL;")
-            cur.execute("PRAGMA foreign_keys=ON;")
-            cur.execute("PRAGMA busy_timeout=10000;")
-            cur.executescript(
+            for attempt in range(15):
+                try:
+                    self._init_db_once()
+                    return
+                except sqlite3.OperationalError as exc:
+                    if _is_sqlite_lock_error(exc) and attempt < 14:
+                        time.sleep(0.02)
+                        continue
+                    raise
+
+    def _init_db_once(self) -> None:
+        cur = self._conn.cursor()
+        cur.execute("PRAGMA busy_timeout=10000;")
+        cur.execute("PRAGMA journal_mode=WAL;")
+        cur.execute("PRAGMA foreign_keys=ON;")
+        cur.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS itrack_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS counters (
                     name TEXT PRIMARY KEY,
                     value INTEGER NOT NULL
@@ -364,26 +742,41 @@ class IssueStore:
                 CREATE INDEX IF NOT EXISTS idx_att_comment ON issue_attachments(comment_id, id);
                 CREATE INDEX IF NOT EXISTS idx_att_asset ON issue_attachments(asset_id);
                 """
+        )
+        fts_cols = {
+            r["name"] for r in cur.execute("PRAGMA table_info(issues_fts);").fetchall()
+        }
+        if "attachments_text" not in fts_cols:
+            cur.execute("DROP TABLE IF EXISTS issues_fts;")
+            cur.execute(
+                """
+                CREATE VIRTUAL TABLE issues_fts USING fts5(
+                    issue_number UNINDEXED,
+                    number_text,
+                    summary,
+                    description_text,
+                    comments_text,
+                    attachments_text
+                );
+                """
             )
-            fts_cols = {
-                r["name"] for r in cur.execute("PRAGMA table_info(issues_fts);").fetchall()
-            }
-            if "attachments_text" not in fts_cols:
-                cur.execute("DROP TABLE IF EXISTS issues_fts;")
-                cur.execute(
-                    """
-                    CREATE VIRTUAL TABLE issues_fts USING fts5(
-                        issue_number UNINDEXED,
-                        number_text,
-                        summary,
-                        description_text,
-                        comments_text,
-                        attachments_text
-                    );
-                    """
-                )
-                for row in cur.execute("SELECT number FROM issues ORDER BY number ASC;").fetchall():
-                    self._sync_fts(cur, int(row["number"]))
+            for row in cur.execute("SELECT number FROM issues ORDER BY number ASC;").fetchall():
+                self._sync_fts(cur, int(row["number"]))
+
+        marker = self._provenance.get("marker") or {}
+        meta_items = (
+            ("app", PROVENANCE_APP_ID),
+            ("marker", PROVENANCE_MARKER_TYPE),
+            ("schema_version", str(marker.get("schema_version", PROVENANCE_SCHEMA_VERSION))),
+            ("workspace_id", str(marker.get("workspace_id") or "")),
+            ("created_at", str(marker.get("created_at") or utc_now_iso())),
+            ("app_version", VERSION),
+        )
+        for k, v in meta_items:
+            cur.execute(
+                "INSERT OR IGNORE INTO itrack_meta (key, value) VALUES (?, ?);",
+                (k, v),
+            )
 
     def _begin_immediate(self) -> sqlite3.Cursor:
         cur = self._conn.cursor()
@@ -2414,6 +2807,30 @@ class IssueStore:
             self._ensure_issue_exists(cur, num)
             return self._get_activity_cur(cur, num)
 
+    def provenance_info(self) -> dict[str, Any]:
+        """Return verified workspace provenance metadata from marker and SQLite itrack_meta."""
+        with self._lock:
+            rows = {
+                str(r["key"]): str(r["value"])
+                for r in self._conn.execute("SELECT key, value FROM itrack_meta;").fetchall()
+            }
+        marker = self._provenance.get("marker") or {}
+        schema_ver_raw = marker.get("schema_version", rows.get("schema_version", PROVENANCE_SCHEMA_VERSION))
+        try:
+            schema_version = int(schema_ver_raw)
+        except (TypeError, ValueError):
+            schema_version = PROVENANCE_SCHEMA_VERSION
+        return {
+            "app": str(marker.get("app") or rows.get("app") or PROVENANCE_APP_ID),
+            "marker": str(marker.get("marker") or rows.get("marker") or PROVENANCE_MARKER_TYPE),
+            "schema_version": schema_version,
+            "workspace_id": str(marker.get("workspace_id") or rows.get("workspace_id") or ""),
+            "created_at": str(marker.get("created_at") or rows.get("created_at") or ""),
+            "marker_file": str(self._data_dir / PROVENANCE_MARKER_FILENAME),
+            "data_dir": str(self._data_dir),
+            "provenance_verified": True,
+        }
+
     def get_metadata_options(self) -> dict[str, Any]:
         with self._lock:
             cur = self._conn.cursor()
@@ -2445,6 +2862,7 @@ class IssueStore:
             "milestones": milestones,
             "assignees": assignees,
             "reporters": reporters,
+            "workspace": self.provenance_info(),
         }
 
     # ------------------------------------------------------------------

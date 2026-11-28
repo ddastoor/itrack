@@ -21,7 +21,7 @@ from typing import Any
 import httpx
 
 from itrack_core.models import ConflictError, ServerError, ValidationError, utc_now_iso
-from itrack_core.storage import DEFAULT_REPO_ROOT, resolve_data_dir
+from itrack_core.storage import DEFAULT_REPO_ROOT, ensure_itrack_directory, resolve_data_dir
 
 SERVER_PID_FILENAME: str = "server.pid"
 SERVER_META_FILENAME: str = "server.json"
@@ -567,6 +567,7 @@ def start_server(
     _validate_timeout(health_poll_interval, "health_poll_interval")
     _resolve_server_script(server_script)
     paths = get_server_paths(data_dir)
+    ensure_itrack_directory(paths.data_dir)
     with _server_lock(paths.lock_file):
         return _start_server_unlocked(
             paths,
@@ -699,7 +700,7 @@ def stop_server(
     _validate_timeout(timeout, "timeout")
     _validate_timeout(poll_interval, "poll_interval")
     paths = get_server_paths(data_dir)
-    if not paths.data_dir.exists():
+    if not paths.data_dir.exists() or (not paths.pid_file.exists() and not paths.meta_file.exists()):
         return _build_not_running_stop_result(paths, stale_cleaned=False)
     with _server_lock(paths.lock_file):
         return _stop_server_unlocked(
@@ -730,6 +731,7 @@ def restart_server(
     _resolve_server_script(server_script)
 
     paths = get_server_paths(data_dir)
+    ensure_itrack_directory(paths.data_dir)
     with _server_lock(paths.lock_file):
         prev_meta, _ = _read_meta_file(paths.meta_file)
         prev_host = prev_meta.get("host") if isinstance(prev_meta, dict) else None

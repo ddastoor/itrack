@@ -37,7 +37,24 @@ from itrack_core.richtext import (
     sanitize_rich_html,
     validate_mandatory_rich_text,
 )
-from itrack_core.storage import DEFAULT_REPO_ROOT, IssueStore, resolve_data_dir
+from itrack_core.storage import (
+    DEFAULT_DATA_DIR_NAME,
+    DEFAULT_REPO_ROOT,
+    PROVENANCE_MARKER_FILENAME,
+    IssueStore,
+    ensure_itrack_directory,
+    init_workspace,
+    resolve_data_dir,
+    verify_itrack_directory,
+)
+from itrack_core.discovery import (
+    TOP_LEVEL_HELP_TEXT,
+    ZERO_ARG_TEXT,
+    build_options_payload,
+    build_self_learn_payload,
+    render_options_manual,
+    render_self_learn_prompt,
+)
 from itrack_core.exporter import export_issues, import_issues_json
 from itrack_core.api import create_app
 from itrack_core.cli import build_parser, run_cli
@@ -53,6 +70,7 @@ from itrack_core.server_ctl import (
 __all__ = [
     "ALLOWED_TAGS",
     "ConflictError",
+    "DEFAULT_DATA_DIR_NAME",
     "DEFAULT_ISSUE_TYPE",
     "DEFAULT_PRIORITY",
     "DEFAULT_REPO_ROOT",
@@ -63,10 +81,12 @@ __all__ = [
     "IssueStore",
     "NotFoundError",
     "PRIORITY_SORT_RANK",
+    "PROVENANCE_MARKER_FILENAME",
     "SORT_FIELD_ALIASES",
     "STATUS_SORT_RANK",
     "ServerError",
     "ServerPaths",
+    "TOP_LEVEL_HELP_TEXT",
     "VALID_ATTACHMENT_SCOPES",
     "VALID_EXPORT_FORMATS",
     "VALID_ISSUE_TYPES",
@@ -77,17 +97,24 @@ __all__ = [
     "VALID_STATUSES",
     "VERSION",
     "ValidationError",
+    "ZERO_ARG_TEXT",
+    "build_options_payload",
     "build_parser",
+    "build_self_learn_payload",
     "create_app",
+    "ensure_itrack_directory",
     "export_issues",
     "extract_visible_text_and_images",
     "get_server_paths",
     "get_server_status",
     "has_meaningful_rich_content",
     "import_issues_json",
+    "init_workspace",
     "markdown_or_html_to_safe_html",
     "parse_issue_number",
+    "render_options_manual",
     "render_rich_html_for_cli",
+    "render_self_learn_prompt",
     "resolve_data_dir",
     "restart_server",
     "run_cli",
@@ -98,4 +125,5 @@ __all__ = [
     "validate_iso_date",
     "validate_mandatory_rich_text",
     "validate_summary",
+    "verify_itrack_directory",
 ]

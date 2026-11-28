@@ -986,6 +986,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <h2>Supported iTrack Features &amp; CLI Parity Guide</h2>
           <button class="btn btn-sm" data-testid="btn-close-features">Close</button>
         </div>
+        <div data-testid="features-workspace-info" class="meta-grid" style="margin-bottom:12px;"></div>
         <div data-testid="features-list"></div>
       </div>
     </div>
@@ -2363,7 +2364,24 @@ _SPA_HTML = r"""<!DOCTYPE html>
 
   async function loadFeaturesView() {
     try {
-      const data = await apiFetch("/api/features");
+      const [data, health] = await Promise.all([
+        apiFetch("/api/features"),
+        apiFetch("/api/health").catch(() => null),
+      ]);
+      const wsInfo = byTestId("features-workspace-info");
+      if (wsInfo) {
+        if (health && health.data_dir) {
+          const verifiedLabel = health.provenance_verified ? "Verified (itrack)" : "Unverified";
+          wsInfo.innerHTML = `
+            <div><strong>Workspace Dir:</strong> <code class="mono">${esc(health.data_dir)}</code></div>
+            <div><strong>Workspace ID:</strong> <code class="mono">${esc(health.workspace_id || "unknown")}</code></div>
+            <div><strong>Provenance:</strong> <span class="badge">${esc(verifiedLabel)}</span></div>
+            <div><strong>CLI Discovery:</strong> <code class="mono">itrack.py --help</code> / <code class="mono">--options</code> / <code class="mono">--self-learn</code></div>
+          `;
+        } else {
+          wsInfo.innerHTML = "";
+        }
+      }
       const list = byTestId("features-list");
       list.innerHTML = "";
       for (const f of data.features || []) {
