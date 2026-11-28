@@ -183,12 +183,13 @@ class TestServerLifecycleUnitAndCLI:
         assert Path(h_json["data_dir"]).resolve() == cli_runner.default_data_dir.resolve()
 
         feats_api = api_client.get("/api/features").json()
-        assert feats_api["total"] == 17
+        assert feats_api["total"] == 18
         slugs = {f["slug"] for f in feats_api["features"]}
         assert "background-server-management" in slugs
+        assert "attachments" in slugs
 
         feats_cli = cli_runner.run_json("features")
-        assert feats_cli["total"] == 17
+        assert feats_cli["total"] == 18
         assert any(f["slug"] == "background-server-management" for f in feats_cli["features"])
 
         feats_human = cli_runner.run_ok("features").stdout
@@ -321,7 +322,7 @@ class TestServerLifecycleUnitAndCLI:
 
                 feat_resp = client.get(f"{url}/api/features")
                 assert feat_resp.status_code == 200
-                assert feat_resp.json()["total"] == 17
+                assert feat_resp.json()["total"] == 18
 
                 ui_resp = client.get(f"{url}/")
                 assert ui_resp.status_code == 200

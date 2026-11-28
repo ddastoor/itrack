@@ -17,6 +17,7 @@ from itrack_core.models import (
     ITrackError,
     VERSION,
     ValidationError,
+    parse_issue_number,
     validate_enum,
     VALID_EXPORT_FORMATS,
 )
@@ -226,6 +227,12 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         elif "due_date" in payload:
             due_date_arg = payload.get("due_date")
 
+        reporter_arg: Any = ...
+        if payload.get("clear_reporter"):
+            reporter_arg = None
+        elif "reporter" in payload:
+            reporter_arg = payload.get("reporter")
+
         issue_type_val = payload.get("issue_type")
         if issue_type_val is None and "type" in payload:
             issue_type_val = payload.get("type")
@@ -238,7 +245,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             priority=payload.get("priority"),
             issue_type=issue_type_val,
             assignee=assignee_arg,
-            reporter=payload.get("reporter"),
+            reporter=reporter_arg,
             milestone=milestone_arg,
             due_date=due_date_arg,
             set_labels=payload.get("set_labels"),
@@ -323,6 +330,71 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
     async def delete_comment_endpoint(number: str, comment_id: str) -> dict[str, Any]:
         return store.delete_comment(number, comment_id)
 
+    @app.get("/api/issues/{number}/attachments")
+    async def list_attachments_endpoint(
+        number: str,
+        comment_id: str | None = Query(None),
+    ) -> dict[str, Any]:
+        num = parse_issue_number(number)
+        cid_arg = comment_id if (comment_id is not None and comment_id.strip() != "") else None
+        return {
+            "issue_number": num,
+            "attachments": store.list_attachments(num, comment_id=cid_arg),
+        }
+
+    @app.post("/api/issues/{number}/attachments", status_code=201)
+    async def add_attachment_endpoint(
+        number: str,
+        file: UploadFile = File(...),
+        description: str = Form(""),
+        comment_id: str | None = Form(None),
+        actor: str | None = Form(None),
+    ) -> dict[str, Any]:
+        content = await file.read()
+        cid_arg = comment_id.strip() if (comment_id is not None and comment_id.strip() != "") else None
+        return store.add_attachment(
+            number,
+            content,
+            file.filename if file.filename is not None else "attachment.bin",
+            mime_type=file.content_type,
+            description=description,
+            comment_id=cid_arg,
+            actor=actor,
+        )
+
+    @app.get("/api/issues/{number}/attachments/{attachment_id}")
+    async def get_attachment_endpoint(number: str, attachment_id: str) -> dict[str, Any]:
+        _, meta = store.get_attachment(number, attachment_id)
+        return meta
+
+    @app.get("/api/issues/{number}/attachments/{attachment_id}/download")
+    async def download_attachment_endpoint(number: str, attachment_id: str) -> FileResponse:
+        file_path, meta = store.get_attachment(number, attachment_id)
+        safe_name = meta["filename"].replace('"', "'")
+        return FileResponse(
+            path=str(file_path),
+            media_type=meta["mime_type"],
+            headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+        )
+
+    @app.delete("/api/issues/{number}/attachments/{attachment_id}")
+    async def delete_attachment_endpoint(
+        number: str,
+        attachment_id: str,
+        request: Request,
+        actor: str | None = Query(None),
+        comment_id: str | None = Query(None),
+    ) -> dict[str, Any]:
+        payload = await _read_json_dict(request, allow_empty=True)
+        eff_actor = actor if actor is not None else payload.get("actor")
+        cid_arg = comment_id if (comment_id is not None and comment_id.strip() != "") else payload.get("comment_id")
+        return store.remove_attachment(
+            number,
+            attachment_id,
+            comment_id=cid_arg,
+            actor=eff_actor,
+        )
+
     @app.get("/api/issues/{number}/history")
     async def get_history_endpoint(number: str) -> dict[str, Any]:
         issue = store.get_issue(number)
@@ -340,14 +412,20 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             color=str(payload.get("color") or "#3b82f6"),
         )
 
-    @app.patch("/api/labels/{label_name}")
+    @app.patch("/api/labels/{label_name:path}")
     async def rename_label_endpoint(label_name: str, request: Request) -> dict[str, Any]:
         payload = await _read_json_dict(request)
-        new_name = str(payload.get("new_name") or label_name)
+        if "new_name" in payload:
+            raw_new = payload.get("new_name")
+            if raw_new is None:
+                raise ValidationError("Label name cannot be empty.")
+            new_name = str(raw_new)
+        else:
+            new_name = label_name
         color = payload.get("color")
         return store.rename_label(label_name, new_name, color=color, actor=payload.get("actor"))
 
-    @app.delete("/api/labels/{label_name}")
+    @app.delete("/api/labels/{label_name:path}")
     async def delete_label_endpoint(label_name: str) -> dict[str, Any]:
         return store.delete_label(label_name)
 
@@ -390,8 +468,9 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             "search": search if search is not None else q,
             "sort_by": sort_by,
             "sort_order": sort_order,
-            "archived_only": archived_only,
         }
+        if archived_only:
+            filter_kwargs["archived_only"] = True
         if include_archived is not None:
             filter_kwargs["include_archived"] = include_archived
 

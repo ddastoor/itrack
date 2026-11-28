@@ -591,9 +591,7 @@ class TestWebUIEndToEndAndCLIPariy:
         _set_rich_html_via_source(page, "create-desc", xss_desc)
         page.get_by_test_id("btn-create-submit").click()
         expect(page.get_by_test_id("create-issue-modal")).to_be_hidden()
-
-        if not page.get_by_test_id("issue-detail-view").is_visible():
-            page.get_by_test_id("issue-summary-1").click()
+        expect(page.get_by_test_id("issue-detail-view")).to_be_visible()
 
         desc_html = page.get_by_test_id("detail-description").inner_html()
         assert "<strong>safe formatting</strong>" in desc_html or "<b>safe formatting</b>" in desc_html

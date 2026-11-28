@@ -621,6 +621,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
                 <th>Labels</th>
                 <th>Assignee</th>
                 <th>Comments</th>
+                <th>Attachments</th>
                 <th>Updated</th>
               </tr>
             </thead>
@@ -716,6 +717,16 @@ _SPA_HTML = r"""<!DOCTYPE html>
           </div>
           <div class="form-grid">
             <div class="field-group">
+              <label>Status</label>
+              <select data-testid="edit-status-select">
+                <option value="open">open</option>
+                <option value="in_progress">in_progress</option>
+                <option value="blocked">blocked</option>
+                <option value="resolved">resolved</option>
+                <option value="closed">closed</option>
+              </select>
+            </div>
+            <div class="field-group">
               <label>Priority</label>
               <select data-testid="edit-priority-select">
                 <option value="low">low</option>
@@ -758,6 +769,11 @@ _SPA_HTML = r"""<!DOCTYPE html>
             <label>Rich-Text Description *</label>
             <div id="edit-desc-host"></div>
           </div>
+          <div class="field-group" style="margin-top:10px;">
+            <label>Issue Attachments</label>
+            <div data-testid="edit-attachments-list"></div>
+            <input type="file" multiple data-testid="edit-attachments-input" style="margin-top:6px;" />
+          </div>
           <div class="error-banner hidden" data-testid="edit-validation-error" style="margin-top:10px;"></div>
           <div style="display:flex; gap:8px; margin-top:12px;">
             <button class="btn btn-primary" data-testid="btn-edit-save">Save Changes</button>
@@ -767,6 +783,18 @@ _SPA_HTML = r"""<!DOCTYPE html>
 
         <h3 style="margin-top:18px;">Description</h3>
         <div class="rich-rendered" data-testid="detail-description" style="padding:10px; border:1px solid var(--border); border-radius:6px;"></div>
+
+        <section data-testid="issue-attachments-section" style="margin-top:20px;">
+          <h3>Attachments</h3>
+          <div data-testid="attachments-list"></div>
+          <div class="hidden" data-testid="attachments-empty" style="color:var(--muted); font-size:13px; padding:6px 0;">No attachments yet.</div>
+          <div style="display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; align-items:center;">
+            <input type="file" multiple data-testid="attachment-file-input" />
+            <input type="text" data-testid="attachment-description-input" placeholder="Description (optional)" style="width:200px;" />
+            <button type="button" class="btn btn-sm btn-primary" data-testid="btn-upload-attachment">Attach File</button>
+          </div>
+          <div class="error-banner hidden" data-testid="attachment-upload-error" style="margin-top:8px;"></div>
+        </section>
 
         <h3 style="margin-top:20px;">Relationships</h3>
         <div data-testid="relationships-list"></div>
@@ -791,6 +819,11 @@ _SPA_HTML = r"""<!DOCTYPE html>
             <input type="text" data-testid="comment-author-input" placeholder="anonymous" />
           </div>
           <div id="new-comment-host"></div>
+          <div class="field-group" style="margin-top:8px;">
+            <label>Comment Attachments</label>
+            <input type="file" multiple data-testid="comment-attachments-input" />
+            <div data-testid="comment-attachments-staged" style="margin-top:6px;"></div>
+          </div>
           <div class="error-banner hidden" data-testid="comment-validation-error" style="margin-top:8px;"></div>
           <div style="margin-top:10px;">
             <button class="btn btn-primary" data-testid="btn-add-comment">Post Comment</button>
@@ -880,6 +913,11 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <label>Rich-Text Description *</label>
           <div id="create-desc-host"></div>
         </div>
+        <div class="field-group" style="margin-top:10px;">
+          <label>Attachments</label>
+          <input type="file" multiple data-testid="create-attachments-input" />
+          <div data-testid="create-attachments-list" style="margin-top:6px;"></div>
+        </div>
         <div class="error-banner hidden" data-testid="create-validation-error" style="margin-top:10px;"></div>
         <div class="modal-footer">
           <button class="btn btn-primary" data-testid="btn-create-submit">Create Issue</button>
@@ -892,8 +930,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
       <div class="modal-card">
         <div class="modal-header">
           <h2>Labels Management</h2>
-          <button class="btn btn-sm" id="btn-close-labels-manager">Close</button>
+          <button class="btn btn-sm" id="btn-close-labels-manager" data-testid="btn-close-labels-manager">Close</button>
         </div>
+        <div class="error-banner hidden" data-testid="labels-error-banner"></div>
         <div style="display:flex; gap:8px; align-items:center; margin-bottom:14px; flex-wrap:wrap;">
           <input type="text" data-testid="label-create-name" placeholder="New label name" />
           <input type="color" data-testid="label-create-color" value="#3b82f6" />
@@ -908,8 +947,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
       <div class="modal-card">
         <div class="modal-header">
           <h2>Export &amp; Import Issues</h2>
-          <button class="btn btn-sm" id="btn-close-export-import">Close</button>
+          <button class="btn btn-sm" id="btn-close-export-import" data-testid="btn-close-export-import">Close</button>
         </div>
+        <div class="error-banner hidden" data-testid="export-error-banner"></div>
         <h3 style="margin-top:0;">Export</h3>
         <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:10px;">
           <select data-testid="export-scope-select">
@@ -992,6 +1032,10 @@ _SPA_HTML = r"""<!DOCTYPE html>
     currentIssue: null,
     editingCommentId: null,
     pendingDeleteAction: null,
+    stagedCreateAttachments: [],
+    stagedCommentAttachments: [],
+    editMarkedRemoveAttachmentIds: new Set(),
+    editCommentMarkedRemoveIds: new Set(),
   };
 
   const editors = {};
@@ -1025,6 +1069,100 @@ _SPA_HTML = r"""<!DOCTYPE html>
   function clearNotFoundError() {
     byTestId("issue-not-found-error").classList.add("hidden");
   }
+  function showModalError(testId, message) {
+    const el = byTestId(testId);
+    if (!el) return;
+    el.textContent = message;
+    el.classList.remove("hidden");
+  }
+  function clearModalError(testId) {
+    const el = byTestId(testId);
+    if (!el) return;
+    el.textContent = "";
+    el.classList.add("hidden");
+  }
+
+  function renderStagedAttachments(containerTestId, filesArray, removeTestIdPrefix, rowTestIdPrefix) {
+    const host = byTestId(containerTestId);
+    if (!host) return;
+    host.innerHTML = "";
+    filesArray.forEach((file, idx) => {
+      const row = document.createElement("div");
+      row.className = "rel-row";
+      row.setAttribute("data-testid", `${rowTestIdPrefix}-${idx}`);
+      row.innerHTML = `
+        <span><strong>${esc(file.name)}</strong> <span style="color:var(--muted); font-size:12px;">(${file.size} bytes)</span></span>
+        <button type="button" class="btn btn-sm btn-danger" data-testid="${removeTestIdPrefix}-${idx}">Remove</button>
+      `;
+      byTestId(`${removeTestIdPrefix}-${idx}`, row).addEventListener("click", () => {
+        filesArray.splice(idx, 1);
+        renderStagedAttachments(containerTestId, filesArray, removeTestIdPrefix, rowTestIdPrefix);
+      });
+      host.appendChild(row);
+    });
+  }
+
+  async function uploadIssueAttachment(issueNumber, file, description = "", commentId = null, actor = null) {
+    const fd = new FormData();
+    fd.append("file", file);
+    if (description) fd.append("description", description);
+    if (commentId !== null && commentId !== undefined) fd.append("comment_id", String(commentId));
+    if (actor) fd.append("actor", actor);
+    return apiFetch(`/api/issues/${encodeURIComponent(issueNumber)}/attachments`, {
+      method: "POST",
+      body: fd,
+    });
+  }
+
+  async function deleteIssueAttachment(issueNumber, attachmentId, commentId = null, actor = null) {
+    const params = new URLSearchParams();
+    if (commentId !== null && commentId !== undefined) params.set("comment_id", String(commentId));
+    if (actor) params.set("actor", actor);
+    const qsStr = params.toString() ? `?${params.toString()}` : "";
+    return apiFetch(`/api/issues/${encodeURIComponent(issueNumber)}/attachments/${encodeURIComponent(attachmentId)}${qsStr}`, {
+      method: "DELETE",
+    });
+  }
+
+  function resetDetailTransientState(clearComposer = true) {
+    byTestId("edit-issue-form").classList.add("hidden");
+    const editErr = byTestId("edit-validation-error");
+    editErr.textContent = "";
+    editErr.classList.add("hidden");
+    state.editMarkedRemoveAttachmentIds.clear();
+    const editAttInput = byTestId("edit-attachments-input");
+    if (editAttInput) editAttInput.value = "";
+    const editAttList = byTestId("edit-attachments-list");
+    if (editAttList) editAttList.innerHTML = "";
+
+    clearModalError("attachment-upload-error");
+    const attFileInput = byTestId("attachment-file-input");
+    if (attFileInput) attFileInput.value = "";
+    const attDescInput = byTestId("attachment-description-input");
+    if (attDescInput) attDescInput.value = "";
+
+    byTestId("detail-add-label-input").value = "";
+    byTestId("relationship-target-input").value = "";
+    state.editingCommentId = null;
+    state.editCommentMarkedRemoveIds.clear();
+
+    if (clearComposer) {
+      byTestId("comment-author-input").value = "";
+      if (editors["new-comment"]) editors["new-comment"].clear();
+      const cmtErr = byTestId("comment-validation-error");
+      cmtErr.textContent = "";
+      cmtErr.classList.add("hidden");
+      state.stagedCommentAttachments = [];
+      const cmtAttInput = byTestId("comment-attachments-input");
+      if (cmtAttInput) cmtAttInput.value = "";
+      renderStagedAttachments(
+        "comment-attachments-staged",
+        state.stagedCommentAttachments,
+        "btn-remove-comment-staged-attachment",
+        "comment-staged-attachment"
+      );
+    }
+  }
 
   async function apiFetch(url, options = {}) {
     const resp = await fetch(url, options);
@@ -1055,6 +1193,11 @@ _SPA_HTML = r"""<!DOCTYPE html>
     "h1", "h2", "h3", "h4", "h5", "h6",
     "blockquote", "ul", "ol", "li",
     "a", "img",
+  ]);
+  const CANONICAL_RICH_TAG_MAP = { b: "strong", i: "em", strike: "s", del: "s" };
+  const WYSIWYG_BLOCK_TAGS = new Set([
+    "p", "div", "h1", "h2", "h3", "h4", "h5", "h6",
+    "blockquote", "ul", "ol", "pre", "hr",
   ]);
   const VOID_RICH_TAGS = new Set(["br", "hr", "img"]);
   const DROP_RICH_TAGS = new Set([
@@ -1095,15 +1238,16 @@ _SPA_HTML = r"""<!DOCTYPE html>
 
   function sanitizeClientNode(node) {
     if (node.nodeType === Node.TEXT_NODE) {
-      return esc(node.nodeValue || "");
+      return esc((node.nodeValue || "").replace(/\u200b/g, ""));
     }
     if (node.nodeType !== Node.ELEMENT_NODE) {
       return "";
     }
-    const tag = node.tagName.toLowerCase();
-    if (DROP_RICH_TAGS.has(tag)) {
+    const rawTag = node.tagName.toLowerCase();
+    if (DROP_RICH_TAGS.has(rawTag)) {
       return "";
     }
+    const tag = CANONICAL_RICH_TAG_MAP[rawTag] || rawTag;
     let childrenHtml = "";
     if (!VOID_RICH_TAGS.has(tag)) {
       for (const child of Array.from(node.childNodes)) {
@@ -1160,6 +1304,142 @@ _SPA_HTML = r"""<!DOCTYPE html>
     return out;
   }
 
+  function normalizeWysiwygHtml(rawHtml) {
+    const raw = String(rawHtml || "");
+    if (!raw || !raw.includes("<")) {
+      return raw;
+    }
+    const parsed = new DOMParser().parseFromString(raw, "text/html");
+    const body = parsed.body;
+
+    // Strip zero-width spaces emitted as inline-exit sentinels
+    const walker = parsed.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+    let textNode;
+    while ((textNode = walker.nextNode())) {
+      if (textNode.nodeValue && textNode.nodeValue.includes("\u200b")) {
+        textNode.nodeValue = textNode.nodeValue.replace(/\u200b/g, "");
+      }
+    }
+
+    // Strip trailing placeholder <br> inside block elements (e.g. <h1><br></h1> -> <h1></h1>)
+    for (const el of Array.from(body.querySelectorAll("p, h1, h2, h3, h4, h5, h6, li, blockquote, div"))) {
+      while (el.lastChild && el.lastChild.nodeType === Node.TEXT_NODE && el.lastChild.nodeValue === "") {
+        el.lastChild.remove();
+      }
+      const last = el.lastChild;
+      if (last && last.nodeType === Node.ELEMENT_NODE && last.tagName.toLowerCase() === "br") {
+        last.remove();
+      }
+    }
+
+    const isMeaningfulInlineNode = (n) =>
+      n.nodeType === Node.TEXT_NODE
+        ? (n.nodeValue || "").replace(/\u200b/g, "").trim() !== ""
+        : !(n.nodeType === Node.ELEMENT_NODE && n.tagName.toLowerCase() === "br");
+
+    // Convert attribute-less <div> wrappers to <p>, splitting around block children and dropping empty lines
+    for (const div of Array.from(body.querySelectorAll("div")).reverse()) {
+      if (div.attributes.length === 0) {
+        const hasBlockInDiv = Array.from(div.children).some((ch) =>
+          WYSIWYG_BLOCK_TAGS.has(ch.tagName.toLowerCase())
+        );
+        if (hasBlockInDiv) {
+          const replacementNodes = [];
+          let runBuf = [];
+          const flushRun = () => {
+            if (runBuf.length === 0) return;
+            if (runBuf.some(isMeaningfulInlineNode)) {
+              const p = parsed.createElement("p");
+              for (const n of runBuf) {
+                p.appendChild(n);
+              }
+              replacementNodes.push(p);
+            }
+            runBuf = [];
+          };
+          for (const ch of Array.from(div.childNodes)) {
+            if (
+              ch.nodeType === Node.ELEMENT_NODE &&
+              WYSIWYG_BLOCK_TAGS.has(ch.tagName.toLowerCase())
+            ) {
+              flushRun();
+              replacementNodes.push(ch);
+            } else {
+              runBuf.push(ch);
+            }
+          }
+          flushRun();
+          div.replaceWith(...replacementNodes);
+        } else {
+          const hasMeaningfulContent = Array.from(div.childNodes).some(isMeaningfulInlineNode);
+          if (!hasMeaningfulContent) {
+            div.remove();
+          } else {
+            const p = parsed.createElement("p");
+            while (div.firstChild) {
+              p.appendChild(div.firstChild);
+            }
+            div.replaceWith(p);
+          }
+        }
+      }
+    }
+
+    const hasBlockChild = Array.from(body.children).some((el) =>
+      WYSIWYG_BLOCK_TAGS.has(el.tagName.toLowerCase())
+    );
+    const hasTopImg = Array.from(body.children).some(
+      (el) => el.tagName.toLowerCase() === "img"
+    );
+
+    if (hasBlockChild || hasTopImg) {
+      const rebuilt = [];
+      let inlineBuf = [];
+      const flushInline = () => {
+        if (inlineBuf.length === 0) return;
+        const hasMeaningful = inlineBuf.some(isMeaningfulInlineNode);
+        if (hasMeaningful) {
+          const p = parsed.createElement("p");
+          for (const n of inlineBuf) {
+            p.appendChild(n);
+          }
+          rebuilt.push(p);
+        }
+        inlineBuf = [];
+      };
+      for (const child of Array.from(body.childNodes)) {
+        if (
+          child.nodeType === Node.ELEMENT_NODE &&
+          WYSIWYG_BLOCK_TAGS.has(child.tagName.toLowerCase())
+        ) {
+          flushInline();
+          rebuilt.push(child);
+        } else if (
+          child.nodeType === Node.ELEMENT_NODE &&
+          child.tagName.toLowerCase() === "img"
+        ) {
+          flushInline();
+          const p = parsed.createElement("p");
+          p.appendChild(child);
+          rebuilt.push(p);
+        } else {
+          inlineBuf.push(child);
+        }
+      }
+      flushInline();
+      body.innerHTML = "";
+      for (const n of rebuilt) {
+        body.appendChild(n);
+      }
+    }
+
+    let out = "";
+    for (const child of Array.from(body.childNodes)) {
+      out += sanitizeClientNode(child);
+    }
+    return out;
+  }
+
   function createRichEditor(prefix, initialHtml = "") {
     const wrapper = document.createElement("div");
     wrapper.className = "rt-container";
@@ -1205,21 +1485,80 @@ _SPA_HTML = r"""<!DOCTYPE html>
     const imagePopover = byTestId(`${prefix}-image-popover`, wrapper);
     let sourceMode = false;
     let lastSurface = "editor";
+    let savedRange = null;
 
     const safeInitial = sanitizeClientHtml(initialHtml || "");
     editorEl.innerHTML = safeInitial;
     htmlInput.value = safeInitial;
 
     function syncFromEditor() {
-      htmlInput.value = editorEl.innerHTML;
+      htmlInput.value = editorEl.innerHTML.replace(/\u200b/g, "");
       lastSurface = "editor";
     }
     function syncFromHtmlInput() {
       editorEl.innerHTML = sanitizeClientHtml(htmlInput.value);
       lastSurface = "html";
     }
+    function saveSelection() {
+      const sel = window.getSelection();
+      if (
+        sel &&
+        sel.rangeCount > 0 &&
+        editorEl.contains(sel.anchorNode) &&
+        editorEl.contains(sel.focusNode)
+      ) {
+        savedRange = sel.getRangeAt(0).cloneRange();
+      }
+    }
+    function hasActiveOrSavedRange() {
+      const liveSel = window.getSelection();
+      const hasLive = Boolean(
+        document.activeElement === editorEl &&
+        liveSel &&
+        liveSel.rangeCount > 0 &&
+        editorEl.contains(liveSel.anchorNode) &&
+        editorEl.contains(liveSel.focusNode)
+      );
+      const hasSaved = Boolean(
+        savedRange &&
+        editorEl.contains(savedRange.startContainer) &&
+        editorEl.contains(savedRange.endContainer)
+      );
+      return hasLive || hasSaved;
+    }
+    function focusEditorWithSavedSelection() {
+      const liveSel = window.getSelection();
+      const hasLive = Boolean(
+        document.activeElement === editorEl &&
+        liveSel &&
+        liveSel.rangeCount > 0 &&
+        editorEl.contains(liveSel.anchorNode) &&
+        editorEl.contains(liveSel.focusNode)
+      );
+      const rangeToRestore = hasLive
+        ? liveSel.getRangeAt(0).cloneRange()
+        : (savedRange &&
+           editorEl.contains(savedRange.startContainer) &&
+           editorEl.contains(savedRange.endContainer)
+            ? savedRange
+            : null);
+      editorEl.focus();
+      if (rangeToRestore) {
+        const sel = window.getSelection();
+        if (sel) {
+          sel.removeAllRanges();
+          sel.addRange(rangeToRestore);
+        }
+        savedRange = rangeToRestore.cloneRange();
+      }
+    }
 
-    editorEl.addEventListener("input", syncFromEditor);
+    editorEl.addEventListener("input", () => {
+      syncFromEditor();
+      saveSelection();
+    });
+    editorEl.addEventListener("keyup", saveSelection);
+    editorEl.addEventListener("mouseup", saveSelection);
     editorEl.addEventListener("paste", (e) => {
       if (e.clipboardData && e.clipboardData.types.includes("text/html")) {
         e.preventDefault();
@@ -1230,74 +1569,137 @@ _SPA_HTML = r"""<!DOCTYPE html>
     htmlInput.addEventListener("input", syncFromHtmlInput);
     htmlInput.addEventListener("change", syncFromHtmlInput);
 
-    function insertHtmlAtCaret(htmlStr) {
+    function insertHtmlAtCaret(htmlStr, exitInline = false) {
       const safeHtml = sanitizeClientHtml(htmlStr);
-      editorEl.focus();
-      const sel = window.getSelection();
-      if (sel && sel.rangeCount > 0 && editorEl.contains(sel.anchorNode)) {
-        const range = sel.getRangeAt(0);
-        range.deleteContents();
-        const frag = range.createContextualFragment(safeHtml);
-        const lastNode = frag.lastChild;
-        range.insertNode(frag);
-        if (lastNode) {
-          const newRange = document.createRange();
-          newRange.setStartAfter(lastNode);
-          newRange.collapse(true);
-          sel.removeAllRanges();
-          sel.addRange(newRange);
+      const hadRange = hasActiveOrSavedRange();
+      if (hadRange) {
+        focusEditorWithSavedSelection();
+        const sel = window.getSelection();
+        if (sel && sel.rangeCount > 0 && editorEl.contains(sel.anchorNode)) {
+          const range = sel.getRangeAt(0);
+          range.deleteContents();
+          const sc = range.startContainer;
+          if (
+            sc &&
+            sc !== editorEl &&
+            sc.nodeType === Node.ELEMENT_NODE &&
+            sc.childNodes.length === 1 &&
+            sc.firstChild.nodeType === Node.ELEMENT_NODE &&
+            sc.firstChild.tagName.toLowerCase() === "br"
+          ) {
+            sc.innerHTML = "";
+            range.setStart(sc, 0);
+            range.collapse(true);
+          }
+          const frag = range.createContextualFragment(safeHtml);
+          const lastNode = frag.lastChild;
+          range.insertNode(frag);
+          if (lastNode) {
+            const newRange = document.createRange();
+            if (exitInline && lastNode.parentNode) {
+              const zwsp = document.createTextNode("\u200b");
+              lastNode.parentNode.insertBefore(zwsp, lastNode.nextSibling);
+              newRange.setStart(zwsp, 1);
+            } else {
+              newRange.setStartAfter(lastNode);
+            }
+            newRange.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(newRange);
+            savedRange = newRange.cloneRange();
+          }
+        } else {
+          editorEl.insertAdjacentHTML("beforeend", safeHtml);
+          if (exitInline) {
+            const zwsp = document.createTextNode("\u200b");
+            editorEl.appendChild(zwsp);
+            const newRange = document.createRange();
+            newRange.setStart(zwsp, 1);
+            newRange.collapse(true);
+            const sel2 = window.getSelection();
+            if (sel2) {
+              sel2.removeAllRanges();
+              sel2.addRange(newRange);
+            }
+            savedRange = newRange.cloneRange();
+          }
         }
       } else {
         editorEl.insertAdjacentHTML("beforeend", safeHtml);
+        if (exitInline) {
+          const zwsp = document.createTextNode("\u200b");
+          editorEl.appendChild(zwsp);
+          const newRange = document.createRange();
+          newRange.setStart(zwsp, 1);
+          newRange.collapse(true);
+          editorEl.focus();
+          const sel2 = window.getSelection();
+          if (sel2) {
+            sel2.removeAllRanges();
+            sel2.addRange(newRange);
+          }
+          savedRange = newRange.cloneRange();
+        }
       }
       syncFromEditor();
     }
 
     function wrapOrInsertTag(tagName, placeholder) {
-      editorEl.focus();
+      const hadRange = hasActiveOrSavedRange();
+      if (hadRange) {
+        focusEditorWithSavedSelection();
+      }
       const sel = window.getSelection();
-      const selected = sel ? sel.toString() : "";
+      const selected = hadRange && sel && editorEl.contains(sel.anchorNode) ? sel.toString() : "";
       const inner = selected ? esc(selected) : placeholder;
-      insertHtmlAtCaret(`<${tagName}>${inner}</${tagName}>`);
+      insertHtmlAtCaret(`<${tagName}>${inner}</${tagName}>`, tagName === "code");
     }
 
     // Keep selection when clicking toolbar buttons
     qsa(".rt-toolbar button", wrapper).forEach((btn) => {
       btn.addEventListener("mousedown", (e) => e.preventDefault());
     });
+    byTestId(`${prefix}-heading-level`, wrapper).addEventListener("mousedown", saveSelection);
 
     byTestId(`${prefix}-btn-bold`, wrapper).addEventListener("click", () => {
-      editorEl.focus();
+      focusEditorWithSavedSelection();
       document.execCommand("bold", false, null);
       syncFromEditor();
+      saveSelection();
     });
     byTestId(`${prefix}-btn-italic`, wrapper).addEventListener("click", () => {
-      editorEl.focus();
+      focusEditorWithSavedSelection();
       document.execCommand("italic", false, null);
       syncFromEditor();
+      saveSelection();
     });
     byTestId(`${prefix}-btn-underline`, wrapper).addEventListener("click", () => {
-      editorEl.focus();
+      focusEditorWithSavedSelection();
       document.execCommand("underline", false, null);
       syncFromEditor();
+      saveSelection();
     });
     byTestId(`${prefix}-btn-strike`, wrapper).addEventListener("click", () => {
-      editorEl.focus();
+      focusEditorWithSavedSelection();
       document.execCommand("strikeThrough", false, null);
       syncFromEditor();
+      saveSelection();
     });
     byTestId(`${prefix}-btn-code`, wrapper).addEventListener("click", () => {
       wrapOrInsertTag("code", "code");
     });
     byTestId(`${prefix}-btn-codeblock`, wrapper).addEventListener("click", () => {
-      editorEl.focus();
+      const hadRange = hasActiveOrSavedRange();
+      if (hadRange) {
+        focusEditorWithSavedSelection();
+      }
       const sel = window.getSelection();
-      const selected = sel ? sel.toString() : "";
+      const selected = hadRange && sel && editorEl.contains(sel.anchorNode) ? sel.toString() : "";
       insertHtmlAtCaret(`<pre><code>${esc(selected || "code block")}</code></pre>`);
     });
     byTestId(`${prefix}-btn-heading`, wrapper).addEventListener("click", () => {
       const lvl = byTestId(`${prefix}-heading-level`, wrapper).value || "h2";
-      editorEl.focus();
+      focusEditorWithSavedSelection();
       const sel = window.getSelection();
       const selected = sel ? sel.toString().trim() : "";
       if (selected) {
@@ -1309,9 +1711,10 @@ _SPA_HTML = r"""<!DOCTYPE html>
         }
       }
       syncFromEditor();
+      saveSelection();
     });
     byTestId(`${prefix}-btn-quote`, wrapper).addEventListener("click", () => {
-      editorEl.focus();
+      focusEditorWithSavedSelection();
       const sel = window.getSelection();
       const selected = sel ? sel.toString().trim() : "";
       if (selected) {
@@ -1323,19 +1726,23 @@ _SPA_HTML = r"""<!DOCTYPE html>
         }
       }
       syncFromEditor();
+      saveSelection();
     });
     byTestId(`${prefix}-btn-ul`, wrapper).addEventListener("click", () => {
-      editorEl.focus();
+      focusEditorWithSavedSelection();
       document.execCommand("insertUnorderedList", false, null);
       syncFromEditor();
+      saveSelection();
     });
     byTestId(`${prefix}-btn-ol`, wrapper).addEventListener("click", () => {
-      editorEl.focus();
+      focusEditorWithSavedSelection();
       document.execCommand("insertOrderedList", false, null);
       syncFromEditor();
+      saveSelection();
     });
 
     byTestId(`${prefix}-btn-link`, wrapper).addEventListener("click", () => {
+      saveSelection();
       imagePopover.classList.add("hidden");
       linkPopover.classList.toggle("hidden");
     });
@@ -1343,13 +1750,14 @@ _SPA_HTML = r"""<!DOCTYPE html>
       const linkText = byTestId(`${prefix}-link-text`, wrapper).value.trim();
       const linkUrl = byTestId(`${prefix}-link-url`, wrapper).value.trim();
       if (!linkUrl) return;
-      insertHtmlAtCaret(`<a href="${esc(linkUrl)}" target="_blank">${esc(linkText || linkUrl)}</a>`);
+      insertHtmlAtCaret(`<a href="${esc(linkUrl)}">${esc(linkText || linkUrl)}</a>`, true);
       byTestId(`${prefix}-link-text`, wrapper).value = "";
       byTestId(`${prefix}-link-url`, wrapper).value = "";
       linkPopover.classList.add("hidden");
     });
 
     byTestId(`${prefix}-btn-image`, wrapper).addEventListener("click", () => {
+      saveSelection();
       linkPopover.classList.add("hidden");
       imagePopover.classList.toggle("hidden");
     });
@@ -1389,7 +1797,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
     byTestId(`${prefix}-btn-source`, wrapper).addEventListener("click", () => {
       sourceMode = !sourceMode;
       if (sourceMode) {
-        htmlInput.value = editorEl.innerHTML;
+        htmlInput.value = editorEl.innerHTML.replace(/\u200b/g, "");
         htmlInput.classList.remove("hidden");
         editorEl.classList.add("hidden");
       } else {
@@ -1407,6 +1815,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         const safeVal = sanitizeClientHtml(val || "");
         editorEl.innerHTML = safeVal;
         htmlInput.value = safeVal;
+        savedRange = null;
         lastSurface = "editor";
         sourceMode = false;
         htmlInput.classList.add("hidden");
@@ -1418,7 +1827,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         if (sourceMode || lastSurface === "html") {
           return htmlInput.value;
         }
-        return editorEl.innerHTML;
+        return normalizeWysiwygHtml(editorEl.innerHTML);
       },
       clear() {
         this.setValue("");
@@ -1459,7 +1868,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
     if (state.updated_from) params.set("updated_from", state.updated_from);
     if (state.updated_to) params.set("updated_to", state.updated_to);
     if (state.archived === "include") params.set("include_archived", "true");
-    if (state.archived === "only") params.set("archived_only", "true");
+    else if (state.archived === "only") params.set("archived_only", "true");
+    else params.set("include_archived", "false");
     return params;
   }
 
@@ -1502,7 +1912,11 @@ _SPA_HTML = r"""<!DOCTYPE html>
     const params = buildFilterQueryParams(true);
     try {
       const data = await apiFetch(`/api/issues?${params.toString()}`);
+      state.page = data.page;
       state.currentItems = data.items || [];
+      if (data.total === 0) {
+        state.selectedNumbers.clear();
+      }
       const tbody = qs("#issue-table-body");
       tbody.innerHTML = "";
       const emptyEl = byTestId("issue-list-empty");
@@ -1527,6 +1941,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
             <td data-testid="issue-labels-${item.number}">${labelsHtml}</td>
             <td data-testid="issue-assignee-${item.number}">${esc(item.assignee || "-")}</td>
             <td data-testid="issue-comments-count-${item.number}">${item.comment_count}</td>
+            <td data-testid="issue-attachments-count-${item.number}">${item.attachment_count ?? 0}</td>
             <td class="mono" data-testid="issue-updated-${item.number}">${esc(item.updated_at)}</td>
           `;
           byTestId(`issue-checkbox-${item.number}`, tr).addEventListener("change", (e) => {
@@ -1554,6 +1969,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
   }
 
   function showListView() {
+    resetDetailTransientState(true);
     qs("#detail-view").classList.add("hidden");
     qs("#list-view").classList.remove("hidden");
     state.currentIssue = null;
@@ -1563,7 +1979,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
   // ------------------------------------------------------------------
   // Issue Detail View
   // ------------------------------------------------------------------
-  async function openIssueDetail(issueNumberOrStr) {
+  async function openIssueDetail(issueNumberOrStr, opts = {}) {
     clearGlobalError();
     clearNotFoundError();
     const raw = String(issueNumberOrStr ?? "").trim();
@@ -1573,6 +1989,10 @@ _SPA_HTML = r"""<!DOCTYPE html>
     }
     try {
       const issue = await apiFetch(`/api/issues/${encodeURIComponent(raw)}`);
+      const isDifferentIssue = state.currentIssue !== null && state.currentIssue.number !== issue.number;
+      if (isDifferentIssue && !opts.preserveTransient) {
+        resetDetailTransientState(true);
+      }
       renderIssueDetail(issue);
       qs("#list-view").classList.add("hidden");
       qs("#detail-view").classList.remove("hidden");
@@ -1604,6 +2024,54 @@ _SPA_HTML = r"""<!DOCTYPE html>
     else archBadge.classList.add("hidden");
 
     byTestId("detail-description").innerHTML = sanitizeClientHtml(issue.description || "");
+
+    // Attachments
+    const attHost = byTestId("attachments-list");
+    const attEmpty = byTestId("attachments-empty");
+    attHost.innerHTML = "";
+    const issueAtts = issue.attachments || [];
+    if (issueAtts.length === 0) {
+      attEmpty.classList.remove("hidden");
+    } else {
+      attEmpty.classList.add("hidden");
+      for (const att of issueAtts) {
+        const row = document.createElement("div");
+        row.className = "rel-row";
+        row.setAttribute("data-testid", `attachment-item-${att.id}`);
+        const isImg = String(att.mime_type || "").startsWith("image/");
+        const previewHtml = isImg
+          ? `<img data-testid="attachment-preview-${att.id}" src="${esc(att.url)}" alt="${esc(att.filename)}" style="max-width:48px; max-height:48px; border-radius:4px; border:1px solid var(--border);" />`
+          : "";
+        const commentBadge = att.comment_id !== null && att.comment_id !== undefined
+          ? ` <span class="badge">Comment #${esc(att.comment_id)}</span>`
+          : "";
+        const descPart = att.description ? ` &bull; ${esc(att.description)}` : "";
+        row.innerHTML = `
+          <span style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+            ${previewHtml}
+            <span>
+              <strong data-testid="attachment-name-${att.id}">${esc(att.filename)}</strong>
+              <span data-testid="attachment-meta-${att.id}" style="font-size:12px; color:var(--muted); margin-left:6px;">
+                ${esc(att.size_bytes)} bytes &bull; ${esc(att.mime_type)}${descPart}${commentBadge}
+              </span>
+            </span>
+          </span>
+          <span style="display:flex; gap:6px; align-items:center;">
+            <a class="btn btn-sm" data-testid="btn-download-attachment-${att.id}" href="${esc(att.download_url)}" download="${esc(att.filename)}">Download</a>
+            <button type="button" class="btn btn-danger btn-sm" data-testid="btn-remove-attachment-${att.id}">Remove</button>
+          </span>
+        `;
+        byTestId(`btn-remove-attachment-${att.id}`, row).addEventListener("click", async () => {
+          try {
+            await deleteIssueAttachment(issue.number, att.id);
+            await openIssueDetail(issue.number);
+          } catch (err) {
+            showModalError("attachment-upload-error", err.message);
+          }
+        });
+        attHost.appendChild(row);
+      }
+    }
 
     // Labels
     const labelsHost = byTestId("detail-labels");
@@ -1663,6 +2131,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
       card.className = "comment-card";
       card.setAttribute("data-testid", `comment-item-${c.id}`);
       const isEditing = state.editingCommentId === c.id;
+      const cAtts = c.attachments || [];
       card.innerHTML = `
         <div class="comment-head">
           <div>
@@ -1676,8 +2145,13 @@ _SPA_HTML = r"""<!DOCTYPE html>
           </div>
         </div>
         <div class="rich-rendered ${isEditing ? "hidden" : ""}" data-testid="comment-body-${c.id}">${sanitizeClientHtml(c.body || "")}</div>
+        <div class="${isEditing ? "hidden" : ""}" data-testid="comment-attachments-${c.id}" style="margin-top:8px;"></div>
         <div class="edit-comment-box ${isEditing ? "" : "hidden"}" id="edit-comment-box-${c.id}">
           <div id="edit-comment-host-${c.id}"></div>
+          <div data-testid="edit-comment-attachments-list-${c.id}" style="margin-top:8px;"></div>
+          <div style="margin-top:6px;">
+            <input type="file" multiple data-testid="edit-comment-attachments-input-${c.id}" />
+          </div>
           <div class="error-banner hidden" data-testid="edit-comment-error-${c.id}" style="margin-top:8px;"></div>
           <div style="display:flex; gap:8px; margin-top:8px;">
             <button type="button" class="btn btn-primary btn-sm" data-testid="btn-save-comment-${c.id}">Save Comment</button>
@@ -1686,17 +2160,67 @@ _SPA_HTML = r"""<!DOCTYPE html>
         </div>
       `;
 
+      const cAttHost = byTestId(`comment-attachments-${c.id}`, card);
+      for (const att of cAtts) {
+        const aRow = document.createElement("div");
+        aRow.className = "rel-row";
+        aRow.setAttribute("data-testid", `comment-attachment-item-${att.id}`);
+        aRow.innerHTML = `
+          <span><strong>${esc(att.filename)}</strong> <span style="color:var(--muted); font-size:12px;">(${esc(att.size_bytes)} bytes &bull; ${esc(att.mime_type)})</span></span>
+          <span style="display:flex; gap:6px;">
+            <a class="btn btn-sm" data-testid="btn-download-comment-attachment-${att.id}" href="${esc(att.download_url)}" download="${esc(att.filename)}">Download</a>
+            <button type="button" class="btn btn-danger btn-sm" data-testid="btn-remove-comment-attachment-${att.id}">Remove</button>
+          </span>
+        `;
+        byTestId(`btn-remove-comment-attachment-${att.id}`, aRow).addEventListener("click", async () => {
+          try {
+            await deleteIssueAttachment(issue.number, att.id, c.id);
+            await openIssueDetail(issue.number);
+          } catch (err) {
+            showGlobalError(err.message);
+          }
+        });
+        cAttHost.appendChild(aRow);
+      }
+
       if (isEditing) {
         const host = qs(`#edit-comment-host-${c.id}`, card);
         const ed = createRichEditor(`edit-comment-${c.id}`, c.body || "");
         host.appendChild(ed.el);
+
+        const editCmtAttHost = byTestId(`edit-comment-attachments-list-${c.id}`, card);
+        const renderEditCmtAtts = () => {
+          editCmtAttHost.innerHTML = "";
+          for (const att of cAtts) {
+            const marked = state.editCommentMarkedRemoveIds.has(att.id);
+            const row = document.createElement("div");
+            row.className = "rel-row";
+            row.innerHTML = `
+              <span style="${marked ? "text-decoration:line-through; color:var(--muted);" : ""}">
+                <strong>${esc(att.filename)}</strong> (${esc(att.size_bytes)} bytes)${marked ? " [will remove]" : ""}
+              </span>
+              <button type="button" class="btn btn-sm ${marked ? "" : "btn-danger"}" data-testid="btn-edit-comment-remove-attachment-${att.id}">
+                ${marked ? "Undo" : "Remove"}
+              </button>
+            `;
+            byTestId(`btn-edit-comment-remove-attachment-${att.id}`, row).addEventListener("click", () => {
+              if (state.editCommentMarkedRemoveIds.has(att.id)) state.editCommentMarkedRemoveIds.delete(att.id);
+              else state.editCommentMarkedRemoveIds.add(att.id);
+              renderEditCmtAtts();
+            });
+            editCmtAttHost.appendChild(row);
+          }
+        };
+        renderEditCmtAtts();
       }
 
       byTestId(`btn-edit-comment-${c.id}`, card).addEventListener("click", () => {
+        state.editCommentMarkedRemoveIds.clear();
         state.editingCommentId = c.id;
         renderIssueDetail(state.currentIssue);
       });
       byTestId(`btn-cancel-comment-${c.id}`, card).addEventListener("click", () => {
+        state.editCommentMarkedRemoveIds.clear();
         state.editingCommentId = null;
         renderIssueDetail(state.currentIssue);
       });
@@ -1705,12 +2229,26 @@ _SPA_HTML = r"""<!DOCTYPE html>
         errBox.classList.add("hidden");
         const ed = editors[`edit-comment-${c.id}`];
         const bodyVal = ed ? ed.getValue() : "";
+        const editAttInput = byTestId(`edit-comment-attachments-input-${c.id}`, card);
+        const newFiles = Array.from((editAttInput && editAttInput.files) || []);
+        if (newFiles.some((f) => f.size === 0)) {
+          errBox.textContent = "Attachment file cannot be empty.";
+          errBox.classList.remove("hidden");
+          return;
+        }
         try {
           await apiFetch(`/api/issues/${issue.number}/comments/${c.id}`, {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ body: bodyVal }),
           });
+          for (const attId of Array.from(state.editCommentMarkedRemoveIds)) {
+            await deleteIssueAttachment(issue.number, attId, c.id);
+          }
+          for (const file of newFiles) {
+            await uploadIssueAttachment(issue.number, file, "", c.id);
+          }
+          state.editCommentMarkedRemoveIds.clear();
           state.editingCommentId = null;
           await openIssueDetail(issue.number);
         } catch (err) {
@@ -1751,7 +2289,23 @@ _SPA_HTML = r"""<!DOCTYPE html>
   // ------------------------------------------------------------------
   // Labels Manager, Export/Import, Features
   // ------------------------------------------------------------------
+  function syncLabelFilterOnMutation(oldName, newName) {
+    if (!state.label) return;
+    const tokens = state.label.split(",").map((s) => s.trim()).filter(Boolean);
+    const updated = [];
+    for (const tok of tokens) {
+      if (tok === oldName) {
+        if (newName) updated.push(newName);
+      } else {
+        updated.push(tok);
+      }
+    }
+    state.label = updated.join(", ");
+    byTestId("filter-label").value = state.label;
+  }
+
   async function loadLabelsManager() {
+    clearModalError("labels-error-banner");
     try {
       const data = await apiFetch("/api/labels");
       const list = qs("#labels-manager-list");
@@ -1772,6 +2326,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           </span>
         `;
         byTestId(`btn-label-rename-${lbl.name}`, row).addEventListener("click", async () => {
+          clearModalError("labels-error-banner");
           const newName = byTestId(`label-rename-input-${lbl.name}`, row).value.trim();
           try {
             await apiFetch(`/api/labels/${encodeURIComponent(lbl.name)}`, {
@@ -1779,27 +2334,30 @@ _SPA_HTML = r"""<!DOCTYPE html>
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ new_name: newName }),
             });
+            syncLabelFilterOnMutation(lbl.name, newName);
             await loadLabelsManager();
             if (!qs("#list-view").classList.contains("hidden")) loadIssues();
             if (state.currentIssue) openIssueDetail(state.currentIssue.number);
           } catch (err) {
-            showGlobalError(err.message);
+            showModalError("labels-error-banner", err.message);
           }
         });
         byTestId(`btn-label-delete-${lbl.name}`, row).addEventListener("click", async () => {
+          clearModalError("labels-error-banner");
           try {
             await apiFetch(`/api/labels/${encodeURIComponent(lbl.name)}`, { method: "DELETE" });
+            syncLabelFilterOnMutation(lbl.name, null);
             await loadLabelsManager();
             if (!qs("#list-view").classList.contains("hidden")) loadIssues();
             if (state.currentIssue) openIssueDetail(state.currentIssue.number);
           } catch (err) {
-            showGlobalError(err.message);
+            showModalError("labels-error-banner", err.message);
           }
         });
         list.appendChild(row);
       }
     } catch (err) {
-      showGlobalError(err.message);
+      showModalError("labels-error-banner", err.message);
     }
   }
 
@@ -1845,6 +2403,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
     byTestId("btn-back-to-list").addEventListener("click", showListView);
 
     byTestId("nav-labels").addEventListener("click", () => {
+      clearModalError("labels-error-banner");
+      qs("#labels-manager-list").innerHTML = "";
       byTestId("labels-manager").classList.remove("hidden");
       loadLabelsManager();
     });
@@ -1852,6 +2412,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
       byTestId("labels-manager").classList.add("hidden");
     });
     byTestId("btn-label-create").addEventListener("click", async () => {
+      clearModalError("labels-error-banner");
       const name = byTestId("label-create-name").value.trim();
       const color = byTestId("label-create-color").value;
       try {
@@ -1863,11 +2424,12 @@ _SPA_HTML = r"""<!DOCTYPE html>
         byTestId("label-create-name").value = "";
         await loadLabelsManager();
       } catch (err) {
-        showGlobalError(err.message);
+        showModalError("labels-error-banner", err.message);
       }
     });
 
     byTestId("nav-export-import").addEventListener("click", () => {
+      clearModalError("export-error-banner");
       byTestId("export-import-panel").classList.remove("hidden");
     });
     qs("#btn-close-export-import").addEventListener("click", () => {
@@ -1893,12 +2455,14 @@ _SPA_HTML = r"""<!DOCTYPE html>
     // Search & Filters & Sort
     byTestId("btn-search-submit").addEventListener("click", () => {
       state.page = 1;
+      state.selectedNumbers.clear();
       syncStateFromFilterInputs();
       loadIssues();
     });
     byTestId("search-input").addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
         state.page = 1;
+        state.selectedNumbers.clear();
         syncStateFromFilterInputs();
         loadIssues();
       }
@@ -1906,12 +2470,14 @@ _SPA_HTML = r"""<!DOCTYPE html>
     byTestId("btn-search-clear").addEventListener("click", () => {
       byTestId("search-input").value = "";
       state.page = 1;
+      state.selectedNumbers.clear();
       syncStateFromFilterInputs();
       loadIssues();
     });
 
     byTestId("btn-apply-filters").addEventListener("click", () => {
       state.page = 1;
+      state.selectedNumbers.clear();
       syncStateFromFilterInputs();
       loadIssues();
     });
@@ -1923,6 +2489,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
     ].forEach((id) => {
       byTestId(id).addEventListener("change", () => {
         state.page = 1;
+        if (!id.startsWith("sort-")) {
+          state.selectedNumbers.clear();
+        }
         syncStateFromFilterInputs();
         loadIssues();
       });
@@ -1946,6 +2515,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
       byTestId("sort-order-select").value = "asc";
       byTestId("pagination-per-page").value = "10";
       state.page = 1;
+      state.selectedNumbers.clear();
       syncStateFromFilterInputs();
       loadIssues();
     });
@@ -1963,12 +2533,14 @@ _SPA_HTML = r"""<!DOCTYPE html>
 
     // Bulk Selection & Operations
     byTestId("select-all-issues").addEventListener("change", (e) => {
-      if (e.target.checked) {
-        state.currentItems.forEach((it) => state.selectedNumbers.add(it.number));
-      } else {
-        state.currentItems.forEach((it) => state.selectedNumbers.delete(it.number));
-      }
-      loadIssues();
+      const checked = e.target.checked;
+      state.currentItems.forEach((it) => {
+        if (checked) state.selectedNumbers.add(it.number);
+        else state.selectedNumbers.delete(it.number);
+        const cb = byTestId(`issue-checkbox-${it.number}`);
+        if (cb) cb.checked = checked;
+      });
+      updateBulkBar();
     });
     byTestId("btn-bulk-apply").addEventListener("click", async () => {
       const nums = Array.from(state.selectedNumbers);
@@ -2019,6 +2591,17 @@ _SPA_HTML = r"""<!DOCTYPE html>
     });
 
     // Create Issue Modal
+    byTestId("create-attachments-input").addEventListener("change", (e) => {
+      const files = Array.from(e.target.files || []);
+      for (const f of files) state.stagedCreateAttachments.push(f);
+      e.target.value = "";
+      renderStagedAttachments(
+        "create-attachments-list",
+        state.stagedCreateAttachments,
+        "btn-remove-staged-attachment",
+        "create-staged-attachment"
+      );
+    });
     byTestId("btn-new-issue").addEventListener("click", () => {
       byTestId("create-summary-input").value = "";
       byTestId("create-status-select").value = "open";
@@ -2031,6 +2614,14 @@ _SPA_HTML = r"""<!DOCTYPE html>
       byTestId("create-due-date-input").value = "";
       byTestId("create-rel-target-input").value = "";
       editors["create-desc"].clear();
+      state.stagedCreateAttachments = [];
+      byTestId("create-attachments-input").value = "";
+      renderStagedAttachments(
+        "create-attachments-list",
+        state.stagedCreateAttachments,
+        "btn-remove-staged-attachment",
+        "create-staged-attachment"
+      );
       byTestId("create-validation-error").classList.add("hidden");
       byTestId("create-issue-modal").classList.remove("hidden");
     });
@@ -2040,6 +2631,11 @@ _SPA_HTML = r"""<!DOCTYPE html>
     byTestId("btn-create-submit").addEventListener("click", async () => {
       const errBox = byTestId("create-validation-error");
       errBox.classList.add("hidden");
+      if (state.stagedCreateAttachments.some((f) => f.size === 0)) {
+        errBox.textContent = "Attachment content cannot be empty.";
+        errBox.classList.remove("hidden");
+        return;
+      }
       const relTarget = byTestId("create-rel-target-input").value.trim();
       const rels = relTarget
         ? [{ relation_type: byTestId("create-rel-type-select").value, target_number: relTarget }]
@@ -2059,13 +2655,21 @@ _SPA_HTML = r"""<!DOCTYPE html>
         relationships: rels,
       };
       try {
-        const created = await apiFetch("/api/issues", {
+        let created = await apiFetch("/api/issues", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         });
+        if (state.stagedCreateAttachments.length > 0) {
+          for (const file of state.stagedCreateAttachments) {
+            await uploadIssueAttachment(created.number, file);
+          }
+          created = await apiFetch(`/api/issues/${created.number}`);
+        }
+        state.stagedCreateAttachments = [];
         byTestId("create-issue-modal").classList.add("hidden");
         await loadIssues();
+        resetDetailTransientState(true);
         renderIssueDetail(created);
         qs("#list-view").classList.add("hidden");
         qs("#detail-view").classList.remove("hidden");
@@ -2078,6 +2682,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
     // Detail Workflow & Edit Actions
     byTestId("detail-status-select").addEventListener("change", async () => {
       if (!state.currentIssue) return;
+      const prevStatus = state.currentIssue.status;
       try {
         const updated = await apiFetch(`/api/issues/${state.currentIssue.number}`, {
           method: "PATCH",
@@ -2086,6 +2691,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         });
         renderIssueDetail(updated);
       } catch (err) {
+        byTestId("detail-status-select").value = prevStatus;
         showGlobalError(err.message);
       }
     });
@@ -2111,6 +2717,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
       if (!state.currentIssue) return;
       try {
         const cloned = await apiFetch(`/api/issues/${state.currentIssue.number}/clone`, { method: "POST" });
+        resetDetailTransientState(true);
         renderIssueDetail(cloned);
       } catch (err) {
         showGlobalError(err.message);
@@ -2163,10 +2770,37 @@ _SPA_HTML = r"""<!DOCTYPE html>
     });
 
     // Inline Edit Form
+    function renderEditFormAttachments(iss) {
+      const host = byTestId("edit-attachments-list");
+      host.innerHTML = "";
+      const issueLevelAtts = (iss.attachments || []).filter((a) => a.comment_id === null || a.comment_id === undefined);
+      for (const att of issueLevelAtts) {
+        const marked = state.editMarkedRemoveAttachmentIds.has(att.id);
+        const row = document.createElement("div");
+        row.className = "rel-row";
+        row.setAttribute("data-testid", `edit-attachment-item-${att.id}`);
+        row.innerHTML = `
+          <span style="${marked ? "text-decoration:line-through; color:var(--muted);" : ""}">
+            <strong>${esc(att.filename)}</strong> (${esc(att.size_bytes)} bytes)${marked ? " [will remove]" : ""}
+          </span>
+          <button type="button" class="btn btn-sm ${marked ? "" : "btn-danger"}" data-testid="btn-edit-remove-attachment-${att.id}">
+            ${marked ? "Undo" : "Remove"}
+          </button>
+        `;
+        byTestId(`btn-edit-remove-attachment-${att.id}`, row).addEventListener("click", () => {
+          if (state.editMarkedRemoveAttachmentIds.has(att.id)) state.editMarkedRemoveAttachmentIds.delete(att.id);
+          else state.editMarkedRemoveAttachmentIds.add(att.id);
+          renderEditFormAttachments(iss);
+        });
+        host.appendChild(row);
+      }
+    }
+
     byTestId("btn-edit-issue").addEventListener("click", () => {
       if (!state.currentIssue) return;
       const iss = state.currentIssue;
       byTestId("edit-summary-input").value = iss.summary;
+      byTestId("edit-status-select").value = iss.status;
       byTestId("edit-priority-select").value = iss.priority;
       byTestId("edit-type-select").value = iss.issue_type;
       byTestId("edit-assignee-input").value = iss.assignee || "";
@@ -2175,39 +2809,91 @@ _SPA_HTML = r"""<!DOCTYPE html>
       byTestId("edit-due-date-input").value = iss.due_date || "";
       byTestId("edit-labels-input").value = (iss.labels || []).join(", ");
       editors["edit-desc"].setValue(iss.description || "");
+      state.editMarkedRemoveAttachmentIds.clear();
+      byTestId("edit-attachments-input").value = "";
+      renderEditFormAttachments(iss);
       byTestId("edit-validation-error").classList.add("hidden");
       byTestId("edit-issue-form").classList.remove("hidden");
     });
     byTestId("btn-edit-cancel").addEventListener("click", () => {
+      state.editMarkedRemoveAttachmentIds.clear();
+      byTestId("edit-attachments-input").value = "";
       byTestId("edit-issue-form").classList.add("hidden");
     });
     byTestId("btn-edit-save").addEventListener("click", async () => {
       if (!state.currentIssue) return;
       const errBox = byTestId("edit-validation-error");
       errBox.classList.add("hidden");
+      const editAttInput = byTestId("edit-attachments-input");
+      const newFiles = Array.from((editAttInput && editAttInput.files) || []);
+      if (newFiles.some((f) => f.size === 0)) {
+        errBox.textContent = "Attachment content cannot be empty.";
+        errBox.classList.remove("hidden");
+        return;
+      }
       const labelsRaw = byTestId("edit-labels-input").value.trim();
       const payload = {
         summary: byTestId("edit-summary-input").value,
         description: editors["edit-desc"].getValue(),
+        status: byTestId("edit-status-select").value,
         priority: byTestId("edit-priority-select").value,
         issue_type: byTestId("edit-type-select").value,
         assignee: byTestId("edit-assignee-input").value.trim() || null,
-        reporter: byTestId("edit-reporter-input").value.trim() || undefined,
+        reporter: byTestId("edit-reporter-input").value.trim() || null,
         milestone: byTestId("edit-milestone-input").value.trim() || null,
         due_date: byTestId("edit-due-date-input").value || null,
         set_labels: labelsRaw ? labelsRaw.split(",").map((s) => s.trim()).filter(Boolean) : [],
       };
       try {
-        const updated = await apiFetch(`/api/issues/${state.currentIssue.number}`, {
+        const num = state.currentIssue.number;
+        let updated = await apiFetch(`/api/issues/${num}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         });
+        for (const attId of Array.from(state.editMarkedRemoveAttachmentIds)) {
+          await deleteIssueAttachment(num, attId);
+        }
+        for (const file of newFiles) {
+          await uploadIssueAttachment(num, file);
+        }
+        if (state.editMarkedRemoveAttachmentIds.size > 0 || newFiles.length > 0) {
+          updated = await apiFetch(`/api/issues/${num}`);
+        }
+        state.editMarkedRemoveAttachmentIds.clear();
+        if (editAttInput) editAttInput.value = "";
         byTestId("edit-issue-form").classList.add("hidden");
         renderIssueDetail(updated);
       } catch (err) {
         errBox.textContent = err.message;
         errBox.classList.remove("hidden");
+      }
+    });
+
+    // Detail Attachments Upload
+    byTestId("btn-upload-attachment").addEventListener("click", async () => {
+      if (!state.currentIssue) return;
+      clearModalError("attachment-upload-error");
+      const input = byTestId("attachment-file-input");
+      const files = Array.from((input && input.files) || []);
+      if (files.length === 0) {
+        showModalError("attachment-upload-error", "Select one or more files to attach.");
+        return;
+      }
+      if (files.some((f) => f.size === 0)) {
+        showModalError("attachment-upload-error", "Attachment content cannot be empty.");
+        return;
+      }
+      const desc = byTestId("attachment-description-input").value.trim();
+      try {
+        for (const file of files) {
+          await uploadIssueAttachment(state.currentIssue.number, file, desc);
+        }
+        input.value = "";
+        byTestId("attachment-description-input").value = "";
+        await openIssueDetail(state.currentIssue.number);
+      } catch (err) {
+        showModalError("attachment-upload-error", err.message);
       }
     });
 
@@ -2229,19 +2915,45 @@ _SPA_HTML = r"""<!DOCTYPE html>
       }
     });
 
-    // Add Comment
+    // Add Comment & Comment Staged Attachments
+    byTestId("comment-attachments-input").addEventListener("change", (e) => {
+      const files = Array.from(e.target.files || []);
+      for (const f of files) state.stagedCommentAttachments.push(f);
+      e.target.value = "";
+      renderStagedAttachments(
+        "comment-attachments-staged",
+        state.stagedCommentAttachments,
+        "btn-remove-comment-staged-attachment",
+        "comment-staged-attachment"
+      );
+    });
     byTestId("btn-add-comment").addEventListener("click", async () => {
       if (!state.currentIssue) return;
       const errBox = byTestId("comment-validation-error");
       errBox.classList.add("hidden");
+      if (state.stagedCommentAttachments.some((f) => f.size === 0)) {
+        errBox.textContent = "Attachment content cannot be empty.";
+        errBox.classList.remove("hidden");
+        return;
+      }
       const author = byTestId("comment-author-input").value.trim() || undefined;
       const body = editors["new-comment"].getValue();
       try {
-        await apiFetch(`/api/issues/${state.currentIssue.number}/comments`, {
+        const createdComment = await apiFetch(`/api/issues/${state.currentIssue.number}/comments`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ body, author }),
         });
+        for (const file of state.stagedCommentAttachments) {
+          await uploadIssueAttachment(state.currentIssue.number, file, "", createdComment.id, author || null);
+        }
+        state.stagedCommentAttachments = [];
+        renderStagedAttachments(
+          "comment-attachments-staged",
+          state.stagedCommentAttachments,
+          "btn-remove-comment-staged-attachment",
+          "comment-staged-attachment"
+        );
         editors["new-comment"].clear();
         await openIssueDetail(state.currentIssue.number);
       } catch (err) {
@@ -2270,13 +2982,18 @@ _SPA_HTML = r"""<!DOCTYPE html>
 
     // Export & Import
     byTestId("btn-export-submit").addEventListener("click", async () => {
+      clearModalError("export-error-banner");
       const scope = byTestId("export-scope-select").value;
       const fmt = byTestId("export-format-select").value;
       const params = scope === "filtered" ? buildFilterQueryParams(false) : new URLSearchParams();
       params.set("format", fmt);
       if (scope === "single") {
         const issueNum = byTestId("export-issue-number-input").value.trim();
-        if (issueNum) params.set("issue", issueNum);
+        if (!issueNum) {
+          showModalError("export-error-banner", "Enter an issue number for single-issue export.");
+          return;
+        }
+        params.set("issue", issueNum);
       }
       try {
         const resp = await fetch(`/api/export?${params.toString()}`);
@@ -2298,7 +3015,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         a.remove();
         URL.revokeObjectURL(url);
       } catch (err) {
-        showGlobalError(err.message);
+        showModalError("export-error-banner", err.message);
       }
     });
 

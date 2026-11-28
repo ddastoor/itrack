@@ -21,6 +21,7 @@ from itrack_core.models import (
     INVERSE_RELATIONSHIP_MAP,
     NotFoundError,
     SORT_FIELD_ALIASES,
+    VALID_ATTACHMENT_SCOPES,
     VALID_ISSUE_TYPES,
     VALID_PRIORITIES,
     VALID_RELATIONSHIP_TYPES,
@@ -30,6 +31,7 @@ from itrack_core.models import (
     normalize_label_list,
     parse_issue_number,
     parse_positive_int,
+    sanitize_attachment_filename,
     utc_now_iso,
     validate_enum,
     validate_hex_color,
@@ -48,6 +50,7 @@ from itrack_core.richtext import (
 DEFAULT_REPO_ROOT: Path = Path(__file__).resolve().parent.parent
 
 _ASSET_ID_SAFE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE_EXT_RE = re.compile(r"^\.[a-z0-9]{1,10}$")
 _EXT_BY_MIME: dict[str, str] = {
     "image/png": ".png",
     "image/jpeg": ".jpg",
@@ -56,6 +59,14 @@ _EXT_BY_MIME: dict[str, str] = {
     "image/webp": ".webp",
     "image/bmp": ".bmp",
     "image/svg+xml": ".svg",
+    "application/pdf": ".pdf",
+    "application/json": ".json",
+    "application/zip": ".zip",
+    "application/gzip": ".gz",
+    "text/plain": ".txt",
+    "text/markdown": ".md",
+    "text/csv": ".csv",
+    "application/octet-stream": ".bin",
 }
 _MIME_BY_EXT: dict[str, str] = {
     ".png": "image/png",
@@ -65,6 +76,16 @@ _MIME_BY_EXT: dict[str, str] = {
     ".webp": "image/webp",
     ".bmp": "image/bmp",
     ".svg": "image/svg+xml",
+    ".pdf": "application/pdf",
+    ".json": "application/json",
+    ".zip": "application/zip",
+    ".gz": "application/gzip",
+    ".txt": "text/plain",
+    ".log": "text/plain",
+    ".md": "text/markdown",
+    ".csv": "text/csv",
+    ".yaml": "application/yaml",
+    ".yml": "application/yaml",
 }
 
 
@@ -107,9 +128,9 @@ def _detect_image_mime(content: bytes, filename: str, declared_mime: str | None)
     mime = (declared_mime or "").split(";")[0].strip().lower()
     if not mime or mime == "application/octet-stream":
         guessed, _ = mimetypes.guess_type(filename or "")
-        if guessed:
+        if guessed and guessed.lower().startswith("image/"):
             mime = guessed.lower()
-        elif ext in _MIME_BY_EXT:
+        elif ext in _MIME_BY_EXT and _MIME_BY_EXT[ext].startswith("image/"):
             mime = _MIME_BY_EXT[ext]
         elif content.startswith(b"\x89PNG\r\n\x1a\n"):
             mime = "image/png"
@@ -127,8 +148,51 @@ def _detect_image_mime(content: bytes, filename: str, declared_mime: str | None)
         raise ValidationError(
             f"Unsupported asset media type '{mime or 'unknown'}': only image files are allowed."
         )
-    safe_ext = ext if ext in _MIME_BY_EXT else _EXT_BY_MIME.get(mime, ".bin")
+    safe_ext = ext if (ext in _MIME_BY_EXT and _MIME_BY_EXT[ext].startswith("image/")) else _EXT_BY_MIME.get(mime, ".bin")
     return mime, safe_ext
+
+
+def _detect_attachment_mime(content: bytes, filename: str, declared_mime: str | None) -> tuple[str, str]:
+    ext = Path(filename or "").suffix.lower()
+    mime = (declared_mime or "").split(";")[0].strip().lower()
+    if not mime or mime == "application/octet-stream":
+        if ext in _MIME_BY_EXT:
+            mime = _MIME_BY_EXT[ext]
+        else:
+            guessed, _ = mimetypes.guess_type(filename or "")
+            if guessed:
+                mime = guessed.lower()
+        if not mime or mime == "application/octet-stream":
+            if content.startswith(b"\x89PNG\r\n\x1a\n"):
+                mime = "image/png"
+            elif content.startswith(b"\xff\xd8\xff"):
+                mime = "image/jpeg"
+            elif content.startswith((b"GIF87a", b"GIF89a")):
+                mime = "image/gif"
+            elif content.startswith(b"RIFF") and content[8:12] == b"WEBP":
+                mime = "image/webp"
+            elif content.startswith(b"BM"):
+                mime = "image/bmp"
+            elif b"<svg" in content[:512].lower():
+                mime = "image/svg+xml"
+            elif content.startswith(b"%PDF-"):
+                mime = "application/pdf"
+            elif content.startswith(b"PK\x03\x04"):
+                mime = "application/zip"
+            elif content.startswith(b"\x1f\x8b"):
+                mime = "application/gzip"
+    if not mime:
+        mime = "application/octet-stream"
+    if _SAFE_EXT_RE.match(ext):
+        safe_ext = ext
+    else:
+        guessed_ext = _EXT_BY_MIME.get(mime) or mimetypes.guess_extension(mime) or ".bin"
+        safe_ext = guessed_ext.lower() if _SAFE_EXT_RE.match(guessed_ext.lower()) else ".bin"
+    return mime, safe_ext
+
+
+def _escape_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _build_fts_query(query: str) -> str | None:
@@ -264,12 +328,27 @@ class IssueStore:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS issue_attachments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    issue_number INTEGER NOT NULL REFERENCES issues(number) ON DELETE CASCADE,
+                    comment_id INTEGER REFERENCES comments(id) ON DELETE CASCADE,
+                    asset_id TEXT NOT NULL REFERENCES assets(asset_id),
+                    filename TEXT NOT NULL,
+                    mime_type TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    uploaded_by TEXT NOT NULL DEFAULT 'anonymous',
+                    created_at TEXT NOT NULL
+                );
+
                 CREATE VIRTUAL TABLE IF NOT EXISTS issues_fts USING fts5(
                     issue_number UNINDEXED,
                     number_text,
                     summary,
                     description_text,
-                    comments_text
+                    comments_text,
+                    attachments_text
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_issues_status ON issues(status);
@@ -281,8 +360,30 @@ class IssueStore:
                 CREATE INDEX IF NOT EXISTS idx_activity_issue ON activity_log(issue_number, id);
                 CREATE INDEX IF NOT EXISTS idx_rel_source ON issue_relationships(source_number);
                 CREATE INDEX IF NOT EXISTS idx_rel_target ON issue_relationships(target_number);
+                CREATE INDEX IF NOT EXISTS idx_att_issue ON issue_attachments(issue_number, id);
+                CREATE INDEX IF NOT EXISTS idx_att_comment ON issue_attachments(comment_id, id);
+                CREATE INDEX IF NOT EXISTS idx_att_asset ON issue_attachments(asset_id);
                 """
             )
+            fts_cols = {
+                r["name"] for r in cur.execute("PRAGMA table_info(issues_fts);").fetchall()
+            }
+            if "attachments_text" not in fts_cols:
+                cur.execute("DROP TABLE IF EXISTS issues_fts;")
+                cur.execute(
+                    """
+                    CREATE VIRTUAL TABLE issues_fts USING fts5(
+                        issue_number UNINDEXED,
+                        number_text,
+                        summary,
+                        description_text,
+                        comments_text,
+                        attachments_text
+                    );
+                    """
+                )
+                for row in cur.execute("SELECT number FROM issues ORDER BY number ASC;").fetchall():
+                    self._sync_fts(cur, int(row["number"]))
 
     def _begin_immediate(self) -> sqlite3.Cursor:
         cur = self._conn.cursor()
@@ -340,24 +441,60 @@ class IssueStore:
 
     def _sync_fts(self, cur: sqlite3.Cursor, issue_number: int) -> None:
         issue = cur.execute(
-            "SELECT number, summary, description_text FROM issues WHERE number = ?;",
+            "SELECT number, summary, description_text, description_images_json FROM issues WHERE number = ?;",
             (issue_number,),
         ).fetchone()
         cur.execute("DELETE FROM issues_fts WHERE issue_number = ?;", (issue_number,))
         if issue is None:
             return
         comment_rows = cur.execute(
-            "SELECT body_text FROM comments WHERE issue_number = ? ORDER BY id ASC;",
+            "SELECT body_text, images_json FROM comments WHERE issue_number = ? ORDER BY id ASC;",
             (issue_number,),
         ).fetchall()
         comments_text = " ".join(r["body_text"] for r in comment_rows if r["body_text"])
+
+        att_parts: list[str] = []
+        att_rows = cur.execute(
+            "SELECT filename, description FROM issue_attachments WHERE issue_number = ? ORDER BY id ASC;",
+            (issue_number,),
+        ).fetchall()
+        for arow in att_rows:
+            if arow["filename"]:
+                att_parts.append(str(arow["filename"]))
+            if arow["description"]:
+                att_parts.append(str(arow["description"]))
+
+        inline_asset_ids: set[str] = set()
+        for img in json.loads(issue["description_images_json"] or "[]"):
+            if img.get("alt"):
+                att_parts.append(str(img["alt"]))
+            if img.get("asset_id"):
+                inline_asset_ids.add(str(img["asset_id"]))
+        for crow in comment_rows:
+            for img in json.loads(crow["images_json"] or "[]"):
+                if img.get("alt"):
+                    att_parts.append(str(img["alt"]))
+                if img.get("asset_id"):
+                    inline_asset_ids.add(str(img["asset_id"]))
+
+        if inline_asset_ids:
+            placeholders = ", ".join("?" for _ in inline_asset_ids)
+            asset_rows = cur.execute(
+                f"SELECT original_filename FROM assets WHERE asset_id IN ({placeholders});",
+                list(inline_asset_ids),
+            ).fetchall()
+            for ar in asset_rows:
+                if ar["original_filename"]:
+                    att_parts.append(str(ar["original_filename"]))
+
+        attachments_text = " ".join(part for part in att_parts if part)
         number_text = f"#{issue['number']} {issue['number']}"
         cur.execute(
             """
-            INSERT INTO issues_fts (issue_number, number_text, summary, description_text, comments_text)
-            VALUES (?, ?, ?, ?, ?);
+            INSERT INTO issues_fts (issue_number, number_text, summary, description_text, comments_text, attachments_text)
+            VALUES (?, ?, ?, ?, ?, ?);
             """,
-            (issue_number, number_text, issue["summary"], issue["description_text"], comments_text),
+            (issue_number, number_text, issue["summary"], issue["description_text"], comments_text, attachments_text),
         )
 
     def _collect_issue_asset_ids(self, cur: sqlite3.Cursor, issue_number: int) -> set[str]:
@@ -378,6 +515,13 @@ class IssueStore:
             for img in json.loads(crow["images_json"] or "[]"):
                 if img.get("asset_id"):
                     ids.add(str(img["asset_id"]))
+        arows = cur.execute(
+            "SELECT asset_id FROM issue_attachments WHERE issue_number = ?;",
+            (issue_number,),
+        ).fetchall()
+        for arow in arows:
+            if arow["asset_id"]:
+                ids.add(str(arow["asset_id"]))
         return ids
 
     def _cleanup_candidate_assets(self, cur: sqlite3.Cursor, candidate_ids: set[str]) -> list[Path]:
@@ -392,6 +536,9 @@ class IssueStore:
             for img in json.loads(row["images_json"] or "[]"):
                 if img.get("asset_id"):
                     still_referenced.add(str(img["asset_id"]))
+        for row in cur.execute("SELECT asset_id FROM issue_attachments;").fetchall():
+            if row["asset_id"]:
+                still_referenced.add(str(row["asset_id"]))
         to_delete = candidate_ids - still_referenced
         paths_to_unlink: list[Path] = []
         for aid in to_delete:
@@ -408,11 +555,56 @@ class IssueStore:
             except OSError:
                 pass
 
+    def _row_to_attachment(self, row: sqlite3.Row) -> dict[str, Any]:
+        att_id = int(row["id"])
+        issue_num = int(row["issue_number"])
+        cid = int(row["comment_id"]) if row["comment_id"] is not None else None
+        aid = row["asset_id"]
+        return {
+            "id": att_id,
+            "issue_number": issue_num,
+            "comment_id": cid,
+            "scope": "comment" if cid is not None else "issue",
+            "asset_id": aid,
+            "filename": row["filename"],
+            "mime_type": row["mime_type"],
+            "size_bytes": int(row["size_bytes"]),
+            "sha256": row["sha256"],
+            "description": row["description"],
+            "uploaded_by": row["uploaded_by"],
+            "url": f"/api/assets/{aid}",
+            "download_url": f"/api/issues/{issue_num}/attachments/{att_id}/download",
+            "created_at": row["created_at"],
+        }
+
+    def _list_attachments_cur(
+        self,
+        cur: sqlite3.Cursor,
+        issue_number: int,
+        *,
+        comment_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        if comment_id is not None:
+            rows = cur.execute(
+                "SELECT * FROM issue_attachments WHERE issue_number = ? AND comment_id = ? ORDER BY id ASC;",
+                (issue_number, comment_id),
+            ).fetchall()
+        else:
+            rows = cur.execute(
+                "SELECT * FROM issue_attachments WHERE issue_number = ? ORDER BY id ASC;",
+                (issue_number,),
+            ).fetchall()
+        return [self._row_to_attachment(r) for r in rows]
+
     def _row_to_issue_summary(self, cur: sqlite3.Cursor, row: sqlite3.Row) -> dict[str, Any]:
         num = int(row["number"])
         labels = self._get_issue_labels(cur, num)
         comment_count = cur.execute(
             "SELECT COUNT(*) AS cnt FROM comments WHERE issue_number = ?;",
+            (num,),
+        ).fetchone()["cnt"]
+        attachment_count = cur.execute(
+            "SELECT COUNT(*) AS cnt FROM issue_attachments WHERE issue_number = ?;",
             (num,),
         ).fetchone()["cnt"]
         return {
@@ -433,6 +625,7 @@ class IssueStore:
             "archived": bool(row["archived"]),
             "cloned_from": row["cloned_from"],
             "comment_count": int(comment_count),
+            "attachment_count": int(attachment_count),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
             "closed_at": row["closed_at"],
@@ -487,14 +680,29 @@ class IssueStore:
                 )
         return out
 
-    def _row_to_comment(self, row: sqlite3.Row) -> dict[str, Any]:
+    def _row_to_comment(
+        self,
+        row: sqlite3.Row,
+        *,
+        cur: sqlite3.Cursor | None = None,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        cid = int(row["id"])
+        issue_num = int(row["issue_number"])
+        att_list = attachments
+        if att_list is None:
+            if cur is not None:
+                att_list = self._list_attachments_cur(cur, issue_num, comment_id=cid)
+            else:
+                att_list = []
         return {
-            "id": int(row["id"]),
-            "issue_number": int(row["issue_number"]),
+            "id": cid,
+            "issue_number": issue_num,
             "author": row["author"],
             "body": row["body"],
             "body_text": row["body_text"],
             "images": json.loads(row["images_json"] or "[]"),
+            "attachments": att_list,
             "is_edited": bool(row["is_edited"]),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
@@ -505,7 +713,7 @@ class IssueStore:
             "SELECT * FROM comments WHERE issue_number = ? ORDER BY id ASC;",
             (number,),
         ).fetchall()
-        return [self._row_to_comment(r) for r in rows]
+        return [self._row_to_comment(r, cur=cur) for r in rows]
 
     def _get_activity_cur(self, cur: sqlite3.Cursor, number: int) -> list[dict[str, Any]]:
         rows = cur.execute(
@@ -529,12 +737,13 @@ class IssueStore:
         num = int(row["number"])
         detail = self._row_to_issue_summary(cur, row)
         detail["relationships"] = self._list_relationships_cur(cur, num)
+        detail["attachments"] = self._list_attachments_cur(cur, num)
         detail["comments"] = self._list_comments_cur(cur, num)
         detail["activity"] = self._get_activity_cur(cur, num)
         return detail
 
     # ------------------------------------------------------------------
-    # Assets
+    # Assets & First-Class Attachments
     # ------------------------------------------------------------------
     def save_asset(
         self,
@@ -542,11 +751,19 @@ class IssueStore:
         filename: str,
         mime_type: str | None = None,
         alt: str = "",
+        *,
+        allow_any_file: bool = False,
     ) -> dict[str, Any]:
         if not content:
-            raise ValidationError("Image asset content cannot be empty.")
-        clean_filename = Path(filename or "image.png").name or "image.png"
-        mime, safe_ext = _detect_image_mime(content, clean_filename, mime_type)
+            raise ValidationError(
+                "Attachment content cannot be empty." if allow_any_file else "Image asset content cannot be empty."
+            )
+        fallback_name = "attachment.bin" if allow_any_file else "image.png"
+        clean_filename = sanitize_attachment_filename(filename if filename else fallback_name)
+        if allow_any_file:
+            mime, safe_ext = _detect_attachment_mime(content, clean_filename, mime_type)
+        else:
+            mime, safe_ext = _detect_image_mime(content, clean_filename, mime_type)
         asset_id = f"{uuid.uuid4().hex}{safe_ext}"
         sha256 = hashlib.sha256(content).hexdigest()
         size_bytes = len(content)
@@ -577,6 +794,205 @@ class IssueStore:
             "size_bytes": size_bytes,
             "sha256": sha256,
             "alt": alt or "",
+        }
+
+    def delete_orphan_assets(self, asset_ids: Sequence[str]) -> None:
+        ids = {str(aid).strip() for aid in asset_ids if aid}
+        if not ids:
+            return
+        paths_to_unlink: list[Path] = []
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                paths_to_unlink = self._cleanup_candidate_assets(cur, ids)
+                cur.execute("COMMIT;")
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+        self._unlink_paths(paths_to_unlink)
+
+    def add_attachment(
+        self,
+        issue_number: int | str,
+        content: bytes,
+        filename: str,
+        *,
+        mime_type: str | None = None,
+        description: str = "",
+        comment_id: int | str | None = None,
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        num = parse_issue_number(issue_number)
+        clean_filename = sanitize_attachment_filename(filename)
+        if not content:
+            raise ValidationError("Attachment content cannot be empty.")
+        cid = parse_positive_int(comment_id, "comment_id") if comment_id is not None else None
+        actor_clean = (actor or "").strip() or "anonymous"
+        clean_desc = (description or "").strip()
+        mime, safe_ext = _detect_attachment_mime(content, clean_filename, mime_type)
+        sha256 = hashlib.sha256(content).hexdigest()
+        size_bytes = len(content)
+        asset_id = f"{uuid.uuid4().hex}{safe_ext}"
+        now = utc_now_iso()
+        dest = self._assets_dir / asset_id
+        written = False
+
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                self._ensure_issue_exists(cur, num)
+                if cid is not None:
+                    crow = cur.execute(
+                        "SELECT id FROM comments WHERE id = ? AND issue_number = ?;",
+                        (cid, num),
+                    ).fetchone()
+                    if crow is None:
+                        raise NotFoundError(f"Comment #{cid} on issue #{num} not found.")
+
+                dest.write_bytes(content)
+                written = True
+                cur.execute(
+                    """
+                    INSERT INTO assets (asset_id, original_filename, mime_type, size_bytes, sha256, alt, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (asset_id, clean_filename, mime, size_bytes, sha256, clean_desc, now),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO issue_attachments (
+                        issue_number, comment_id, asset_id, filename, mime_type,
+                        size_bytes, sha256, description, uploaded_by, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (num, cid, asset_id, clean_filename, mime, size_bytes, sha256, clean_desc, actor_clean, now),
+                )
+                att_id = int(cur.lastrowid)
+                cur.execute("UPDATE issues SET updated_at = ? WHERE number = ?;", (now, num))
+                summary_msg = (
+                    f"Attachment '{clean_filename}' added to comment #{cid}"
+                    if cid is not None
+                    else f"Attachment '{clean_filename}' added"
+                )
+                self._log_activity(
+                    cur,
+                    num,
+                    "attachment_added",
+                    actor_clean,
+                    summary_msg,
+                    [{"field": "attachment", "old": None, "new": clean_filename}],
+                    created_at=now,
+                )
+                self._sync_fts(cur, num)
+                row = cur.execute("SELECT * FROM issue_attachments WHERE id = ?;", (att_id,)).fetchone()
+                result = self._row_to_attachment(row)
+                cur.execute("COMMIT;")
+                return result
+            except Exception:
+                cur.execute("ROLLBACK;")
+                if written and dest.exists():
+                    try:
+                        dest.unlink()
+                    except OSError:
+                        pass
+                raise
+
+    def list_attachments(
+        self,
+        issue_number: int | str,
+        *,
+        comment_id: int | str | None = None,
+    ) -> list[dict[str, Any]]:
+        num = parse_issue_number(issue_number)
+        cid = parse_positive_int(comment_id, "comment_id") if comment_id is not None else None
+        with self._lock:
+            cur = self._conn.cursor()
+            self._ensure_issue_exists(cur, num)
+            if cid is not None:
+                crow = cur.execute(
+                    "SELECT id FROM comments WHERE id = ? AND issue_number = ?;",
+                    (cid, num),
+                ).fetchone()
+                if crow is None:
+                    raise NotFoundError(f"Comment #{cid} on issue #{num} not found.")
+            return self._list_attachments_cur(cur, num, comment_id=cid)
+
+    def get_attachment(self, issue_number: int | str, attachment_id: int | str) -> tuple[Path, dict[str, Any]]:
+        num = parse_issue_number(issue_number)
+        att_id = parse_positive_int(attachment_id, "attachment_id")
+        with self._lock:
+            cur = self._conn.cursor()
+            self._ensure_issue_exists(cur, num)
+            row = cur.execute(
+                "SELECT * FROM issue_attachments WHERE id = ? AND issue_number = ?;",
+                (att_id, num),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError(f"Attachment #{att_id} on issue #{num} not found.")
+            aid = row["asset_id"]
+            if not aid or not _ASSET_ID_SAFE_RE.match(aid):
+                raise NotFoundError(f"Attachment file for #{att_id} not found.")
+            file_path = self._assets_dir / aid
+            if not file_path.is_file():
+                raise NotFoundError(f"Attachment file for #{att_id} not found.")
+            return file_path, self._row_to_attachment(row)
+
+    def remove_attachment(
+        self,
+        issue_number: int | str,
+        attachment_id: int | str,
+        *,
+        comment_id: int | str | None = None,
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        num = parse_issue_number(issue_number)
+        att_id = parse_positive_int(attachment_id, "attachment_id")
+        cid = parse_positive_int(comment_id, "comment_id") if comment_id is not None else None
+        actor_clean = (actor or "").strip() or "anonymous"
+        now = utc_now_iso()
+        paths_to_unlink: list[Path] = []
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                self._ensure_issue_exists(cur, num)
+                if cid is not None:
+                    row = cur.execute(
+                        "SELECT * FROM issue_attachments WHERE id = ? AND issue_number = ? AND comment_id = ?;",
+                        (att_id, num, cid),
+                    ).fetchone()
+                else:
+                    row = cur.execute(
+                        "SELECT * FROM issue_attachments WHERE id = ? AND issue_number = ?;",
+                        (att_id, num),
+                    ).fetchone()
+                if row is None:
+                    raise NotFoundError(f"Attachment #{att_id} on issue #{num} not found.")
+                aid = row["asset_id"]
+                fname = row["filename"]
+                cur.execute("DELETE FROM issue_attachments WHERE id = ?;", (att_id,))
+                cur.execute("UPDATE issues SET updated_at = ? WHERE number = ?;", (now, num))
+                self._log_activity(
+                    cur,
+                    num,
+                    "attachment_removed",
+                    actor_clean,
+                    f"Attachment '{fname}' removed",
+                    [{"field": "attachment", "old": fname, "new": None}],
+                    created_at=now,
+                )
+                self._sync_fts(cur, num)
+                paths_to_unlink = self._cleanup_candidate_assets(cur, {aid})
+                cur.execute("COMMIT;")
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+        self._unlink_paths(paths_to_unlink)
+        return {
+            "deleted": True,
+            "id": att_id,
+            "issue_number": num,
+            "asset_id": aid,
+            "filename": fname,
         }
 
     def get_asset(self, asset_id: str) -> tuple[Path, dict[str, Any]]:
@@ -781,6 +1197,8 @@ class IssueStore:
             raise ValidationError("page must be an integer >= 1.")
         if isinstance(per_page, bool) or not isinstance(per_page, int) or per_page < 1 or per_page > 500:
             raise ValidationError("per_page must be an integer between 1 and 500.")
+        if include_archived and archived_only:
+            raise ValidationError("Cannot combine include_archived and archived_only.")
 
         statuses = _normalize_multi_filter(status, VALID_STATUSES, "status")
         priorities = _normalize_multi_filter(priority, VALID_PRIORITIES, "priority")
@@ -860,25 +1278,34 @@ class IssueStore:
                 )
                 params.append(fts_q)
 
-            # Fallback per-word substring match across number, summary, description_text, and comments
+            # Fallback per-word substring match across number, summary, description_text, comments, and attachments
             words = [w for w in clean_search.split() if w]
             if words:
                 word_ands: list[str] = []
                 for w in words:
-                    like_pat = f"%{w}%"
+                    like_pat = f"%{_escape_like(w)}%"
                     w_clean_num = w[1:] if w.startswith("#") else w
+                    att_clause = (
+                        "EXISTS (SELECT 1 FROM issue_attachments ia WHERE ia.issue_number = i.number "
+                        "AND (ia.filename LIKE ? ESCAPE '\\' OR ia.description LIKE ? ESCAPE '\\')) OR "
+                        "EXISTS (SELECT 1 FROM assets a WHERE (instr(i.description_images_json, a.asset_id) > 0 "
+                        "OR EXISTS (SELECT 1 FROM comments c2 WHERE c2.issue_number = i.number AND instr(c2.images_json, a.asset_id) > 0)) "
+                        "AND a.original_filename LIKE ? ESCAPE '\\')"
+                    )
                     if w_clean_num.isdigit():
                         word_ands.append(
-                            "(i.number = ? OR i.summary LIKE ? OR i.description_text LIKE ? OR "
-                            "EXISTS (SELECT 1 FROM comments c WHERE c.issue_number = i.number AND c.body_text LIKE ?))"
+                            f"(i.number = ? OR i.summary LIKE ? ESCAPE '\\' OR i.description_text LIKE ? ESCAPE '\\' OR "
+                            f"EXISTS (SELECT 1 FROM comments c WHERE c.issue_number = i.number AND c.body_text LIKE ? ESCAPE '\\') OR "
+                            f"{att_clause})"
                         )
-                        params.extend([int(w_clean_num), like_pat, like_pat, like_pat])
+                        params.extend([int(w_clean_num), like_pat, like_pat, like_pat, like_pat, like_pat, like_pat])
                     else:
                         word_ands.append(
-                            "(i.summary LIKE ? OR i.description_text LIKE ? OR "
-                            "EXISTS (SELECT 1 FROM comments c WHERE c.issue_number = i.number AND c.body_text LIKE ?))"
+                            f"(i.summary LIKE ? ESCAPE '\\' OR i.description_text LIKE ? ESCAPE '\\' OR "
+                            f"EXISTS (SELECT 1 FROM comments c WHERE c.issue_number = i.number AND c.body_text LIKE ? ESCAPE '\\') OR "
+                            f"{att_clause})"
                         )
-                        params.extend([like_pat, like_pat, like_pat])
+                        params.extend([like_pat, like_pat, like_pat, like_pat, like_pat, like_pat])
                 sub_clauses.append("(" + " AND ".join(word_ands) + ")")
 
             if sub_clauses:
@@ -915,6 +1342,7 @@ class IssueStore:
                 ).fetchone()["cnt"]
             )
             total_pages = max(1, (total + per_page - 1) // per_page)
+            page = min(page, total_pages)
             offset = (page - 1) * per_page
             rows = cur.execute(
                 f"SELECT i.* FROM issues i {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?;",
@@ -949,7 +1377,7 @@ class IssueStore:
         priority: str | None = None,
         issue_type: str | None = None,
         assignee: str | None = ...,
-        reporter: str | None = None,
+        reporter: str | None = ...,
         milestone: str | None = ...,
         due_date: str | None = ...,
         set_labels: Sequence[str] | None = None,
@@ -959,6 +1387,7 @@ class IssueStore:
     ) -> dict[str, Any]:
         num = parse_issue_number(number)
         actor_clean = (actor or "").strip() or "anonymous"
+        paths_to_unlink: list[Path] = []
 
         with self._lock:
             cur = self._begin_immediate()
@@ -967,6 +1396,7 @@ class IssueStore:
                 now = utc_now_iso()
                 changes: list[dict[str, Any]] = []
                 updates: dict[str, Any] = {}
+                candidate_assets: set[str] = set()
 
                 if summary is not None:
                     new_summary = validate_summary(summary)
@@ -979,6 +1409,9 @@ class IssueStore:
                         description, field_label="Description"
                     )
                     if desc_html != existing["description"]:
+                        for img in json.loads(existing["description_images_json"] or "[]"):
+                            if img.get("asset_id"):
+                                candidate_assets.add(str(img["asset_id"]))
                         changes.append(
                             {
                                 "field": "description",
@@ -999,6 +1432,13 @@ class IssueStore:
                             updates["closed_at"] = now
                         elif existing["closed_at"] is not None:
                             updates["closed_at"] = None
+                    else:
+                        if new_status == "closed" and existing["closed_at"] is None:
+                            changes.append({"field": "closed_at", "old": None, "new": now})
+                            updates["closed_at"] = now
+                        elif new_status != "closed" and existing["closed_at"] is not None:
+                            changes.append({"field": "closed_at", "old": existing["closed_at"], "new": None})
+                            updates["closed_at"] = None
 
                 if priority is not None:
                     new_priority = validate_enum(priority, VALID_PRIORITIES, "priority")
@@ -1018,7 +1458,7 @@ class IssueStore:
                         changes.append({"field": "assignee", "old": existing["assignee"], "new": new_assignee})
                         updates["assignee"] = new_assignee
 
-                if reporter is not None:
+                if reporter is not ...:
                     new_reporter = validate_optional_text(reporter)
                     if new_reporter != existing["reporter"]:
                         changes.append({"field": "reporter", "old": existing["reporter"], "new": new_reporter})
@@ -1050,6 +1490,7 @@ class IssueStore:
                     if remove_labels:
                         to_remove = set(normalize_label_list(remove_labels))
                         working = [lbl for lbl in working if lbl not in to_remove]
+                    working = sorted(working, key=lambda s: (s.lower(), s))
                     if working != old_labels:
                         new_labels = working
                         changes.append({"field": "labels", "old": old_labels, "new": new_labels})
@@ -1074,14 +1515,17 @@ class IssueStore:
                         created_at=now,
                     )
                     self._sync_fts(cur, num)
+                    if candidate_assets:
+                        paths_to_unlink = self._cleanup_candidate_assets(cur, candidate_assets)
 
                 row = self._ensure_issue_exists(cur, num)
                 result = self._build_issue_detail(cur, row)
                 cur.execute("COMMIT;")
-                return result
             except Exception:
                 cur.execute("ROLLBACK;")
                 raise
+        self._unlink_paths(paths_to_unlink)
+        return result
 
     def close_issue(self, number: int | str, *, actor: str | None = None) -> dict[str, Any]:
         num = parse_issue_number(number)
@@ -1189,7 +1633,7 @@ class IssueStore:
                         src["priority"],
                         src["issue_type"],
                         src["assignee"],
-                        (actor or src["reporter"] or "anonymous"),
+                        (validate_optional_text(actor) or src["reporter"]),
                         src["milestone"],
                         src["due_date"],
                         num,
@@ -1199,6 +1643,30 @@ class IssueStore:
                 )
                 if src_labels:
                     self._set_issue_labels(cur, new_num, src_labels, now)
+                src_atts = cur.execute(
+                    "SELECT * FROM issue_attachments WHERE issue_number = ? AND comment_id IS NULL ORDER BY id ASC;",
+                    (num,),
+                ).fetchall()
+                for arow in src_atts:
+                    cur.execute(
+                        """
+                        INSERT INTO issue_attachments (
+                            issue_number, comment_id, asset_id, filename, mime_type,
+                            size_bytes, sha256, description, uploaded_by, created_at
+                        ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?);
+                        """,
+                        (
+                            new_num,
+                            arow["asset_id"],
+                            arow["filename"],
+                            arow["mime_type"],
+                            arow["size_bytes"],
+                            arow["sha256"],
+                            arow["description"],
+                            actor_clean,
+                            now,
+                        ),
+                    )
                 self._log_activity(
                     cur,
                     new_num,
@@ -1670,13 +2138,21 @@ class IssueStore:
                     changes: list[dict[str, Any]] = []
                     updates: dict[str, Any] = {}
 
-                    if clean_status is not None and clean_status != existing["status"]:
-                        changes.append({"field": "status", "old": existing["status"], "new": clean_status})
-                        updates["status"] = clean_status
-                        if clean_status == "closed":
-                            updates["closed_at"] = now
-                        elif existing["closed_at"] is not None:
-                            updates["closed_at"] = None
+                    if clean_status is not None:
+                        if clean_status != existing["status"]:
+                            changes.append({"field": "status", "old": existing["status"], "new": clean_status})
+                            updates["status"] = clean_status
+                            if clean_status == "closed":
+                                updates["closed_at"] = now
+                            elif existing["closed_at"] is not None:
+                                updates["closed_at"] = None
+                        else:
+                            if clean_status == "closed" and existing["closed_at"] is None:
+                                changes.append({"field": "closed_at", "old": None, "new": now})
+                                updates["closed_at"] = now
+                            elif clean_status != "closed" and existing["closed_at"] is not None:
+                                changes.append({"field": "closed_at", "old": existing["closed_at"], "new": None})
+                                updates["closed_at"] = None
 
                     if clean_priority is not None and clean_priority != existing["priority"]:
                         changes.append({"field": "priority", "old": existing["priority"], "new": clean_priority})
@@ -1695,6 +2171,7 @@ class IssueStore:
                                 working.append(lbl)
                         if norm_rem:
                             working = [lbl for lbl in working if lbl not in norm_rem]
+                        working = sorted(working, key=lambda s: (s.lower(), s))
                         if working != old_labels:
                             new_labels = working
                             changes.append({"field": "labels", "old": old_labels, "new": new_labels})
@@ -1786,7 +2263,7 @@ class IssueStore:
                 )
                 self._sync_fts(cur, num)
                 crow = cur.execute("SELECT * FROM comments WHERE id = ?;", (cid,)).fetchone()
-                result = self._row_to_comment(crow)
+                result = self._row_to_comment(crow, cur=cur)
                 cur.execute("COMMIT;")
                 return result
             except Exception:
@@ -1812,7 +2289,7 @@ class IssueStore:
             ).fetchone()
             if crow is None:
                 raise NotFoundError(f"Comment #{cid} on issue #{num} not found.")
-            return self._row_to_comment(crow)
+            return self._row_to_comment(crow, cur=cur)
 
     def update_comment(
         self,
@@ -1821,12 +2298,14 @@ class IssueStore:
         body: str,
         *,
         actor: str | None = None,
+        mark_edited: bool = True,
     ) -> dict[str, Any]:
         num = parse_issue_number(issue_number)
         cid = parse_positive_int(comment_id, "comment_id")
         body_html, body_text, images = validate_mandatory_rich_text(body, field_label="Comment")
         actor_clean = (actor or "").strip() or "anonymous"
         now = utc_now_iso()
+        paths_to_unlink: list[Path] = []
         with self._lock:
             cur = self._begin_immediate()
             try:
@@ -1837,13 +2316,19 @@ class IssueStore:
                 ).fetchone()
                 if existing is None:
                     raise NotFoundError(f"Comment #{cid} on issue #{num} not found.")
+                candidate_assets: set[str] = set()
+                if body_html != existing["body"]:
+                    for img in json.loads(existing["images_json"] or "[]"):
+                        if img.get("asset_id"):
+                            candidate_assets.add(str(img["asset_id"]))
+                edited_flag = 1 if mark_edited else int(existing["is_edited"])
                 cur.execute(
                     """
                     UPDATE comments
-                    SET body = ?, body_text = ?, images_json = ?, is_edited = 1, updated_at = ?
+                    SET body = ?, body_text = ?, images_json = ?, is_edited = ?, updated_at = ?
                     WHERE id = ? AND issue_number = ?;
                     """,
-                    (body_html, body_text, json.dumps(images), now, cid, num),
+                    (body_html, body_text, json.dumps(images), edited_flag, now, cid, num),
                 )
                 cur.execute("UPDATE issues SET updated_at = ? WHERE number = ?;", (now, num))
                 self._log_activity(
@@ -1856,13 +2341,16 @@ class IssueStore:
                     created_at=now,
                 )
                 self._sync_fts(cur, num)
+                if candidate_assets:
+                    paths_to_unlink = self._cleanup_candidate_assets(cur, candidate_assets)
                 crow = cur.execute("SELECT * FROM comments WHERE id = ?;", (cid,)).fetchone()
-                result = self._row_to_comment(crow)
+                result = self._row_to_comment(crow, cur=cur)
                 cur.execute("COMMIT;")
-                return result
             except Exception:
                 cur.execute("ROLLBACK;")
                 raise
+        self._unlink_paths(paths_to_unlink)
+        return result
 
     def delete_comment(
         self,
@@ -1890,6 +2378,12 @@ class IssueStore:
                 for img in json.loads(existing["images_json"] or "[]"):
                     if img.get("asset_id"):
                         candidate_assets.add(str(img["asset_id"]))
+                for arow in cur.execute(
+                    "SELECT asset_id FROM issue_attachments WHERE comment_id = ?;",
+                    (cid,),
+                ).fetchall():
+                    if arow["asset_id"]:
+                        candidate_assets.add(str(arow["asset_id"]))
                 cur.execute("DELETE FROM comments WHERE id = ? AND issue_number = ?;", (cid, num))
                 cur.execute("UPDATE issues SET updated_at = ? WHERE number = ?;", (now, num))
                 self._log_activity(
@@ -1952,3 +2446,335 @@ class IssueStore:
             "assignees": assignees,
             "reporters": reporters,
         }
+
+    # ------------------------------------------------------------------
+    # Import Restoration Helpers
+    # ------------------------------------------------------------------
+    def restore_imported_labels(self, labels: Sequence[dict[str, Any]]) -> None:
+        """Restore exported label catalog names and colors without overwriting pre-existing labels."""
+        cleaned_entries: list[tuple[str, str, str]] = []
+        now = utc_now_iso()
+        for entry in labels:
+            if not isinstance(entry, dict):
+                continue
+            raw_name = entry.get("name")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                continue
+            name = validate_label_name(raw_name)
+            color = validate_hex_color(entry.get("color"))
+            created_at = str(entry.get("created_at") or "").strip() or now
+            cleaned_entries.append((name, color, created_at))
+        if not cleaned_entries:
+            return
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                for name, color, created_at in cleaned_entries:
+                    cur.execute(
+                        "INSERT OR IGNORE INTO labels (name, color, created_at) VALUES (?, ?, ?);",
+                        (name, color, created_at),
+                    )
+                cur.execute("COMMIT;")
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+
+    def update_imported_cloned_from(self, issue_number: int, cloned_from: int) -> None:
+        """Update cloned_from on an imported issue once all imported issue numbers are mapped."""
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                cur.execute(
+                    "UPDATE issues SET cloned_from = ? WHERE number = ?;",
+                    (cloned_from, issue_number),
+                )
+                cur.execute("COMMIT;")
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+
+    def restore_imported_issue(
+        self,
+        item: dict[str, Any],
+        *,
+        desc_html: str,
+        asset_map: dict[str, str],
+        comment_bodies: Sequence[tuple[dict[str, Any], str]],
+        cloned_from_mapped: int | None = None,
+        actor: str | None = None,
+    ) -> tuple[int, bool]:
+        """Transactionally restore an imported issue with attachments, comments, timestamps, and activity."""
+        clean_summary = validate_summary(item.get("summary"))
+        clean_desc_html, desc_text, desc_images = validate_mandatory_rich_text(
+            desc_html, field_label="Description"
+        )
+        clean_status = validate_enum(item.get("status") or DEFAULT_STATUS, VALID_STATUSES, "status")
+        clean_priority = validate_enum(item.get("priority") or DEFAULT_PRIORITY, VALID_PRIORITIES, "priority")
+        clean_type = validate_enum(item.get("issue_type") or DEFAULT_ISSUE_TYPE, VALID_ISSUE_TYPES, "issue_type")
+        clean_labels = normalize_label_list(item.get("labels"))
+        clean_assignee = validate_optional_text(item.get("assignee"))
+        clean_reporter = validate_optional_text(item.get("reporter")) or validate_optional_text(actor)
+        clean_milestone = validate_optional_text(item.get("milestone"))
+        clean_due_date = validate_iso_date(item.get("due_date"), "due_date")
+        actor_clean = (actor or clean_reporter or "anonymous").strip() or "anonymous"
+
+        now = utc_now_iso()
+        created_at = str(item.get("created_at") or "").strip() or now
+        updated_at = str(item.get("updated_at") or "").strip() or created_at
+        if clean_status == "closed":
+            closed_at = str(item.get("closed_at") or "").strip() or updated_at
+        else:
+            closed_at = None
+        archived_flag = 1 if item.get("archived") else 0
+
+        validated_comments: list[tuple[dict[str, Any], str, str, list[dict[str, Any]]]] = []
+        for c_obj, rewritten_body in comment_bodies:
+            c_html, c_text, c_imgs = validate_mandatory_rich_text(rewritten_body, field_label="Comment")
+            validated_comments.append((c_obj, c_html, c_text, c_imgs))
+
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                row_cnt = cur.execute("SELECT value FROM counters WHERE name = 'issue_number';").fetchone()
+                next_num = int(row_cnt["value"]) + 1 if row_cnt else 1
+                cur.execute(
+                    "INSERT OR REPLACE INTO counters (name, value) VALUES ('issue_number', ?);",
+                    (next_num,),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO issues (
+                        number, summary, description, description_text, description_images_json,
+                        status, priority, issue_type, assignee, reporter, milestone, due_date,
+                        archived, cloned_from, created_at, updated_at, closed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        next_num,
+                        clean_summary,
+                        clean_desc_html,
+                        desc_text,
+                        json.dumps(desc_images),
+                        clean_status,
+                        clean_priority,
+                        clean_type,
+                        clean_assignee,
+                        clean_reporter,
+                        clean_milestone,
+                        clean_due_date,
+                        archived_flag,
+                        cloned_from_mapped,
+                        created_at,
+                        updated_at,
+                        closed_at,
+                    ),
+                )
+                if clean_labels:
+                    self._set_issue_labels(cur, next_num, clean_labels, created_at)
+
+                comment_id_map: dict[int, int] = {}
+                comment_objs_with_new_id: list[tuple[dict[str, Any], int]] = []
+                for c_obj, c_html, c_text, c_imgs in validated_comments:
+                    c_author = validate_optional_text(c_obj.get("author")) or actor_clean
+                    c_created = str(c_obj.get("created_at") or "").strip() or created_at
+                    c_updated = str(c_obj.get("updated_at") or "").strip() or c_created
+                    c_edited = 1 if c_obj.get("is_edited") else 0
+                    cur.execute(
+                        """
+                        INSERT INTO comments (issue_number, author, body, body_text, images_json, is_edited, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                        """,
+                        (next_num, c_author, c_html, c_text, json.dumps(c_imgs), c_edited, c_created, c_updated),
+                    )
+                    new_cid = int(cur.lastrowid)
+                    if isinstance(c_obj.get("id"), int):
+                        comment_id_map[int(c_obj["id"])] = new_cid
+                    comment_objs_with_new_id.append((c_obj, new_cid))
+
+                seen_restored_atts: set[tuple[str, int]] = set()
+                for att in item.get("attachments") or []:
+                    if not isinstance(att, dict):
+                        continue
+                    old_aid = str(att.get("asset_id") or "").strip()
+                    new_aid = asset_map.get(old_aid, old_aid)
+                    if not new_aid:
+                        continue
+                    old_cid = att.get("comment_id")
+                    mapped_cid = comment_id_map.get(int(old_cid)) if isinstance(old_cid, int) else None
+                    if old_cid is not None and mapped_cid is None:
+                        continue
+                    asset_row = cur.execute(
+                        "SELECT * FROM assets WHERE asset_id = ?;",
+                        (new_aid,),
+                    ).fetchone()
+                    if asset_row is None:
+                        continue
+                    fname = sanitize_attachment_filename(
+                        att.get("filename") or asset_row["original_filename"]
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO issue_attachments (
+                            issue_number, comment_id, asset_id, filename, mime_type,
+                            size_bytes, sha256, description, uploaded_by, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        """,
+                        (
+                            next_num,
+                            mapped_cid,
+                            new_aid,
+                            fname,
+                            att.get("mime_type") or asset_row["mime_type"],
+                            int(asset_row["size_bytes"]),
+                            asset_row["sha256"],
+                            str(att.get("description") or ""),
+                            validate_optional_text(att.get("uploaded_by")) or actor_clean,
+                            str(att.get("created_at") or "").strip() or created_at,
+                        ),
+                    )
+                    if isinstance(att.get("id"), int):
+                        seen_restored_atts.add((new_aid, int(att["id"])))
+
+                for c_obj, new_cid in comment_objs_with_new_id:
+                    c_author = validate_optional_text(c_obj.get("author")) or actor_clean
+                    c_created = str(c_obj.get("created_at") or "").strip() or created_at
+                    for catt in c_obj.get("attachments") or []:
+                        if not isinstance(catt, dict):
+                            continue
+                        old_aid = str(catt.get("asset_id") or "").strip()
+                        new_aid = asset_map.get(old_aid, old_aid)
+                        if not new_aid:
+                            continue
+                        if isinstance(catt.get("id"), int) and (new_aid, int(catt["id"])) in seen_restored_atts:
+                            continue
+                        asset_row = cur.execute(
+                            "SELECT * FROM assets WHERE asset_id = ?;",
+                            (new_aid,),
+                        ).fetchone()
+                        if asset_row is None:
+                            continue
+                        fname = sanitize_attachment_filename(
+                            catt.get("filename") or asset_row["original_filename"]
+                        )
+                        cur.execute(
+                            """
+                            INSERT INTO issue_attachments (
+                                issue_number, comment_id, asset_id, filename, mime_type,
+                                size_bytes, sha256, description, uploaded_by, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                            """,
+                            (
+                                next_num,
+                                new_cid,
+                                new_aid,
+                                fname,
+                                catt.get("mime_type") or asset_row["mime_type"],
+                                int(asset_row["size_bytes"]),
+                                asset_row["sha256"],
+                                str(catt.get("description") or ""),
+                                validate_optional_text(catt.get("uploaded_by")) or c_author,
+                                str(catt.get("created_at") or "").strip() or c_created,
+                            ),
+                        )
+                        if isinstance(catt.get("id"), int):
+                            seen_restored_atts.add((new_aid, int(catt["id"])))
+
+                raw_activity = item.get("activity")
+                has_restored_activity = isinstance(raw_activity, list) and len(raw_activity) > 0
+                if has_restored_activity:
+                    for ev in raw_activity:
+                        if not isinstance(ev, dict):
+                            continue
+                        self._log_activity(
+                            cur,
+                            next_num,
+                            str(ev.get("event_type") or "issue_updated"),
+                            ev.get("actor") or actor_clean,
+                            str(ev.get("summary") or ""),
+                            ev.get("changes") if isinstance(ev.get("changes"), list) else [],
+                            created_at=str(ev.get("created_at") or "").strip() or created_at,
+                        )
+                else:
+                    self._log_activity(
+                        cur,
+                        next_num,
+                        "issue_created",
+                        actor_clean,
+                        f"Issue #{next_num} created",
+                        [{"field": "status", "old": None, "new": clean_status}],
+                        created_at=created_at,
+                    )
+
+                self._sync_fts(cur, next_num)
+                cur.execute("COMMIT;")
+                return next_num, has_restored_activity
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+
+    def restore_imported_relationship(
+        self,
+        source_number: int,
+        relation_type: str,
+        target_number: int,
+        *,
+        log_activity: bool = False,
+        actor: str | None = None,
+    ) -> None:
+        """Restore a relationship between imported issues without clobbering restored timestamps/activity."""
+        num = parse_issue_number(source_number)
+        t_num = parse_issue_number(target_number)
+        rt = validate_enum(relation_type, VALID_RELATIONSHIP_TYPES, "relation_type")
+        if num == t_num:
+            return
+        actor_clean = (actor or "").strip() or "anonymous"
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                self._ensure_issue_exists(cur, num)
+                self._ensure_issue_exists(cur, t_num)
+                inv_rt = INVERSE_RELATIONSHIP_MAP.get(rt)
+                dup = cur.execute(
+                    "SELECT id FROM issue_relationships WHERE source_number = ? AND relation_type = ? AND target_number = ?;",
+                    (num, rt, t_num),
+                ).fetchone()
+                inv_dup = (
+                    cur.execute(
+                        "SELECT id FROM issue_relationships WHERE source_number = ? AND relation_type = ? AND target_number = ?;",
+                        (t_num, inv_rt, num),
+                    ).fetchone()
+                    if inv_rt
+                    else None
+                )
+                if dup is None and inv_dup is None:
+                    now = utc_now_iso()
+                    cur.execute(
+                        """
+                        INSERT INTO issue_relationships (source_number, relation_type, target_number, created_at)
+                        VALUES (?, ?, ?, ?);
+                        """,
+                        (num, rt, t_num, now),
+                    )
+                    if log_activity:
+                        self._log_activity(
+                            cur,
+                            num,
+                            "relationship_added",
+                            actor_clean,
+                            f"Linked #{num} {rt} #{t_num}",
+                            [{"field": "relationship", "old": None, "new": f"{rt} #{t_num}"}],
+                            created_at=now,
+                        )
+                        self._log_activity(
+                            cur,
+                            t_num,
+                            "relationship_added",
+                            actor_clean,
+                            f"Linked #{t_num} {inv_rt or rt} #{num}",
+                            [{"field": "relationship", "old": None, "new": f"{inv_rt or rt} #{num}"}],
+                            created_at=now,
+                        )
+                cur.execute("COMMIT;")
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from pathlib import Path
 import re
 from typing import Any
 
@@ -60,6 +61,7 @@ SORT_FIELD_ALIASES: dict[str, str] = {
 }
 VALID_SORT_ORDERS: tuple[str, ...] = ("asc", "desc")
 VALID_EXPORT_FORMATS: tuple[str, ...] = ("json", "csv", "markdown")
+VALID_ATTACHMENT_SCOPES: tuple[str, ...] = ("issue", "comment")
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
@@ -302,6 +304,22 @@ def normalize_label_list(raw: Any) -> list[str]:
     return items
 
 
+def sanitize_attachment_filename(raw: str | None) -> str:
+    """Sanitize an attachment filename, stripping directory paths and control characters."""
+    if raw is None:
+        return "attachment.bin"
+    if not isinstance(raw, str):
+        raise ValidationError("Attachment filename must be a string.")
+    if "\n" in raw or "\r" in raw:
+        raise ValidationError("Attachment filename must be single-line.")
+    normalized = raw.replace("\\", "/")
+    base = Path(normalized).name
+    cleaned = re.sub(r"[\x00-\x1f\x7f]", "", base).strip()
+    if not cleaned or cleaned in (".", ".."):
+        raise ValidationError("Attachment filename cannot be empty or '.' / '..'.")
+    return cleaned
+
+
 FEATURES_CATALOG: list[dict[str, str]] = [
     {
         "slug": "issue-creation",
@@ -421,5 +439,12 @@ FEATURES_CATALOG: list[dict[str, str]] = [
         "description": "Starts, inspects, restarts, and stops the local iTrack HTTP & Web UI server as a detached background daemon with readiness health checks, PID/metadata tracking, and log redirection.",
         "ui_location": "Served locally at http://<host>:<port>/ (managed via CLI)",
         "cli_command": "itrack.py server start|stop|status|restart | itrack.py start|stop | itrack.py ui --background",
+    },
+    {
+        "slug": "attachments",
+        "title": "First-Class File & Image Attachments",
+        "description": "Attaches, lists, downloads, and removes arbitrary binary, image, and document files on issues and comments with FTS5 filename indexing, activity tracking, and portable export/import.",
+        "ui_location": "Create/Edit modals, Issue Detail -> Attachments section & Comments",
+        "cli_command": "itrack.py attachment add|list|download|remove <N> ... | --attach / --remove-attachment",
     },
 ]

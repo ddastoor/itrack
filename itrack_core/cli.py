@@ -22,6 +22,7 @@ from itrack_core.models import (
     ValidationError,
     normalize_label_list,
     parse_issue_number,
+    parse_positive_int,
 )
 from itrack_core.richtext import render_rich_html_for_cli
 from itrack_core.server_ctl import (
@@ -126,6 +127,7 @@ def _register_issue_subcommands(
     p_create.add_argument("--image", action="append", default=None, help="Upload & embed local image file.")
     p_create.add_argument("--image-alt", action="append", default=None, help="Alt text for embedded image.")
     p_create.add_argument("--image-url", action="append", default=None, help="Embed image by URL or data URI.")
+    p_create.add_argument("--attach", action="append", default=None, help="Attach a local file to the issue (repeatable).")
     p_create.set_defaults(_handler="create")
 
     # list
@@ -156,6 +158,7 @@ def _register_issue_subcommands(
     p_edit.add_argument("--assignee", default=None, help="New assignee.")
     p_edit.add_argument("--unassign", action="store_true", help="Clear assignee.")
     p_edit.add_argument("--reporter", default=None, help="New reporter.")
+    p_edit.add_argument("--clear-reporter", action="store_true", help="Clear reporter.")
     p_edit.add_argument("--milestone", default=None, help="New milestone.")
     p_edit.add_argument("--clear-milestone", action="store_true", help="Clear milestone.")
     p_edit.add_argument("--due-date", default=None, help="New due date (YYYY-MM-DD).")
@@ -164,6 +167,8 @@ def _register_issue_subcommands(
     p_edit.add_argument("--clear-labels", action="store_true", help="Remove all labels.")
     p_edit.add_argument("--add-label", action="append", default=None, help="Add label(s).")
     p_edit.add_argument("--remove-label", action="append", default=None, help="Remove label(s).")
+    p_edit.add_argument("--attach", action="append", default=None, help="Attach a local file to the issue (repeatable).")
+    p_edit.add_argument("--remove-attachment", action="append", default=None, help="Remove attachment ID from the issue (repeatable).")
     p_edit.set_defaults(_handler="edit")
 
     # status
@@ -314,6 +319,7 @@ def build_parser() -> _ITrackArgumentParser:
     p_cmt_add.add_argument("--image", action="append", default=None, help="Upload & embed local image file.")
     p_cmt_add.add_argument("--image-alt", action="append", default=None, help="Alt text for embedded image.")
     p_cmt_add.add_argument("--image-url", action="append", default=None, help="Embed image by URL or data URI.")
+    p_cmt_add.add_argument("--attach", action="append", default=None, help="Attach a local file to the comment (repeatable).")
     p_cmt_add.set_defaults(_handler="comment_add")
 
     p_cmt_list = cmt_sub.add_parser("list", parents=[global_parent], help="List comments on an issue.")
@@ -335,6 +341,8 @@ def build_parser() -> _ITrackArgumentParser:
     p_cmt_edit.add_argument("--image", action="append", default=None, help="Upload & embed local image file.")
     p_cmt_edit.add_argument("--image-alt", action="append", default=None, help="Alt text for embedded image.")
     p_cmt_edit.add_argument("--image-url", action="append", default=None, help="Embed image by URL or data URI.")
+    p_cmt_edit.add_argument("--attach", action="append", default=None, help="Attach a local file to the comment (repeatable).")
+    p_cmt_edit.add_argument("--remove-attachment", action="append", default=None, help="Remove attachment ID from the comment (repeatable).")
     p_cmt_edit.set_defaults(_handler="comment_edit")
 
     p_cmt_del = cmt_sub.add_parser("delete", parents=[global_parent], help="Delete a comment (requires --yes).")
@@ -343,6 +351,35 @@ def build_parser() -> _ITrackArgumentParser:
     p_cmt_del.add_argument("--yes", "-y", action="store_true", help="Confirm comment deletion.")
     p_cmt_del.set_defaults(_handler="comment_delete")
     p_comment.set_defaults(_handler="comment_help")
+
+    # attachment
+    p_att = subparsers.add_parser("attachment", parents=[global_parent], help="Manage issue and comment file attachments.")
+    att_sub = p_att.add_subparsers(dest="attachment_action", metavar="<add|list|download|remove>")
+
+    p_att_add = att_sub.add_parser("add", parents=[global_parent], help="Attach a file to an issue or comment.")
+    p_att_add.add_argument("issue_number", help="Issue number.")
+    p_att_add.add_argument("file_path", help="Local file path to attach.")
+    p_att_add.add_argument("--description", default="", help="Optional attachment description.")
+    p_att_add.add_argument("--comment-id", default=None, help="Optional comment ID to scope attachment.")
+    p_att_add.set_defaults(_handler="attachment_add")
+
+    p_att_list = att_sub.add_parser("list", parents=[global_parent], help="List attachments on an issue or comment.")
+    p_att_list.add_argument("issue_number", help="Issue number.")
+    p_att_list.add_argument("--comment-id", default=None, help="Optional comment ID filter.")
+    p_att_list.set_defaults(_handler="attachment_list")
+
+    p_att_dl = att_sub.add_parser("download", parents=[global_parent], help="Download an attachment to disk.")
+    p_att_dl.add_argument("issue_number", help="Issue number.")
+    p_att_dl.add_argument("attachment_id", help="Attachment ID.")
+    p_att_dl.add_argument("--output", default=None, help="Output file or directory path.")
+    p_att_dl.set_defaults(_handler="attachment_download")
+
+    p_att_rem = att_sub.add_parser("remove", parents=[global_parent], help="Remove an attachment from an issue.")
+    p_att_rem.add_argument("issue_number", help="Issue number.")
+    p_att_rem.add_argument("attachment_id", help="Attachment ID.")
+    p_att_rem.add_argument("--yes", "-y", action="store_true", help="Optional confirmation flag.")
+    p_att_rem.set_defaults(_handler="attachment_remove")
+    p_att.set_defaults(_handler="attachment_help")
 
     # history
     p_history = subparsers.add_parser("history", parents=[global_parent], help="View per-issue activity audit log.")
@@ -355,6 +392,7 @@ def build_parser() -> _ITrackArgumentParser:
     p_export.add_argument("--output", default=None, help="Write export output to file path.")
     p_export.add_argument("--issue", default=None, help="Export a single issue by number.")
     _add_list_filter_args(p_export)
+    p_export.add_argument("--exclude-archived", action="store_true", help="Exclude archived issues from export.")
     p_export.add_argument("--search", default=None, help="Filter export by search query.")
     p_export.set_defaults(_handler="export")
 
@@ -428,23 +466,62 @@ def _read_text_source(
     return inline_text
 
 
+def _validate_readable_files(file_paths: Sequence[str] | None, label: str = "Attachment") -> list[tuple[Path, bytes]]:
+    loaded: list[tuple[Path, bytes]] = []
+    for path_str in file_paths or []:
+        p = Path(path_str)
+        if not p.is_file():
+            raise ValidationError(f"{label} file not found: {path_str}")
+        data = p.read_bytes()
+        if not data:
+            raise ValidationError(f"{label} file cannot be empty: {path_str}")
+        loaded.append((p, data))
+    return loaded
+
+
+def _attach_files_to_issue(
+    store: IssueStore,
+    issue_number: int,
+    file_paths: Sequence[str] | None,
+    *,
+    comment_id: int | None = None,
+    actor: str | None = None,
+    preloaded: Sequence[tuple[Path, bytes]] | None = None,
+) -> list[dict[str, Any]]:
+    items = list(preloaded) if preloaded is not None else _validate_readable_files(file_paths, label="Attachment")
+    attached: list[dict[str, Any]] = []
+    for p, data in items:
+        attached.append(
+            store.add_attachment(
+                issue_number,
+                data,
+                p.name,
+                comment_id=comment_id,
+                actor=actor,
+            )
+        )
+    return attached
+
+
 def _build_embedded_images_html(
     store: IssueStore,
     image_files: Sequence[str] | None,
     image_urls: Sequence[str] | None,
     image_alts: Sequence[str] | None,
+    *,
+    uploaded_asset_ids: list[str] | None = None,
 ) -> str:
     alts = list(image_alts or [])
     alt_idx = 0
     snippets: list[str] = []
 
-    for img_path_str in image_files or []:
-        p = Path(img_path_str)
-        if not p.is_file():
-            raise ValidationError(f"Image file not found: {img_path_str}")
+    preloaded_images = _validate_readable_files(image_files, label="Image")
+    for p, data in preloaded_images:
         alt_text = alts[alt_idx] if alt_idx < len(alts) else p.name
         alt_idx += 1
-        saved = store.save_asset(p.read_bytes(), filename=p.name, alt=alt_text)
+        saved = store.save_asset(data, filename=p.name, alt=alt_text)
+        if uploaded_asset_ids is not None:
+            uploaded_asset_ids.append(saved["asset_id"])
         snippets.append(
             f'<p><img src="{html.escape(saved["url"], quote=True)}" '
             f'alt="{html.escape(alt_text, quote=True)}" '
@@ -452,7 +529,7 @@ def _build_embedded_images_html(
         )
 
     for url_str in image_urls or []:
-        alt_text = alts[alt_idx] if alt_idx < len(alts) else "image"
+        alt_text = alts[alt_idx] if alt_idx < len(alts) else ""
         alt_idx += 1
         snippets.append(
             f'<p><img src="{html.escape(url_str, quote=True)}" alt="{html.escape(alt_text, quote=True)}" /></p>'
@@ -516,6 +593,19 @@ def _print_issue_detail_human(issue: dict[str, Any]) -> None:
     else:
         lines.append("  (none)")
 
+    attachments = issue.get("attachments", [])
+    lines.append("")
+    lines.append(f"Attachments ({len(attachments)}):")
+    if attachments:
+        for att in attachments:
+            scope_note = f" [comment #{att['comment_id']}]" if att.get("comment_id") is not None else ""
+            desc_note = f" — {att['description']}" if att.get("description") else ""
+            lines.append(
+                f"  [{att['id']}] {att['filename']} ({att['mime_type']}, {att['size_bytes']} bytes){scope_note}{desc_note}"
+            )
+    else:
+        lines.append("  (none)")
+
     comments = issue.get("comments", [])
     lines.append("")
     lines.append(f"Comments ({len(comments)}):")
@@ -526,6 +616,10 @@ def _print_issue_detail_human(issue: dict[str, Any]) -> None:
             rendered = render_rich_html_for_cli(c.get("body", ""))
             for rline in rendered.splitlines() or [""]:
                 lines.append(f"    {rline}")
+            for catt in c.get("attachments", []):
+                lines.append(
+                    f"    [Attachment #{catt['id']}] {catt['filename']} ({catt['mime_type']}, {catt['size_bytes']} bytes)"
+                )
     else:
         lines.append("  (none)")
 
@@ -628,7 +722,14 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
 
         json_mode = bool(getattr(args, "json_output", False))
         data_dir_arg = getattr(args, "data_dir", None)
-        actor = getattr(args, "actor", None) or os.environ.get("ITRACK_USER") or "anonymous"
+        raw_actor = getattr(args, "actor", None)
+        env_actor = os.environ.get("ITRACK_USER")
+        explicit_actor = (
+            (raw_actor.strip() if isinstance(raw_actor, str) else "")
+            or (env_actor.strip() if isinstance(env_actor, str) else "")
+            or None
+        )
+        actor = explicit_actor or "anonymous"
         handler = getattr(args, "_handler", None)
 
         if handler in (None, "help"):
@@ -650,7 +751,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     sys.stdout.write(f"  UI:  {feat['ui_location']}\n")
             return 0
 
-        if handler in ("issue_help", "link_help", "label_help", "bulk_help", "comment_help", "server_help"):
+        if handler in ("issue_help", "link_help", "label_help", "bulk_help", "comment_help", "attachment_help", "server_help"):
             raise ValidationError("Incomplete subcommand. Run with --help to see available subcommands.")
 
         if handler == "ui":
@@ -729,24 +830,41 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 raw_desc = _read_text_source(
                     args.description, args.description_file, args.description_stdin, "description"
                 )
-                imgs_html = _build_embedded_images_html(store, args.image, args.image_url, args.image_alt)
-                full_desc = _combine_rich_text_and_images(raw_desc, imgs_html)
-                all_labels = normalize_label_list([*(args.label_list or []), *( [args.labels_csv] if args.labels_csv else [] )])
+                preloaded_atts = _validate_readable_files(args.attach, label="Attachment")
+                all_labels = normalize_label_list([*(args.label_list or []), *([args.labels_csv] if args.labels_csv else [])])
                 rels = _parse_link_specs(args.link)
-                issue = store.create_issue(
-                    summary=args.summary,
-                    description=full_desc,  # type: ignore[arg-type]
-                    status=args.status,
-                    priority=args.priority,
-                    issue_type=args.issue_type,
-                    labels=all_labels,
-                    assignee=args.assignee,
-                    reporter=args.reporter or actor,
-                    milestone=args.milestone,
-                    due_date=args.due_date,
-                    relationships=rels,
-                    actor=actor,
+                uploaded_assets: list[str] = []
+                imgs_html = _build_embedded_images_html(
+                    store, args.image, args.image_url, args.image_alt, uploaded_asset_ids=uploaded_assets
                 )
+                full_desc = _combine_rich_text_and_images(raw_desc, imgs_html)
+                try:
+                    issue = store.create_issue(
+                        summary=args.summary,
+                        description=full_desc,  # type: ignore[arg-type]
+                        status=args.status,
+                        priority=args.priority,
+                        issue_type=args.issue_type,
+                        labels=all_labels,
+                        assignee=args.assignee,
+                        reporter=args.reporter,
+                        milestone=args.milestone,
+                        due_date=args.due_date,
+                        relationships=rels,
+                        actor=explicit_actor,
+                    )
+                    if preloaded_atts:
+                        _attach_files_to_issue(
+                            store,
+                            issue["number"],
+                            None,
+                            actor=explicit_actor,
+                            preloaded=preloaded_atts,
+                        )
+                        issue = store.get_issue(issue["number"])
+                except Exception:
+                    store.delete_orphan_assets(uploaded_assets)
+                    raise
                 if json_mode:
                     _print_json(issue)
                 else:
@@ -793,9 +911,14 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 raw_desc = _read_text_source(
                     args.description, args.description_file, args.description_stdin, "description"
                 )
-                imgs_html = _build_embedded_images_html(store, args.image, args.image_url, args.image_alt)
+                preloaded_atts = _validate_readable_files(args.attach, label="Attachment")
+                rem_att_ids = [parse_positive_int(x, "attachment_id") for x in (args.remove_attachment or [])]
+                existing = store.get_issue(args.issue_number)
+                uploaded_assets = []
+                imgs_html = _build_embedded_images_html(
+                    store, args.image, args.image_url, args.image_alt, uploaded_asset_ids=uploaded_assets
+                )
                 if imgs_html and raw_desc is None:
-                    existing = store.get_issue(args.issue_number)
                     desc_arg: str | None = f"{existing['description']}\n\n{imgs_html}"
                 else:
                     desc_arg = _combine_rich_text_and_images(raw_desc, imgs_html)
@@ -805,6 +928,12 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     assignee_arg = None
                 elif args.assignee is not None:
                     assignee_arg = args.assignee
+
+                reporter_arg: Any = ...
+                if args.clear_reporter:
+                    reporter_arg = None
+                elif args.reporter is not None:
+                    reporter_arg = args.reporter
 
                 milestone_arg: Any = ...
                 if args.clear_milestone:
@@ -824,22 +953,38 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 elif args.set_labels is not None:
                     set_labels_arg = normalize_label_list(args.set_labels)
 
-                issue = store.update_issue(
-                    args.issue_number,
-                    summary=args.summary,
-                    description=desc_arg,
-                    status=args.status,
-                    priority=args.priority,
-                    issue_type=args.issue_type,
-                    assignee=assignee_arg,
-                    reporter=args.reporter,
-                    milestone=milestone_arg,
-                    due_date=due_arg,
-                    set_labels=set_labels_arg,
-                    add_labels=args.add_label,
-                    remove_labels=args.remove_label,
-                    actor=actor,
-                )
+                try:
+                    issue = store.update_issue(
+                        args.issue_number,
+                        summary=args.summary,
+                        description=desc_arg,
+                        status=args.status,
+                        priority=args.priority,
+                        issue_type=args.issue_type,
+                        assignee=assignee_arg,
+                        reporter=reporter_arg,
+                        milestone=milestone_arg,
+                        due_date=due_arg,
+                        set_labels=set_labels_arg,
+                        add_labels=args.add_label,
+                        remove_labels=args.remove_label,
+                        actor=actor,
+                    )
+                    for att_id in rem_att_ids:
+                        store.remove_attachment(args.issue_number, att_id, actor=actor)
+                    if preloaded_atts:
+                        _attach_files_to_issue(
+                            store,
+                            issue["number"],
+                            None,
+                            actor=actor,
+                            preloaded=preloaded_atts,
+                        )
+                    if rem_att_ids or preloaded_atts:
+                        issue = store.get_issue(args.issue_number)
+                except Exception:
+                    store.delete_orphan_assets(uploaded_assets)
+                    raise
                 if json_mode:
                     _print_json(issue)
                 else:
@@ -871,7 +1016,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 return 0
 
             if handler == "clone":
-                issue = store.clone_issue(args.issue_number, summary=args.summary, actor=actor)
+                issue = store.clone_issue(args.issue_number, summary=args.summary, actor=explicit_actor)
                 if json_mode:
                     _print_json(issue)
                 else:
@@ -1023,13 +1168,32 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
 
             if handler == "comment_add":
                 raw_body = _read_text_source(args.body, args.body_file, args.stdin, "comment body")
-                imgs_html = _build_embedded_images_html(store, args.image, args.image_url, args.image_alt)
-                full_body = _combine_rich_text_and_images(raw_body, imgs_html)
-                cmt = store.add_comment(
-                    args.issue_number,
-                    full_body,  # type: ignore[arg-type]
-                    author=args.author or actor,
+                preloaded_atts = _validate_readable_files(args.attach, label="Attachment")
+                store.get_issue(args.issue_number)
+                uploaded_assets = []
+                imgs_html = _build_embedded_images_html(
+                    store, args.image, args.image_url, args.image_alt, uploaded_asset_ids=uploaded_assets
                 )
+                full_body = _combine_rich_text_and_images(raw_body, imgs_html)
+                try:
+                    cmt = store.add_comment(
+                        args.issue_number,
+                        full_body,  # type: ignore[arg-type]
+                        author=args.author or actor,
+                    )
+                    if preloaded_atts:
+                        _attach_files_to_issue(
+                            store,
+                            cmt["issue_number"],
+                            None,
+                            comment_id=cmt["id"],
+                            actor=args.author or actor,
+                            preloaded=preloaded_atts,
+                        )
+                        cmt = store.get_comment(args.issue_number, cmt["id"])
+                except Exception:
+                    store.delete_orphan_assets(uploaded_assets)
+                    raise
                 if json_mode:
                     _print_json(cmt)
                 else:
@@ -1037,6 +1201,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         f"Comment #{cmt['id']} added to #{cmt['issue_number']} by {cmt['author']}:\n"
                         f"{render_rich_html_for_cli(cmt['body'])}\n"
                     )
+                    for catt in cmt.get("attachments", []):
+                        sys.stdout.write(f"  [Attachment #{catt['id']}] {catt['filename']}\n")
                 return 0
 
             if handler == "comment_list":
@@ -1051,6 +1217,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         sys.stdout.write(f"  Comment #{c['id']} by {c['author']} ({c['created_at']}){edited}:\n")
                         for line in render_rich_html_for_cli(c["body"]).splitlines() or [""]:
                             sys.stdout.write(f"    {line}\n")
+                        for catt in c.get("attachments", []):
+                            sys.stdout.write(f"    [Attachment #{catt['id']}] {catt['filename']}\n")
                 return 0
 
             if handler == "comment_show":
@@ -1063,22 +1231,60 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         f"Comment #{cmt['id']} on #{cmt['issue_number']} by {cmt['author']} ({cmt['created_at']}){edited}:\n"
                         f"{render_rich_html_for_cli(cmt['body'])}\n"
                     )
+                    for catt in cmt.get("attachments", []):
+                        sys.stdout.write(f"  [Attachment #{catt['id']}] {catt['filename']}\n")
                 return 0
 
             if handler == "comment_edit":
                 raw_body = _read_text_source(args.body, args.body_file, args.stdin, "comment body")
-                imgs_html = _build_embedded_images_html(store, args.image, args.image_url, args.image_alt)
-                if imgs_html and raw_body is None:
-                    existing_cmt = store.get_comment(args.issue_number, args.comment_id)
-                    body_arg: str | None = f"{existing_cmt['body']}\n\n{imgs_html}"
-                else:
-                    body_arg = _combine_rich_text_and_images(raw_body, imgs_html)
-                cmt = store.update_comment(
-                    args.issue_number,
-                    args.comment_id,
-                    body_arg,  # type: ignore[arg-type]
-                    actor=args.author or actor,
+                preloaded_atts = _validate_readable_files(args.attach, label="Attachment")
+                rem_att_ids = [parse_positive_int(x, "attachment_id") for x in (args.remove_attachment or [])]
+                existing_cmt = store.get_comment(args.issue_number, args.comment_id)
+                uploaded_assets = []
+                imgs_html = _build_embedded_images_html(
+                    store, args.image, args.image_url, args.image_alt, uploaded_asset_ids=uploaded_assets
                 )
+                eff_actor = args.author or actor
+                try:
+                    if raw_body is None and not imgs_html and (preloaded_atts or rem_att_ids):
+                        cmt = store.update_comment(
+                            args.issue_number,
+                            args.comment_id,
+                            existing_cmt["body"],
+                            actor=eff_actor,
+                        )
+                    else:
+                        if imgs_html and raw_body is None:
+                            body_arg: str | None = f"{existing_cmt['body']}\n\n{imgs_html}"
+                        else:
+                            body_arg = _combine_rich_text_and_images(raw_body, imgs_html)
+                        cmt = store.update_comment(
+                            args.issue_number,
+                            args.comment_id,
+                            body_arg,  # type: ignore[arg-type]
+                            actor=eff_actor,
+                        )
+                    for att_id in rem_att_ids:
+                        store.remove_attachment(
+                            args.issue_number,
+                            att_id,
+                            comment_id=existing_cmt["id"],
+                            actor=eff_actor,
+                        )
+                    if preloaded_atts:
+                        _attach_files_to_issue(
+                            store,
+                            cmt["issue_number"],
+                            None,
+                            comment_id=existing_cmt["id"],
+                            actor=eff_actor,
+                            preloaded=preloaded_atts,
+                        )
+                    if rem_att_ids or preloaded_atts:
+                        cmt = store.get_comment(args.issue_number, existing_cmt["id"])
+                except Exception:
+                    store.delete_orphan_assets(uploaded_assets)
+                    raise
                 if json_mode:
                     _print_json(cmt)
                 else:
@@ -1086,6 +1292,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         f"Comment #{cmt['id']} on #{cmt['issue_number']} updated ({cmt['updated_at']}):\n"
                         f"{render_rich_html_for_cli(cmt['body'])}\n"
                     )
+                    for catt in cmt.get("attachments", []):
+                        sys.stdout.write(f"  [Attachment #{catt['id']}] {catt['filename']}\n")
                 return 0
 
             if handler == "comment_delete":
@@ -1096,6 +1304,82 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     _print_json(res)
                 else:
                     sys.stdout.write(f"Deleted comment #{res['id']} on issue #{res['issue_number']}.\n")
+                return 0
+
+            if handler == "attachment_add":
+                loaded = _validate_readable_files([args.file_path], label="Attachment")
+                p, data = loaded[0]
+                att = store.add_attachment(
+                    args.issue_number,
+                    data,
+                    p.name,
+                    description=args.description or "",
+                    comment_id=args.comment_id,
+                    actor=actor,
+                )
+                if json_mode:
+                    _print_json(att)
+                else:
+                    scope_note = f" (comment #{att['comment_id']})" if att.get("comment_id") is not None else ""
+                    sys.stdout.write(
+                        f"Attachment #{att['id']} added to #{att['issue_number']}{scope_note}: "
+                        f"{att['filename']} ({att['mime_type']}, {att['size_bytes']} bytes)\n"
+                    )
+                return 0
+
+            if handler == "attachment_list":
+                num = parse_issue_number(args.issue_number)
+                atts = store.list_attachments(num, comment_id=args.comment_id)
+                if json_mode:
+                    _print_json({"issue_number": num, "attachments": atts})
+                else:
+                    sys.stdout.write(f"Attachments for #{num} ({len(atts)}):\n")
+                    for att in atts:
+                        scope_note = f" [comment #{att['comment_id']}]" if att.get("comment_id") is not None else ""
+                        desc_note = f" — {att['description']}" if att.get("description") else ""
+                        sys.stdout.write(
+                            f"  [{att['id']}] {att['filename']} ({att['mime_type']}, {att['size_bytes']} bytes){scope_note}{desc_note}\n"
+                        )
+                return 0
+
+            if handler == "attachment_download":
+                file_path, meta = store.get_attachment(args.issue_number, args.attachment_id)
+                if args.output:
+                    out_p = Path(args.output)
+                    if (out_p.exists() and out_p.is_dir()) or str(args.output).endswith(("/", "\\")):
+                        dest = out_p / meta["filename"]
+                    else:
+                        dest = out_p
+                else:
+                    dest = Path.cwd() / meta["filename"]
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(file_path.read_bytes())
+                res = {
+                    "downloaded": True,
+                    "id": meta["id"],
+                    "issue_number": meta["issue_number"],
+                    "filename": meta["filename"],
+                    "mime_type": meta["mime_type"],
+                    "size_bytes": meta["size_bytes"],
+                    "sha256": meta["sha256"],
+                    "output": str(dest),
+                }
+                if json_mode:
+                    _print_json(res)
+                else:
+                    sys.stdout.write(
+                        f"Downloaded attachment #{meta['id']} ({meta['filename']}, {meta['size_bytes']} bytes) to {dest}\n"
+                    )
+                return 0
+
+            if handler == "attachment_remove":
+                res = store.remove_attachment(args.issue_number, args.attachment_id, actor=actor)
+                if json_mode:
+                    _print_json(res)
+                else:
+                    sys.stdout.write(
+                        f"Removed attachment #{res['id']} ({res['filename']}) from issue #{res['issue_number']}.\n"
+                    )
                 return 0
 
             if handler == "history":
@@ -1112,6 +1396,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 return 0
 
             if handler == "export":
+                if sum(bool(x) for x in (args.archived_only, args.include_archived, args.exclude_archived)) > 1:
+                    raise ValidationError("Cannot combine --exclude-archived, --include-archived, and --archived-only.")
                 filter_kwargs: dict[str, Any] = {
                     "status": args.status,
                     "priority": args.priority,
@@ -1127,10 +1413,13 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     "search": args.search,
                     "sort_by": args.sort_by,
                     "sort_order": args.sort_order,
-                    "archived_only": args.archived_only,
                 }
+                if args.archived_only:
+                    filter_kwargs["archived_only"] = True
                 if args.include_archived:
                     filter_kwargs["include_archived"] = True
+                if args.exclude_archived:
+                    filter_kwargs["include_archived"] = False
                 exported = export_issues(
                     store,
                     fmt=args.fmt,
@@ -1162,7 +1451,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     raw_payload = p.read_text(encoding="utf-8")
                 else:
                     raise ValidationError("Provide an import JSON file path or pass --stdin.")
-                res = import_issues_json(store, raw_payload, actor=actor)
+                res = import_issues_json(store, raw_payload, actor=explicit_actor)
                 if json_mode:
                     _print_json(res)
                 else:

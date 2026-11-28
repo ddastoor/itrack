@@ -43,6 +43,13 @@ ALLOWED_TAGS: frozenset[str] = frozenset(
     }
 )
 
+_CANONICAL_TAG_MAP: dict[str, str] = {
+    "b": "strong",
+    "i": "em",
+    "strike": "s",
+    "del": "s",
+}
+
 _VOID_TAGS: frozenset[str] = frozenset({"br", "hr", "img"})
 _DROP_CONTENT_TAGS: frozenset[str] = frozenset(
     {"script", "style", "iframe", "object", "embed", "svg", "math", "noscript", "template"}
@@ -96,7 +103,7 @@ class _SanitizingHTMLParser(HTMLParser):
         self._open_tags: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        tag_l = tag.lower()
+        tag_l = _CANONICAL_TAG_MAP.get(tag.lower(), tag.lower())
         if self._drop_stack:
             if tag_l not in _VOID_TAGS:
                 self._drop_stack.append(tag_l)
@@ -157,14 +164,14 @@ class _SanitizingHTMLParser(HTMLParser):
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self.handle_starttag(tag, attrs)
-        tag_l = tag.lower()
+        tag_l = _CANONICAL_TAG_MAP.get(tag.lower(), tag.lower())
         if not self._drop_stack and tag_l in ALLOWED_TAGS and tag_l not in _VOID_TAGS:
             if self._open_tags and self._open_tags[-1] == tag_l:
                 self._open_tags.pop()
                 self.parts.append(f"</{tag_l}>")
 
     def handle_endtag(self, tag: str) -> None:
-        tag_l = tag.lower()
+        tag_l = _CANONICAL_TAG_MAP.get(tag.lower(), tag.lower())
         if self._drop_stack:
             for idx in range(len(self._drop_stack) - 1, -1, -1):
                 if self._drop_stack[idx] == tag_l:

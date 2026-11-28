@@ -33,8 +33,8 @@ def _collect_issues_for_export(
     kwargs = dict(filter_kwargs or {})
     kwargs.pop("page", None)
     kwargs.pop("per_page", None)
-    # Default export includes archived issues unless caller specified archived_only/include_archived
-    if "include_archived" not in kwargs and "archived_only" not in kwargs:
+    # Default export includes archived issues unless caller specified archived_only or include_archived
+    if not kwargs.get("archived_only") and "include_archived" not in kwargs:
         kwargs["include_archived"] = True
 
     collected: list[dict[str, Any]] = []
@@ -77,12 +77,18 @@ def _collect_referenced_assets(store: IssueStore, issues: list[dict[str, Any]]) 
                 _add_asset(str(img["asset_id"]))
         for m in _ASSET_URL_RE.finditer(issue.get("description", "")):
             _add_asset(m.group(1))
+        for att in issue.get("attachments", []):
+            if att.get("asset_id"):
+                _add_asset(str(att["asset_id"]))
         for c in issue.get("comments", []):
             for img in c.get("images", []):
                 if img.get("asset_id"):
                     _add_asset(str(img["asset_id"]))
             for m in _ASSET_URL_RE.finditer(c.get("body", "")):
                 _add_asset(m.group(1))
+            for att in c.get("attachments", []):
+                if att.get("asset_id"):
+                    _add_asset(str(att["asset_id"]))
     return assets_out
 
 
@@ -99,12 +105,47 @@ def export_issues(
 
     if clean_fmt == "json":
         assets = _collect_referenced_assets(store, issues)
+        all_labels = store.list_labels()
+        has_active_filter = bool(
+            filter_kwargs
+            and any(
+                filter_kwargs.get(k) not in (None, [], "")
+                for k in (
+                    "status",
+                    "priority",
+                    "issue_type",
+                    "labels",
+                    "assignee",
+                    "reporter",
+                    "milestone",
+                    "created_from",
+                    "created_to",
+                    "updated_from",
+                    "updated_to",
+                    "search",
+                    "archived_only",
+                )
+            )
+        ) or (bool(filter_kwargs) and filter_kwargs.get("include_archived") is False)
+        if issue_number is None and not has_active_filter:
+            exported_labels = [
+                {"name": lbl["name"], "color": lbl["color"]}
+                for lbl in all_labels
+            ]
+        else:
+            used_names = {lbl_name for iss in issues for lbl_name in iss.get("labels", [])}
+            exported_labels = [
+                {"name": lbl["name"], "color": lbl["color"]}
+                for lbl in all_labels
+                if lbl["name"] in used_names
+            ]
         payload = {
             "version": 1,
             "exported_at": utc_now_iso(),
             "count": len(issues),
             "issues": issues,
             "assets": assets,
+            "labels": exported_labels,
         }
         return json.dumps(payload, indent=2)
 
@@ -125,12 +166,14 @@ def export_issues(
             "archived",
             "cloned_from",
             "comment_count",
+            "attachment_count",
             "created_at",
             "updated_at",
             "closed_at",
             "description_text",
             "description_html",
             "comments_json",
+            "attachments_json",
             "relationships_json",
         ]
         writer = csv.DictWriter(buf, fieldnames=fieldnames)
@@ -152,12 +195,14 @@ def export_issues(
                     "archived": str(bool(issue.get("archived"))).lower(),
                     "cloned_from": issue.get("cloned_from") if issue.get("cloned_from") is not None else "",
                     "comment_count": issue.get("comment_count", 0),
+                    "attachment_count": issue.get("attachment_count", len(issue.get("attachments", []))),
                     "created_at": issue.get("created_at") or "",
                     "updated_at": issue.get("updated_at") or "",
                     "closed_at": issue.get("closed_at") or "",
                     "description_text": issue.get("description_text") or "",
                     "description_html": issue.get("description") or "",
                     "comments_json": json.dumps(issue.get("comments", [])),
+                    "attachments_json": json.dumps(issue.get("attachments", [])),
                     "relationships_json": json.dumps(issue.get("relationships", [])),
                 }
             )
@@ -189,6 +234,17 @@ def export_issues(
         lines.append("")
         lines.append(render_rich_html_for_cli(issue.get("description", "")))
         lines.append("")
+
+        attachments = issue.get("attachments", [])
+        if attachments:
+            lines.append(f"### Attachments ({len(attachments)})")
+            for att in attachments:
+                scope_tag = f" [comment #{att['comment_id']}]" if att.get("comment_id") is not None else ""
+                desc_tag = f" — {att['description']}" if att.get("description") else ""
+                lines.append(
+                    f"- `{att['filename']}` ({att['mime_type']}, {att['size_bytes']} bytes){scope_tag}{desc_tag}"
+                )
+            lines.append("")
 
         rels = issue.get("relationships", [])
         if rels:
@@ -279,6 +335,9 @@ def import_issues_json(
     if not issues_raw:
         raise ValidationError("Import JSON contains no issues to import.")
 
+    if isinstance(parsed, dict) and isinstance(parsed.get("labels"), list):
+        store.restore_imported_labels(parsed["labels"])
+
     asset_map: dict[str, str] = {}
     for asset in assets_raw:
         if not isinstance(asset, dict):
@@ -290,18 +349,21 @@ def import_issues_json(
         try:
             raw_bytes = base64.b64decode(b64, validate=True)
         except Exception as exc:
-            raise ValidationError(f"Invalid base64 image data for asset '{old_id}': {exc}") from exc
+            raise ValidationError(f"Invalid base64 data for asset '{old_id}': {exc}") from exc
         saved = store.save_asset(
             raw_bytes,
-            str(asset.get("original_filename") or f"{old_id}.png"),
+            str(asset.get("original_filename") or f"{old_id}.bin"),
             mime_type=asset.get("mime_type"),
             alt=str(asset.get("alt") or ""),
+            allow_any_file=True,
         )
         asset_map[old_id] = saved["asset_id"]
 
     old_to_new_number: dict[int, int] = {}
     created_numbers: list[int] = []
     pending_relationships: list[tuple[int, str, int]] = []
+    pending_cloned_from: list[tuple[int, int]] = []
+    issue_has_activity: dict[int, bool] = {}
 
     for idx, item in enumerate(issues_raw):
         if not isinstance(item, dict):
@@ -310,38 +372,34 @@ def import_issues_json(
         if isinstance(desc_raw, str):
             desc_raw = _rewrite_asset_urls(desc_raw, asset_map)
 
-        created = store.create_issue(
-            summary=item.get("summary"),
-            description=desc_raw,
-            status=item.get("status") or "open",
-            priority=item.get("priority") or "medium",
-            issue_type=item.get("issue_type") or "task",
-            labels=item.get("labels"),
-            assignee=item.get("assignee"),
-            reporter=item.get("reporter") or actor,
-            milestone=item.get("milestone"),
-            due_date=item.get("due_date"),
-            actor=actor or item.get("reporter"),
-        )
-        new_num = int(created["number"])
-        created_numbers.append(new_num)
-        if isinstance(item.get("number"), int):
-            old_to_new_number[int(item["number"])] = new_num
-
-        if item.get("archived"):
-            store.archive_issue(new_num, actor=actor)
-
+        comment_bodies: list[tuple[dict[str, Any], str]] = []
         for comment in item.get("comments") or []:
             if not isinstance(comment, dict):
                 continue
             body_raw = comment.get("body")
             if isinstance(body_raw, str):
                 body_raw = _rewrite_asset_urls(body_raw, asset_map)
-            store.add_comment(
-                new_num,
-                body_raw,
-                author=comment.get("author") or actor,
-            )
+            comment_bodies.append((comment, body_raw))  # type: ignore[arg-type]
+
+        old_cf = item.get("cloned_from")
+        cloned_from_mapped = (
+            old_to_new_number.get(old_cf, old_cf) if isinstance(old_cf, int) else None
+        )
+
+        new_num, has_restored_activity = store.restore_imported_issue(
+            item,
+            desc_html=desc_raw,  # type: ignore[arg-type]
+            asset_map=asset_map,
+            comment_bodies=comment_bodies,
+            cloned_from_mapped=cloned_from_mapped,
+            actor=actor,
+        )
+        created_numbers.append(new_num)
+        issue_has_activity[new_num] = has_restored_activity
+        if isinstance(item.get("number"), int):
+            old_to_new_number[int(item["number"])] = new_num
+        if isinstance(old_cf, int) and old_cf not in old_to_new_number:
+            pending_cloned_from.append((new_num, old_cf))
 
         for rel in item.get("relationships") or []:
             if not isinstance(rel, dict):
@@ -353,11 +411,22 @@ def import_issues_json(
             if rt in VALID_RELATIONSHIP_TYPES and isinstance(tgt, int):
                 pending_relationships.append((new_num, rt, tgt))
 
+    for new_num, old_cf in pending_cloned_from:
+        mapped_cf = old_to_new_number.get(old_cf)
+        if mapped_cf is not None and mapped_cf != new_num:
+            store.update_imported_cloned_from(new_num, mapped_cf)
+
     for src_new, rt, old_tgt in pending_relationships:
         tgt_new = old_to_new_number.get(old_tgt)
         if tgt_new and tgt_new != src_new:
             try:
-                store.add_relationship(src_new, rt, tgt_new, actor=actor)
+                store.restore_imported_relationship(
+                    src_new,
+                    rt,
+                    tgt_new,
+                    log_activity=not issue_has_activity.get(src_new, False),
+                    actor=actor,
+                )
             except Exception:
                 pass
 
