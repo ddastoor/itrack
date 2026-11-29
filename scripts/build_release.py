@@ -346,7 +346,9 @@ A self-contained, drop-in issue tracker designed for **both AI agents and humans
    ```
 
 ### What's New in v{version}
-- **Reliability & Bug-Hunt Hardening Sweep:**
+- **AI Agent Status Lifecycle Protocol (`--self-learn` & Bootstrap Guide):**
+  - Updated `itrack.py --self-learn`, `--self-learn --json` (`status_lifecycle_first` & `change_first_check_existing` rules), and `INSTALLATION-INSTRUCTIONS.md` so AI agents update the issue tracker status lifecycle first on every new or continuing change (`open` upon initial issue creation -> `in_progress` immediately on starting/resuming work -> continuous progress comments and ticket lifecycle transitions across `open`, `in_progress`, `blocked`, `resolved`, and `closed`).
+- **Reliability & Bug-Hunt Hardening Sweep (since v1.1.1):**
   - Fixed multi-version `.egg` loading order in `itrack.py` and `itrack-server.py` (parsed semver + matching Python minor tag precedence).
   - Hardened RichText/HTML/CommonMark sanitization (`<embed>` & self-closing drop tags no longer truncate content, `[SYNC-POINT]: <token>` preserved against CommonMark reference folding, Markdown `data:image/*` parity, control-char stripping, and `<pre><code>` preservation across `append_comment` & import).
   - Hardened SQLite provenance & FTS5 search (`file:` URI encoding for `#`/`?`/`%` paths, fail-closed `server.json`, Unicode case-folded & punctuated query search, 64-bit integer & ASCII digit guards, inbound `duplicated_by` unlinking).

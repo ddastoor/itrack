@@ -581,6 +581,8 @@ class TestSelfDiscoveryLadder:
             "Anti-Pitfall",
             "DO NOT MODIFY iTrack SOURCE CODE AT ALL",
             "Never Modify iTrack System Source Code",
+            "first appropriately update the issue tracker status lifecycle",
+            "itrack.py status <N> in_progress --json",
         ]
         for tok in required_prompt_concepts:
             assert tok in prompt, f"Missing '{tok}' in `itrack.py --self-learn` prompt"
@@ -617,6 +619,11 @@ class TestSelfDiscoveryLadder:
         assert "NEVER modify" in payload["rules"]["never_modify_itrack_source"]
         assert "change_first_check_existing" in payload["rules"]
         assert "todo" in payload["rules"]["change_first_check_existing"]
+        assert "open" in payload["rules"]["change_first_check_existing"]
+        assert "in_progress" in payload["rules"]["change_first_check_existing"]
+        assert "status_lifecycle_first" in payload["rules"]
+        assert "open" in payload["rules"]["status_lifecycle_first"]
+        assert "in_progress" in payload["rules"]["status_lifecycle_first"]
         assert "progress_comments_and_attachments" in payload["rules"]
         assert "space_discretion_and_discipline" in payload["rules"]
         assert "sync_point_handoff" in payload["rules"]
@@ -659,7 +666,9 @@ class TestSelfDiscoveryLadder:
             "--append",
             "--status",
             SYNC_POINT_MARKER,
-            "Check Existing Issues First",
+            "Check Existing Issues",
+            "in_progress",
+            "lifecycle",
             "self-generated",
             "--summary",
             "--description",
