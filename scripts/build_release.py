@@ -20,6 +20,7 @@ import sys
 import tempfile
 import urllib.request
 import zipfile
+import zlib
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -59,12 +60,14 @@ def build_compiled_egg(egg_path: Path, version: str) -> list[str]:
 
     pyc_names: list[str] = []
     sources_entries: list[str] = []
+    universal_sources: dict[str, str] = {}
 
     egg_path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(egg_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for py_file in py_files:
             src_bytes = py_file.read_bytes()
             src_text = src_bytes.decode("utf-8")
+            universal_sources[py_file.stem] = src_text
             rel_mod_path = f"itrack_core/{py_file.name}"
             code_obj = compile(src_text, rel_mod_path, "exec", dont_inherit=True)
             header = importlib.util.MAGIC_NUMBER + struct.pack(
@@ -79,12 +82,18 @@ def build_compiled_egg(egg_path: Path, version: str) -> list[str]:
             pyc_names.append(pyc_arcname)
             sources_entries.append(pyc_arcname)
 
+        universal_blob = zlib.compress(
+            json.dumps(universal_sources, sort_keys=True, ensure_ascii=False).encode("utf-8"),
+            level=9,
+        )
+        _write_zip_entry(zf, "EGG-INFO/universal_core.zlib", universal_blob, mode=0o644)
+
         pkg_info = (
             "Metadata-Version: 2.1\n"
             "Name: itrack-core\n"
             f"Version: {version}\n"
             "Summary: Compiled core package for the iTrack CLI and Web UI issue tracker\n"
-            f"Requires-Python: =={sys.version_info.major}.{sys.version_info.minor}.*\n"
+            "Requires-Python: >=3.10,<3.14\n"
         ).encode("utf-8")
         _write_zip_entry(zf, "EGG-INFO/PKG-INFO", pkg_info, mode=0o644)
         _write_zip_entry(zf, "EGG-INFO/top_level.txt", b"itrack_core\n", mode=0o644)
@@ -92,15 +101,63 @@ def build_compiled_egg(egg_path: Path, version: str) -> list[str]:
         _write_zip_entry(
             zf,
             "EGG-INFO/SOURCES.txt",
-            ("\n".join([*sources_entries, "EGG-INFO/PKG-INFO", "EGG-INFO/top_level.txt", "EGG-INFO/zip-safe"]) + "\n").encode("utf-8"),
+            (
+                "\n".join(
+                    [
+                        *sources_entries,
+                        "EGG-INFO/PKG-INFO",
+                        "EGG-INFO/top_level.txt",
+                        "EGG-INFO/zip-safe",
+                        "EGG-INFO/universal_core.zlib",
+                    ]
+                )
+                + "\n"
+            ).encode("utf-8"),
             mode=0o644,
         )
 
     return pyc_names
 
 
+def _compile_extra_host_egg(py_exe: str, egg_path: Path, version: str) -> bool:
+    """Compile a bytecode .egg using another installed host Python 3.10-3.13 interpreter if present."""
+    core_dir = REPO_ROOT / "itrack_core"
+    helper = (
+        "import importlib.util, json, marshal, pathlib, struct, sys, zipfile, zlib\n"
+        f"core_dir = pathlib.Path({str(core_dir)!r})\n"
+        f"egg_path = pathlib.Path({str(egg_path)!r})\n"
+        f"version = {version!r}\n"
+        "py_files = sorted(core_dir.glob('*.py'))\n"
+        "universal_sources = {}\n"
+        "sources_entries = []\n"
+        "with zipfile.ZipFile(egg_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:\n"
+        "    for pf in py_files:\n"
+        "        sb = pf.read_bytes()\n"
+        "        st = sb.decode('utf-8')\n"
+        "        universal_sources[pf.stem] = st\n"
+        "        co = compile(st, f'itrack_core/{pf.name}', 'exec', dont_inherit=True)\n"
+        "        hdr = importlib.util.MAGIC_NUMBER + struct.pack('<III', 0, 1732838400, len(sb) & 0xFFFFFFFF)\n"
+        "        arc = f'itrack_core/{pf.stem}.pyc'\n"
+        "        info = zipfile.ZipInfo(arc, date_time=(2026, 11, 29, 0, 0, 0))\n"
+        "        zf.writestr(info, hdr + marshal.dumps(co))\n"
+        "        sources_entries.append(arc)\n"
+        "    ub = zlib.compress(json.dumps(universal_sources, sort_keys=True).encode('utf-8'), 9)\n"
+        "    zf.writestr(zipfile.ZipInfo('EGG-INFO/universal_core.zlib', date_time=(2026, 11, 29, 0, 0, 0)), ub)\n"
+        "    zf.writestr(zipfile.ZipInfo('EGG-INFO/PKG-INFO', date_time=(2026, 11, 29, 0, 0, 0)), (\n"
+        "        f'Metadata-Version: 2.1\\nName: itrack-core\\nVersion: {version}\\nRequires-Python: >=3.10,<3.14\\n'\n"
+        "    ).encode('utf-8'))\n"
+        "    zf.writestr(zipfile.ZipInfo('EGG-INFO/top_level.txt', date_time=(2026, 11, 29, 0, 0, 0)), b'itrack_core\\n')\n"
+        "    zf.writestr(zipfile.ZipInfo('EGG-INFO/zip-safe', date_time=(2026, 11, 29, 0, 0, 0)), b'\\n')\n"
+        "    zf.writestr(zipfile.ZipInfo('EGG-INFO/SOURCES.txt', date_time=(2026, 11, 29, 0, 0, 0)), (\n"
+        "        '\\n'.join([*sources_entries, 'EGG-INFO/PKG-INFO', 'EGG-INFO/top_level.txt', 'EGG-INFO/zip-safe', 'EGG-INFO/universal_core.zlib']) + '\\n'\n"
+        "    ).encode('utf-8'))\n"
+    )
+    proc = subprocess.run([py_exe, "-B", "-c", helper], capture_output=True, text=True, check=False)
+    return proc.returncode == 0 and egg_path.is_file()
+
+
 def build_release_bundle(output_dir: Path) -> tuple[Path, Path, str, str]:
-    """Build dist/itrack-v<version>.zip containing the compiled .egg and runtime entrypoints."""
+    """Build dist/itrack-v<version>.zip containing the compiled .egg(s) with universal Python 3.10-3.13 fallback."""
     version = read_version()
     py_tag = f"py{sys.version_info.major}.{sys.version_info.minor}"
     egg_filename = f"itrack_core-{version}-{py_tag}.egg"
@@ -122,6 +179,17 @@ def build_release_bundle(output_dir: Path) -> tuple[Path, Path, str, str]:
             (f"itrack/{egg_filename}", egg_path, 0o644),
         ]
 
+        for minor in (10, 11, 12, 13):
+            cand_tag = f"py3.{minor}"
+            if cand_tag == py_tag:
+                continue
+            exe = shutil.which(f"python3.{minor}")
+            if exe:
+                extra_name = f"itrack_core-{version}-{cand_tag}.egg"
+                extra_path = tmp_dir / extra_name
+                if _compile_extra_host_egg(exe, extra_path, version):
+                    outer_files.append((f"itrack/{extra_name}", extra_path, 0o644))
+
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for arcname, src_path, mode in outer_files:
                 if not src_path.is_file():
@@ -133,20 +201,24 @@ def build_release_bundle(output_dir: Path) -> tuple[Path, Path, str, str]:
 
 
 def verify_release_bundle(zip_path: Path, egg_filename: str) -> None:
-    """Verify structure (zero .py inside itrack_core), zipimport, bare CLI, and server lifecycle."""
+    """Verify structure (zero .py inside itrack_core), zipimport, _UniversalEggFinder fallback, bare CLI, and server lifecycle."""
     with zipfile.ZipFile(zip_path, "r") as zf:
         names = zf.namelist()
-        expected = {
+        required_base = {
             "itrack/INSTALLATION-INSTRUCTIONS.md",
             "itrack/itrack.py",
             "itrack/itrack-server.py",
             "itrack/itrack-requirements.txt",
             f"itrack/{egg_filename}",
         }
-        if set(names) != expected or len(names) != 5:
-            raise AssertionError(f"Unexpected outer zip entries: {names} vs {sorted(expected)}")
+        missing_base = required_base - set(names)
+        if missing_base:
+            raise AssertionError(f"Missing required outer zip entries: {sorted(missing_base)} in {names}")
         if any("itrack_core/" in n and n.endswith(".py") for n in names):
             raise AssertionError(f"Found raw itrack_core .py source in outer zip: {names}")
+        egg_entries = [n for n in names if n.startswith("itrack/itrack_core-") and n.endswith(".egg")]
+        if not egg_entries:
+            raise AssertionError(f"No .egg entries found in outer zip: {names}")
 
     with tempfile.TemporaryDirectory(prefix="itrack_rel_verify_") as tmp_str:
         tmp_dir = Path(tmp_str)
@@ -162,8 +234,23 @@ def verify_release_bundle(zip_path: Path, egg_filename: str) -> None:
             missing_pycs = expected_pycs - set(egg_names)
             if missing_pycs:
                 raise AssertionError(f"Missing compiled .pyc modules in egg: {sorted(missing_pycs)}")
-            if "EGG-INFO/PKG-INFO" not in egg_names or "EGG-INFO/top_level.txt" not in egg_names:
-                raise AssertionError(f"Missing EGG-INFO metadata in egg: {egg_names}")
+            for req_meta in ("EGG-INFO/PKG-INFO", "EGG-INFO/top_level.txt", "EGG-INFO/universal_core.zlib"):
+                if req_meta not in egg_names:
+                    raise AssertionError(f"Missing {req_meta} in egg: {egg_names}")
+
+        # Verify _UniversalEggFinder fallback when only a non-matching Python tag .egg is present
+        fallback_dir = tmp_dir / "fallback_test"
+        fallback_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(tmp_dir / "itrack" / "itrack.py", fallback_dir / "itrack.py")
+        shutil.copy2(extracted_egg, fallback_dir / "itrack_core-1.1.3-py3.11.egg")
+        fb_ver = subprocess.run(
+            [sys.executable, "-B", "-S", str(fallback_dir / "itrack.py"), "--version"],
+            cwd=str(fallback_dir),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert fb_ver.stdout.strip().startswith("itrack "), f"Unexpected fallback version output: {fb_ver.stdout}"
 
         # Verify zipimport loads itrack_core from the .egg (.pyc)
         imp_check = subprocess.run(

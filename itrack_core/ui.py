@@ -470,6 +470,73 @@ _SPA_HTML = r"""<!DOCTYPE html>
     background: var(--surface-muted);
   }
   .mono { font-family: var(--mono); font-size: 12px; }
+  :root[data-theme="dark"] {
+    --bg: #0b1120;
+    --surface: #111827;
+    --surface-muted: #1e293b;
+    --border: #334155;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --primary: #3b82f6;
+    --primary-hover: #2563eb;
+    --danger: #ef4444;
+    --danger-hover: #dc2626;
+    --shadow: 0 2px 12px rgba(0, 0, 0, 0.35);
+  }
+  :root[data-theme="dark"] .app-header { background: #020617; border-bottom: 1px solid var(--border); }
+  :root[data-theme="dark"] input, :root[data-theme="dark"] select, :root[data-theme="dark"] textarea {
+    background: #0f172a; color: var(--text); border-color: var(--border);
+  }
+  :root[data-theme="dark"] tr:hover { background: #1e293b; }
+  .live-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 11px; padding: 3px 8px; border-radius: 999px;
+    background: #1e293b; color: #cbd5e1; border: 1px solid #334155;
+  }
+  .live-pill[data-state="connected"] { color: #86efac; border-color: #166534; }
+  .live-pill[data-state="disconnected"] { color: #fca5a5; border-color: #991b1b; }
+  .saved-views-bar {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border);
+  }
+  .view-chip {
+    display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px;
+    border-radius: 999px; border: 1px solid var(--border); background: var(--surface-muted);
+    font-size: 12px; cursor: pointer;
+  }
+  .row-active { outline: 2px solid var(--primary); outline-offset: -2px; }
+  .badge-ready { background: #dcfce7; color: #166534; }
+  .board-columns {
+    display: grid; grid-template-columns: repeat(5, minmax(220px, 1fr)); gap: 12px; overflow-x: auto;
+  }
+  .board-col {
+    background: var(--surface-muted); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 10px; min-height: 220px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .board-col-header {
+    display: flex; justify-content: space-between; align-items: center; font-weight: 700; font-size: 13px;
+  }
+  .board-card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+    padding: 9px; box-shadow: var(--shadow); cursor: grab; display: flex; flex-direction: column; gap: 6px;
+  }
+  .board-swimlane { margin-bottom: 16px; border: 1px solid var(--border); border-radius: var(--radius); padding: 10px; background: var(--surface); }
+  .progress-track { width: 100%; height: 8px; background: var(--border); border-radius: 999px; overflow: hidden; margin: 6px 0; }
+  .progress-fill { height: 100%; background: var(--success); transition: width 0.2s ease; }
+  .stats-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 10px; margin-bottom: 16px; }
+  .stat-card { background: var(--surface-muted); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px; }
+  .stat-val { font-size: 22px; font-weight: 700; margin-top: 4px; }
+  .bar-row { display: grid; grid-template-columns: 110px 1fr 48px; gap: 8px; align-items: center; margin: 5px 0; font-size: 12px; }
+  .bar-track { height: 10px; background: var(--border); border-radius: 999px; overflow: hidden; }
+  .bar-fill { height: 100%; background: var(--primary); }
+  .dag-wrap { border: 1px solid var(--border); border-radius: 6px; padding: 10px; overflow-x: auto; background: var(--surface-muted); }
+  .palette-results { max-height: 320px; overflow-y: auto; margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+  .palette-item {
+    text-align: left; width: 100%; padding: 8px 10px; border: 1px solid var(--border);
+    border-radius: 6px; background: var(--surface-muted); color: var(--text); cursor: pointer;
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .palette-item:hover { border-color: var(--primary); }
 </style>
 </head>
 <body>
@@ -478,12 +545,19 @@ _SPA_HTML = r"""<!DOCTYPE html>
       <span>iTrack</span>
       <div class="nav-group">
         <button class="btn btn-nav" data-testid="nav-issues">Issues</button>
+        <button class="btn btn-nav" data-testid="nav-board">Board</button>
+        <button class="btn btn-nav" data-testid="nav-stats">Stats</button>
         <button class="btn btn-nav" data-testid="nav-labels">Labels</button>
         <button class="btn btn-nav" data-testid="nav-export-import">Export / Import</button>
         <button class="btn btn-nav" data-testid="nav-features">Features / Help</button>
       </div>
     </div>
     <div class="header-actions">
+      <span class="live-pill" data-testid="live-sync-status" data-state="connecting">Live: connecting</span>
+      <button class="btn btn-nav" data-testid="btn-open-command-palette" title="Command Palette (Ctrl/Cmd+K)">Cmd+K</button>
+      <button class="btn btn-nav" data-testid="btn-theme-toggle" title="Toggle Dark/Light Theme">Theme</button>
+      <button class="btn btn-nav" data-testid="btn-git-sync-header" title="Scan Git Commits">Git Sync</button>
+      <button class="btn btn-nav" data-testid="btn-claim-next" title="Claim Top Ready Issue">Claim Next</button>
       <div class="jump-box">
         <input type="text" data-testid="issue-jump-input" placeholder="#1" aria-label="Jump to issue number" />
         <button class="btn btn-nav" data-testid="btn-issue-jump">Go</button>
@@ -586,6 +660,15 @@ _SPA_HTML = r"""<!DOCTYPE html>
               <option value="only">Archived only</option>
             </select>
           </div>
+          <div class="field-group">
+            <label>Parent #</label>
+            <input type="text" data-testid="filter-parent" placeholder="Parent #" />
+          </div>
+          <div class="field-group" style="justify-content:flex-end;">
+            <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer; font-size:12px;">
+              <input type="checkbox" data-testid="filter-ready-only" /> Ready Queue Only
+            </label>
+          </div>
         </div>
 
         <div class="filter-actions">
@@ -606,6 +689,15 @@ _SPA_HTML = r"""<!DOCTYPE html>
               <option value="desc">desc</option>
             </select>
           </span>
+        </div>
+
+        <div class="saved-views-bar" data-testid="saved-views-bar">
+          <strong style="font-size:12px; color:var(--muted);">Saved Views:</strong>
+          <select data-testid="saved-view-select" style="width:auto; min-width:160px;">
+            <option value="">-- Select Saved View --</option>
+          </select>
+          <button type="button" class="btn btn-sm" data-testid="btn-save-current-view">Save Current View</button>
+          <div data-testid="saved-view-chips" style="display:flex; gap:6px; flex-wrap:wrap;"></div>
         </div>
       </div>
 
@@ -693,6 +785,55 @@ _SPA_HTML = r"""<!DOCTYPE html>
       </div>
     </section>
 
+    <!-- BOARD VIEW -->
+    <section id="board-view" class="hidden" data-testid="kanban-board-view">
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px;">
+          <h2 style="margin:0;">Kanban Board</h2>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <label style="font-size:12px; color:var(--muted);">Swimlanes:</label>
+            <select data-testid="board-group-by-select">
+              <option value="none">None</option>
+              <option value="priority">Priority</option>
+              <option value="milestone">Milestone</option>
+              <option value="assignee">Assignee</option>
+            </select>
+          </div>
+        </div>
+        <div id="board-container"></div>
+      </div>
+    </section>
+
+    <!-- STATS VIEW -->
+    <section id="stats-view" class="hidden" data-testid="stats-view">
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px;">
+          <h2 style="margin:0;">Workspace Pulse &amp; Analytics</h2>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <input type="text" data-testid="stats-milestone-filter" placeholder="Filter milestone..." style="width:180px;" />
+            <button type="button" class="btn btn-sm btn-primary" data-testid="btn-refresh-stats">Refresh</button>
+          </div>
+        </div>
+        <div class="stats-cards">
+          <div class="stat-card"><div style="font-size:12px; color:var(--muted);">Total Issues</div><div class="stat-val" data-testid="stats-total-issues">0</div></div>
+          <div class="stat-card"><div style="font-size:12px; color:var(--muted);">Ready Queue</div><div class="stat-val" data-testid="stats-ready-count">0</div></div>
+          <div class="stat-card"><div style="font-size:12px; color:var(--muted);">Blocked</div><div class="stat-val" data-testid="stats-blocked-count">0</div></div>
+          <div class="stat-card"><div style="font-size:12px; color:var(--muted);">Avg Lead Time (h)</div><div class="stat-val" data-testid="stats-avg-lead-time">-</div></div>
+          <div class="stat-card"><div style="font-size:12px; color:var(--muted);">Avg Cycle Time (h)</div><div class="stat-val" data-testid="stats-avg-cycle-time">-</div></div>
+          <div class="stat-card"><div style="font-size:12px; color:var(--muted);">Checklist Burnup</div><div class="stat-val" data-testid="stats-checklist-progress">0/0</div></div>
+        </div>
+        <div class="form-grid">
+          <div class="card" style="margin:0;"><h3 style="margin-top:0;">By Status</h3><div data-testid="stats-status-bars"></div></div>
+          <div class="card" style="margin:0;"><h3 style="margin-top:0;">By Priority</h3><div data-testid="stats-priority-bars"></div></div>
+          <div class="card" style="margin:0;"><h3 style="margin-top:0;">By Type</h3><div data-testid="stats-type-bars"></div></div>
+        </div>
+        <h3 style="margin-top:18px;">Milestones</h3>
+        <div data-testid="stats-milestones-list"></div>
+        <h3 style="margin-top:18px;">Actor Throughput (Human vs Agent)</h3>
+        <div data-testid="stats-actor-throughput"></div>
+      </div>
+    </section>
+
     <!-- DETAIL VIEW -->
     <section id="detail-view" class="hidden" data-testid="issue-detail-view">
       <div class="card">
@@ -703,9 +844,11 @@ _SPA_HTML = r"""<!DOCTYPE html>
               <span data-testid="detail-number">#1</span>
               <span data-testid="detail-summary">Summary</span>
               <span class="badge hidden" data-testid="detail-archived-badge">ARCHIVED</span>
+              <span class="badge badge-ready hidden" data-testid="detail-ready-badge">READY</span>
             </h2>
           </div>
           <div class="detail-actions">
+            <button class="btn btn-sm btn-primary" data-testid="btn-claim-issue">Claim</button>
             <select data-testid="detail-status-select">
               <option value="open">open</option>
               <option value="in_progress">in_progress</option>
@@ -741,6 +884,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <div><strong>Created:</strong> <span class="mono" data-testid="detail-created-at"></span></div>
           <div><strong>Updated:</strong> <span class="mono" data-testid="detail-updated-at"></span></div>
           <div><strong>Closed:</strong> <span class="mono" data-testid="detail-closed-at"></span></div>
+          <div><strong>Claimed By:</strong> <span data-testid="detail-claimed-by">-</span></div>
+          <div><strong>Claimed At:</strong> <span class="mono" data-testid="detail-claimed-at">-</span></div>
+          <div><strong>Parent:</strong> <span data-testid="detail-parent"><a class="clickable-link hidden" data-testid="detail-parent-link"></a><span id="detail-parent-none">none</span></span></div>
         </div>
 
         <div style="margin:10px 0;">
@@ -809,6 +955,10 @@ _SPA_HTML = r"""<!DOCTYPE html>
               <label>Labels (csv)</label>
               <input type="text" data-testid="edit-labels-input" />
             </div>
+            <div class="field-group">
+              <label>Parent Issue #</label>
+              <input type="text" data-testid="edit-parent-input" placeholder="e.g. 1 (blank to clear)" />
+            </div>
           </div>
           <div class="field-group">
             <label>Rich-Text Description *</label>
@@ -850,6 +1000,26 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <div class="error-banner hidden" data-testid="attachment-upload-error" style="margin-top:8px;"></div>
         </section>
 
+        <section data-testid="issue-checklist-section" style="margin-top:20px;">
+          <h3>Acceptance Checklist (<span data-testid="checklist-progress-label">0/0</span>)</h3>
+          <div class="progress-track"><div class="progress-fill" data-testid="checklist-progress-bar" style="width:0%;"></div></div>
+          <div data-testid="checklist-items-list"></div>
+          <div style="display:flex; gap:8px; margin-top:8px; align-items:center;">
+            <input type="text" data-testid="checklist-add-input" placeholder="Add checklist item..." style="max-width:360px;" />
+            <button type="button" class="btn btn-sm btn-primary" data-testid="btn-add-checklist-item">Add Item</button>
+          </div>
+        </section>
+
+        <section data-testid="issue-subissues-section" style="margin-top:20px;">
+          <h3>Sub-Issues (<span data-testid="subissues-progress">0/0</span>)</h3>
+          <div data-testid="subissues-list"></div>
+          <div style="display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; align-items:center;">
+            <input type="text" data-testid="subissue-summary-input" placeholder="Sub-issue summary..." style="max-width:260px;" />
+            <input type="text" data-testid="subissue-desc-input" placeholder="Sub-issue description..." style="max-width:260px;" />
+            <button type="button" class="btn btn-sm btn-primary" data-testid="btn-add-subissue">+ Add Sub-Issue</button>
+          </div>
+        </section>
+
         <h3 style="margin-top:20px;">Relationships</h3>
         <div data-testid="relationships-list"></div>
         <div style="display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; align-items:center;">
@@ -862,6 +1032,32 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <input type="text" data-testid="relationship-target-input" placeholder="Target # (e.g. 2)" style="width:140px;" />
           <button class="btn btn-sm" data-testid="btn-add-relationship">Add Link</button>
         </div>
+
+        <section data-testid="dependency-graph-section" style="margin-top:20px;">
+          <h3>Dependency Graph (DAG)</h3>
+          <div class="dag-wrap">
+            <svg data-testid="dependency-graph-svg" width="600" height="120" style="display:block; max-width:100%;"></svg>
+            <div class="hidden" data-testid="dependency-graph-empty" style="color:var(--muted); font-size:13px;">No blocking dependencies for this issue.</div>
+          </div>
+        </section>
+
+        <section data-testid="issue-commits-section" style="margin-top:20px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+            <h3 style="margin:0;">Git Commits</h3>
+            <button type="button" class="btn btn-sm" data-testid="btn-git-sync">Sync Git Commits</button>
+          </div>
+          <div data-testid="commits-list" style="margin-top:8px;"></div>
+          <div style="display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; align-items:center;">
+            <input type="text" data-testid="commit-sha-input" placeholder="Commit SHA (7-40 hex)" style="width:180px;" />
+            <input type="text" data-testid="commit-subject-input" placeholder="Commit subject (optional)" style="width:240px;" />
+            <select data-testid="commit-kind-select">
+              <option value="refs">refs</option>
+              <option value="fixes">fixes</option>
+              <option value="closes">closes</option>
+            </select>
+            <button type="button" class="btn btn-sm" data-testid="btn-link-commit">Link Commit</button>
+          </div>
+        </section>
 
         <h3 style="margin-top:22px;">Comments</h3>
         <div data-testid="comments-list"></div>
@@ -953,6 +1149,10 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <div class="field-group">
             <label>Due Date</label>
             <input type="date" data-testid="create-due-date-input" />
+          </div>
+          <div class="field-group">
+            <label>Parent Issue #</label>
+            <input type="text" data-testid="create-parent-input" placeholder="e.g. 1 (optional)" />
           </div>
           <div class="field-group">
             <label>Initial Link Type</label>
@@ -1047,6 +1247,51 @@ _SPA_HTML = r"""<!DOCTYPE html>
         </div>
         <div data-testid="features-workspace-info" class="meta-grid" style="margin-bottom:12px;"></div>
         <div data-testid="features-list"></div>
+        <section data-testid="features-mcp-panel" style="margin-top:16px; border-top:1px solid var(--border); padding-top:12px;">
+          <h3 style="margin:0 0 8px;">Built-in MCP Server Tools (<code class="mono">itrack.py mcp</code>)</h3>
+          <div data-testid="mcp-tools-list"></div>
+        </section>
+      </div>
+    </div>
+
+    <!-- SAVE VIEW MODAL -->
+    <div class="modal-backdrop hidden" data-testid="save-view-modal">
+      <div class="modal-card" style="max-width:480px;">
+        <div class="modal-header">
+          <h2>Save Current View</h2>
+          <button class="btn btn-sm" data-testid="btn-save-view-cancel">Close</button>
+        </div>
+        <div class="field-group">
+          <label>View Name *</label>
+          <input type="text" data-testid="save-view-name-input" placeholder="e.g. ready-bugs" />
+        </div>
+        <div class="field-group" style="margin-top:8px;">
+          <label>Description</label>
+          <input type="text" data-testid="save-view-desc-input" placeholder="Optional description" />
+        </div>
+        <div class="field-group" style="margin-top:8px;">
+          <label>Display Mode</label>
+          <select data-testid="save-view-mode-select">
+            <option value="table">table</option>
+            <option value="board">board</option>
+          </select>
+        </div>
+        <div class="error-banner hidden" data-testid="save-view-error" style="margin-top:10px;"></div>
+        <div class="modal-footer">
+          <button class="btn btn-primary" data-testid="btn-save-view-submit">Save View</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- COMMAND PALETTE MODAL -->
+    <div class="modal-backdrop hidden" data-testid="command-palette-modal">
+      <div class="modal-card" style="max-width:560px;">
+        <div class="modal-header">
+          <h2>Command Palette</h2>
+          <button class="btn btn-sm" id="btn-close-command-palette">Esc</button>
+        </div>
+        <input type="text" data-testid="command-palette-input" placeholder="Type command, #issue, or view name..." />
+        <div class="palette-results" data-testid="command-palette-results"></div>
       </div>
     </div>
 
@@ -1087,6 +1332,14 @@ _SPA_HTML = r"""<!DOCTYPE html>
     updated_from: "",
     updated_to: "",
     archived: "exclude",
+    ready_only: false,
+    parent_number: "",
+    boardGroupBy: "none",
+    activeView: "list",
+    savedViews: [],
+    activeRowIdx: -1,
+    eventSource: null,
+    sseRefreshTimer: null,
     selectedNumbers: new Set(),
     currentItems: [],
     currentIssue: null,
@@ -1982,6 +2235,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
     if (state.archived === "include") params.set("include_archived", "true");
     else if (state.archived === "only") params.set("archived_only", "true");
     else params.set("include_archived", "false");
+    if (state.ready_only) params.set("ready_only", "true");
+    if (state.parent_number) params.set("parent_number", state.parent_number);
     return params;
   }
 
@@ -1999,6 +2254,10 @@ _SPA_HTML = r"""<!DOCTYPE html>
     state.updated_from = byTestId("filter-updated-from").value;
     state.updated_to = byTestId("filter-updated-to").value;
     state.archived = byTestId("filter-archived").value;
+    const fParent = byTestId("filter-parent");
+    state.parent_number = fParent ? fParent.value.trim() : "";
+    const fReady = byTestId("filter-ready-only");
+    state.ready_only = Boolean(fReady && fReady.checked);
     state.sort_by = byTestId("sort-by-select").value;
     state.sort_order = byTestId("sort-order-select").value;
     state.per_page = parseInt(byTestId("pagination-per-page").value, 10) || 10;
@@ -2033,6 +2292,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
       }
       const tbody = qs("#issue-table-body");
       tbody.innerHTML = "";
+      state.activeRowIdx = -1;
       const emptyEl = byTestId("issue-list-empty");
       if (state.currentItems.length === 0) {
         emptyEl.classList.remove("hidden");
@@ -2045,10 +2305,23 @@ _SPA_HTML = r"""<!DOCTYPE html>
           const labelsHtml = (item.labels || [])
             .map((l) => `<span class="label-chip">${esc(l)}</span>`)
             .join("");
+          const clProg = item.checklist_progress || { done: 0, total: 0 };
+          const clBadge = clProg.total > 0
+            ? ` <span class="badge" data-testid="issue-checklist-progress-${item.number}">${clProg.done}/${clProg.total}</span>`
+            : "";
+          const readyBadge = item.is_ready
+            ? ` <span class="badge badge-ready" data-testid="issue-ready-badge-${item.number}">ready</span>`
+            : "";
+          const parentBadge = item.parent_number
+            ? ` <span class="badge" data-testid="issue-parent-badge-${item.number}">parent:#${esc(item.parent_number)}</span>`
+            : "";
+          const claimBtn = item.is_ready
+            ? ` <button type="button" class="btn btn-sm" data-testid="btn-claim-issue-${item.number}">Claim</button>`
+            : "";
           tr.innerHTML = `
             <td><input type="checkbox" data-testid="issue-checkbox-${item.number}" ${checked} /></td>
             <td><a class="clickable-link" data-testid="issue-number-${item.number}">${esc(item.display_id)}</a></td>
-            <td><a class="clickable-link" data-testid="issue-summary-${item.number}">${esc(item.summary)}</a>${item.archived ? ' <span class="badge">archived</span>' : ''}</td>
+            <td><a class="clickable-link" data-testid="issue-summary-${item.number}">${esc(item.summary)}</a>${item.archived ? ' <span class="badge">archived</span>' : ''}${readyBadge}${clBadge}${parentBadge}${claimBtn}</td>
             <td><span class="badge status-${esc(item.status)}" data-testid="issue-status-${item.number}">${esc(item.status)}</span></td>
             <td><span class="badge priority-${esc(item.priority)}" data-testid="issue-priority-${item.number}">${esc(item.priority)}</span></td>
             <td><span class="badge type-${esc(item.issue_type)}" data-testid="issue-type-${item.number}">${esc(item.issue_type)}</span></td>
@@ -2065,6 +2338,18 @@ _SPA_HTML = r"""<!DOCTYPE html>
           });
           byTestId(`issue-number-${item.number}`, tr).addEventListener("click", () => openIssueDetail(item.number));
           byTestId(`issue-summary-${item.number}`, tr).addEventListener("click", () => openIssueDetail(item.number));
+          const cBtn = byTestId(`btn-claim-issue-${item.number}`, tr);
+          if (cBtn) {
+            cBtn.addEventListener("click", async (e) => {
+              e.stopPropagation();
+              try {
+                const claimed = await apiFetch(`/api/issues/${item.number}/claim`, { method: "POST" });
+                openIssueDetail(claimed.number);
+              } catch (err) {
+                showGlobalError(err.message);
+              }
+            });
+          }
           tbody.appendChild(tr);
         }
       }
@@ -2083,14 +2368,57 @@ _SPA_HTML = r"""<!DOCTYPE html>
     }
   }
 
-  function showListView() {
+  function setHashRoute(hashStr) {
+    if (window.location.hash !== hashStr) {
+      try {
+        window.history.replaceState(null, "", hashStr);
+      } catch (_) {
+        window.location.hash = hashStr;
+      }
+    }
+  }
+
+  function showOnlySection(sectionId) {
+    ["#list-view", "#board-view", "#stats-view", "#detail-view"].forEach((id) => {
+      const el = qs(id);
+      if (el) {
+        if (id === sectionId) el.classList.remove("hidden");
+        else el.classList.add("hidden");
+      }
+    });
+  }
+
+  function showListView(opts = {}) {
     state.detailReqSeq += 1;
+    state.activeView = "list";
     clearNotFoundError();
     resetDetailTransientState(true);
-    qs("#detail-view").classList.add("hidden");
-    qs("#list-view").classList.remove("hidden");
+    showOnlySection("#list-view");
     state.currentIssue = null;
+    if (!opts.skipHash) setHashRoute("#/");
     loadIssues();
+  }
+
+  function showBoardView(opts = {}) {
+    state.detailReqSeq += 1;
+    state.activeView = "board";
+    clearNotFoundError();
+    resetDetailTransientState(true);
+    showOnlySection("#board-view");
+    state.currentIssue = null;
+    if (!opts.skipHash) setHashRoute("#/board");
+    loadBoard();
+  }
+
+  function showStatsView(opts = {}) {
+    state.detailReqSeq += 1;
+    state.activeView = "stats";
+    clearNotFoundError();
+    resetDetailTransientState(true);
+    showOnlySection("#stats-view");
+    state.currentIssue = null;
+    if (!opts.skipHash) setHashRoute("#/stats");
+    loadStats();
   }
 
   // ------------------------------------------------------------------
@@ -2173,8 +2501,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
       if (!isDifferentIssue) {
         syncOpenEditForm(issue);
       }
-      qs("#list-view").classList.add("hidden");
-      qs("#detail-view").classList.remove("hidden");
+      state.activeView = "detail";
+      showOnlySection("#detail-view");
+      if (!opts.skipHash) setHashRoute(`#/issues/${issue.number}`);
     } catch (err) {
       if (seq !== state.detailReqSeq) return;
       showNotFoundError(err.message);
@@ -2198,8 +2527,32 @@ _SPA_HTML = r"""<!DOCTYPE html>
     byTestId("detail-created-at").textContent = issue.created_at;
     byTestId("detail-updated-at").textContent = issue.updated_at;
     byTestId("detail-closed-at").textContent = issue.closed_at || "-";
+    byTestId("detail-claimed-by").textContent = issue.claimed_by || "-";
+    byTestId("detail-claimed-at").textContent = issue.claimed_at || "-";
     byTestId("detail-status-select").value = issue.status;
     byTestId("detail-type-select").value = issue.issue_type;
+
+    const parentLink = byTestId("detail-parent-link");
+    const parentNone = qs("#detail-parent-none");
+    if (issue.parent_number) {
+      parentLink.textContent = `#${issue.parent_number}`;
+      parentLink.classList.remove("hidden");
+      parentNone.classList.add("hidden");
+      parentLink.onclick = () => openIssueDetail(issue.parent_number);
+    } else {
+      parentLink.textContent = "";
+      parentLink.classList.add("hidden");
+      parentNone.classList.remove("hidden");
+      parentLink.onclick = null;
+    }
+
+    const readyBadge = byTestId("detail-ready-badge");
+    if (issue.is_ready) readyBadge.classList.remove("hidden");
+    else readyBadge.classList.add("hidden");
+    const claimBtn = byTestId("btn-claim-issue");
+    if (claimBtn) {
+      claimBtn.disabled = issue.status !== "open" || Boolean(issue.archived);
+    }
 
     const archBadge = byTestId("detail-archived-badge");
     if (issue.archived) archBadge.classList.remove("hidden");
@@ -2321,6 +2674,15 @@ _SPA_HTML = r"""<!DOCTYPE html>
       });
       relHost.appendChild(row);
     }
+
+    // Acceptance Checklist
+    renderChecklistSection(issue);
+    // Sub-Issues
+    renderSubissuesSection(issue);
+    // Git Commits
+    renderCommitsSection(issue);
+    // Dependency DAG SVG
+    loadDependencyGraph(issue.number);
 
     // Comments
     let preservedCommentDraft = null;
@@ -2541,6 +2903,658 @@ _SPA_HTML = r"""<!DOCTYPE html>
     }
   }
 
+  function renderChecklistSection(issue) {
+    const items = issue.checklist || [];
+    const prog = issue.checklist_progress || { done: 0, total: items.length, pct: 0 };
+    byTestId("checklist-progress-label").textContent = `${prog.done}/${prog.total}`;
+    byTestId("checklist-progress-bar").style.width = `${prog.pct || 0}%`;
+    const host = byTestId("checklist-items-list");
+    host.innerHTML = "";
+    for (const item of items) {
+      const row = document.createElement("div");
+      row.className = "rel-row";
+      row.setAttribute("data-testid", `checklist-item-${item.id}`);
+      row.innerHTML = `
+        <span style="display:flex; align-items:center; gap:8px; flex:1; flex-wrap:wrap;">
+          <input type="checkbox" data-testid="checklist-checkbox-${item.id}" ${item.completed ? "checked" : ""} />
+          <span data-testid="checklist-title-${item.id}" style="${item.completed ? "text-decoration:line-through; color:var(--muted);" : ""}">${esc(item.title)}</span>
+          <input type="text" class="hidden" data-testid="checklist-edit-input-${item.id}" value="${esc(item.title)}" style="max-width:260px;" />
+        </span>
+        <span style="display:flex; gap:6px; align-items:center;">
+          <button type="button" class="btn btn-sm" data-testid="btn-edit-checklist-${item.id}">Edit</button>
+          <button type="button" class="btn btn-primary btn-sm hidden" data-testid="btn-save-checklist-${item.id}">Save</button>
+          <button type="button" class="btn btn-danger btn-sm" data-testid="btn-delete-checklist-${item.id}">Delete</button>
+        </span>
+      `;
+      byTestId(`checklist-checkbox-${item.id}`, row).addEventListener("change", async () => {
+        try {
+          await apiFetch(`/api/issues/${issue.number}/checklist/${item.id}/toggle`, { method: "POST" });
+          await openIssueDetail(issue.number, { preserveTransient: true });
+        } catch (err) {
+          showGlobalError(err.message);
+        }
+      });
+      byTestId(`btn-edit-checklist-${item.id}`, row).addEventListener("click", () => {
+        byTestId(`checklist-title-${item.id}`, row).classList.add("hidden");
+        byTestId(`checklist-edit-input-${item.id}`, row).classList.remove("hidden");
+        byTestId(`btn-edit-checklist-${item.id}`, row).classList.add("hidden");
+        byTestId(`btn-save-checklist-${item.id}`, row).classList.remove("hidden");
+      });
+      byTestId(`btn-save-checklist-${item.id}`, row).addEventListener("click", async () => {
+        const newTitle = byTestId(`checklist-edit-input-${item.id}`, row).value;
+        try {
+          await apiFetch(`/api/issues/${issue.number}/checklist/${item.id}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ title: newTitle }),
+          });
+          await openIssueDetail(issue.number, { preserveTransient: true });
+        } catch (err) {
+          showGlobalError(err.message);
+        }
+      });
+      byTestId(`btn-delete-checklist-${item.id}`, row).addEventListener("click", async () => {
+        try {
+          await apiFetch(`/api/issues/${issue.number}/checklist/${item.id}`, { method: "DELETE" });
+          await openIssueDetail(issue.number, { preserveTransient: true });
+        } catch (err) {
+          showGlobalError(err.message);
+        }
+      });
+      host.appendChild(row);
+    }
+  }
+
+  function renderSubissuesSection(issue) {
+    const subs = issue.subissues || [];
+    const prog = issue.subissue_progress || { done: 0, total: subs.length, pct: 0 };
+    byTestId("subissues-progress").textContent = `${prog.done}/${prog.total}`;
+    const host = byTestId("subissues-list");
+    host.innerHTML = "";
+    for (const sub of subs) {
+      const row = document.createElement("div");
+      row.className = "rel-row";
+      row.setAttribute("data-testid", `subissue-item-${sub.number}`);
+      row.innerHTML = `
+        <span>
+          <a class="clickable-link" data-testid="subissue-link-${sub.number}">${esc(sub.display_id)}</a>
+          &mdash; ${esc(sub.summary)}
+        </span>
+        <span class="badge status-${esc(sub.status)}">${esc(sub.status)}</span>
+      `;
+      byTestId(`subissue-link-${sub.number}`, row).addEventListener("click", () => openIssueDetail(sub.number));
+      host.appendChild(row);
+    }
+  }
+
+  function renderCommitsSection(issue) {
+    const commits = issue.commits || [];
+    const host = byTestId("commits-list");
+    host.innerHTML = "";
+    for (const cm of commits) {
+      const row = document.createElement("div");
+      row.className = "rel-row";
+      row.setAttribute("data-testid", `commit-item-${cm.id}`);
+      row.innerHTML = `
+        <span>
+          <code class="mono">${esc(cm.short_sha)}</code>
+          <span class="badge">${esc(cm.link_kind)}</span>
+          <strong>${esc(cm.subject)}</strong>
+          <span style="color:var(--muted); font-size:12px;">(${esc(cm.author || "unknown")})</span>
+        </span>
+        <button type="button" class="btn btn-sm btn-danger" data-testid="btn-unlink-commit-${cm.id}">Unlink</button>
+      `;
+      byTestId(`btn-unlink-commit-${cm.id}`, row).addEventListener("click", async () => {
+        try {
+          await apiFetch(`/api/issues/${issue.number}/commits/${cm.id}`, { method: "DELETE" });
+          await openIssueDetail(issue.number, { preserveTransient: true });
+        } catch (err) {
+          showGlobalError(err.message);
+        }
+      });
+      host.appendChild(row);
+    }
+  }
+
+  async function loadDependencyGraph(issueNumber) {
+    const svg = byTestId("dependency-graph-svg");
+    const emptyEl = byTestId("dependency-graph-empty");
+    if (!svg || !emptyEl) return;
+    svg.innerHTML = "";
+    try {
+      const graph = await apiFetch(`/api/issues/${encodeURIComponent(issueNumber)}/graph`);
+      const nodes = graph.nodes || [];
+      const edges = graph.edges || [];
+      if (edges.length === 0) {
+        svg.classList.add("hidden");
+        emptyEl.classList.remove("hidden");
+        return;
+      }
+      svg.classList.remove("hidden");
+      emptyEl.classList.add("hidden");
+
+      const layers = {};
+      for (const n of nodes) {
+        const l = Number(n.layer || 0);
+        if (!layers[l]) layers[l] = [];
+        layers[l].push(n);
+      }
+      const sortedLayerKeys = Object.keys(layers).map(Number).sort((a, b) => a - b);
+      const colW = 175;
+      const rowH = 68;
+      const maxRows = Math.max(1, ...sortedLayerKeys.map((k) => layers[k].length));
+      const width = Math.max(520, sortedLayerKeys.length * colW + 40);
+      const height = Math.max(120, maxRows * rowH + 40);
+      svg.setAttribute("width", String(width));
+      svg.setAttribute("height", String(height));
+      svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+
+      const pos = {};
+      sortedLayerKeys.forEach((layerKey, colIdx) => {
+        const colNodes = layers[layerKey];
+        colNodes.forEach((n, rowIdx) => {
+          pos[n.number] = {
+            x: 24 + colIdx * colW,
+            y: 20 + rowIdx * rowH,
+            w: 136,
+            h: 44,
+          };
+        });
+      });
+
+      const ns = "http://www.w3.org/2000/svg";
+      for (const e of edges) {
+        const p1 = pos[e.from];
+        const p2 = pos[e.to];
+        if (!p1 || !p2) continue;
+        const line = document.createElementNS(ns, "line");
+        line.setAttribute("data-testid", `graph-edge-${e.from}-${e.to}`);
+        line.setAttribute("x1", String(p1.x + p1.w));
+        line.setAttribute("y1", String(p1.y + p1.h / 2));
+        line.setAttribute("x2", String(p2.x));
+        line.setAttribute("y2", String(p2.y + p2.h / 2));
+        line.setAttribute("stroke", "#64748b");
+        line.setAttribute("stroke-width", "2");
+        svg.appendChild(line);
+      }
+
+      for (const n of nodes) {
+        const p = pos[n.number];
+        const g = document.createElementNS(ns, "g");
+        g.setAttribute("data-testid", `graph-node-${n.number}`);
+        g.style.cursor = "pointer";
+        const rect = document.createElementNS(ns, "rect");
+        rect.setAttribute("x", String(p.x));
+        rect.setAttribute("y", String(p.y));
+        rect.setAttribute("width", String(p.w));
+        rect.setAttribute("height", String(p.h));
+        rect.setAttribute("rx", "6");
+        rect.setAttribute("fill", n.is_root ? "#2563eb" : "#1e293b");
+        rect.setAttribute("stroke", n.is_ready ? "#22c55e" : "#475569");
+        rect.setAttribute("stroke-width", "2");
+        const txt = document.createElementNS(ns, "text");
+        txt.setAttribute("x", String(p.x + 8));
+        txt.setAttribute("y", String(p.y + 18));
+        txt.setAttribute("fill", "#f8fafc");
+        txt.setAttribute("font-size", "12");
+        txt.setAttribute("font-weight", "bold");
+        txt.textContent = `${n.display_id} (${n.status})`;
+        const sub = document.createElementNS(ns, "text");
+        sub.setAttribute("x", String(p.x + 8));
+        sub.setAttribute("y", String(p.y + 34));
+        sub.setAttribute("fill", "#cbd5e1");
+        sub.setAttribute("font-size", "10");
+        sub.textContent = String(n.summary || "").slice(0, 18);
+        g.appendChild(rect);
+        g.appendChild(txt);
+        g.appendChild(sub);
+        g.addEventListener("click", () => openIssueDetail(n.number));
+        svg.appendChild(g);
+      }
+    } catch (_) {
+      svg.classList.add("hidden");
+      emptyEl.classList.remove("hidden");
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Saved Views, Board, Stats, Command Palette, Theme & Live SSE
+  // ------------------------------------------------------------------
+  async function loadSavedViews() {
+    try {
+      const data = await apiFetch("/api/views");
+      state.savedViews = data.views || [];
+      const sel = byTestId("saved-view-select");
+      const chips = byTestId("saved-view-chips");
+      if (sel) {
+        sel.innerHTML = '<option value="">-- Select Saved View --</option>';
+        for (const v of state.savedViews) {
+          const opt = document.createElement("option");
+          opt.value = v.name;
+          opt.textContent = `${v.name} (${v.view_mode})`;
+          sel.appendChild(opt);
+        }
+      }
+      if (chips) {
+        chips.innerHTML = "";
+        for (const v of state.savedViews) {
+          const wrap = document.createElement("span");
+          wrap.className = "view-chip";
+          wrap.setAttribute("data-testid", `saved-view-chip-${v.name}`);
+          wrap.innerHTML = `<span>${esc(v.name)}</span><button type="button" class="chip-remove" data-testid="btn-delete-saved-view-${esc(v.name)}" title="Delete saved view">&times;</button>`;
+          wrap.addEventListener("click", (e) => {
+            if (e.target && e.target.closest("button")) return;
+            applySavedView(v.name);
+          });
+          byTestId(`btn-delete-saved-view-${v.name}`, wrap).addEventListener("click", async (e) => {
+            e.stopPropagation();
+            try {
+              await apiFetch(`/api/views/${encodeURIComponent(v.name)}`, { method: "DELETE" });
+              await loadSavedViews();
+            } catch (err) {
+              showGlobalError(err.message);
+            }
+          });
+          chips.appendChild(wrap);
+        }
+      }
+    } catch (_) {}
+  }
+
+  async function applySavedView(viewRef) {
+    if (!viewRef) return;
+    try {
+      const v = await apiFetch(`/api/views/${encodeURIComponent(viewRef)}`);
+      const f = v.filters || {};
+      byTestId("search-input").value = f.search || "";
+      byTestId("filter-status").value = Array.isArray(f.status) ? (f.status[0] || "") : (f.status || "");
+      byTestId("filter-priority").value = Array.isArray(f.priority) ? (f.priority[0] || "") : (f.priority || "");
+      byTestId("filter-type").value = Array.isArray(f.issue_type) ? (f.issue_type[0] || "") : (f.issue_type || "");
+      byTestId("filter-label").value = Array.isArray(f.labels) ? f.labels.join(", ") : (f.labels || "");
+      byTestId("filter-assignee").value = f.assignee || "";
+      byTestId("filter-reporter").value = f.reporter || "";
+      byTestId("filter-milestone").value = f.milestone || "";
+      byTestId("filter-created-from").value = f.created_from || "";
+      byTestId("filter-created-to").value = f.created_to || "";
+      byTestId("filter-updated-from").value = f.updated_from || "";
+      byTestId("filter-updated-to").value = f.updated_to || "";
+      byTestId("filter-archived").value = f.archived_only ? "only" : (f.include_archived ? "include" : "exclude");
+      if (byTestId("filter-parent")) byTestId("filter-parent").value = f.parent_number || "";
+      if (byTestId("filter-ready-only")) byTestId("filter-ready-only").checked = Boolean(f.ready_only);
+      byTestId("sort-by-select").value = v.sort_by || "number";
+      byTestId("sort-order-select").value = v.sort_order || "asc";
+      state.page = 1;
+      syncStateFromFilterInputs();
+      if (v.view_mode === "board") {
+        state.boardGroupBy = v.group_by || "none";
+        const gbSel = byTestId("board-group-by-select");
+        if (gbSel) gbSel.value = state.boardGroupBy;
+        showBoardView();
+      } else {
+        showListView();
+      }
+    } catch (err) {
+      showGlobalError(err.message);
+    }
+  }
+
+  function renderBoardColumnSet(hostEl, colsObj, statuses) {
+    const grid = document.createElement("div");
+    grid.className = "board-columns";
+    for (const st of statuses) {
+      const items = (colsObj && colsObj[st]) || [];
+      const col = document.createElement("div");
+      col.className = "board-col";
+      col.setAttribute("data-testid", `board-column-${st}`);
+      col.innerHTML = `
+        <div class="board-col-header">
+          <span class="badge status-${esc(st)}">${esc(st)}</span>
+          <span data-testid="board-column-count-${esc(st)}">${items.length}</span>
+        </div>
+      `;
+      col.addEventListener("dragover", (e) => e.preventDefault());
+      col.addEventListener("drop", async (e) => {
+        e.preventDefault();
+        const numStr = e.dataTransfer ? e.dataTransfer.getData("text/plain") : "";
+        if (!numStr) return;
+        try {
+          await apiFetch(`/api/issues/${encodeURIComponent(numStr)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ status: st }),
+          });
+          await loadBoard();
+        } catch (err) {
+          showGlobalError(err.message);
+        }
+      });
+
+      for (const item of items) {
+        const card = document.createElement("div");
+        card.className = "board-card";
+        card.draggable = true;
+        card.setAttribute("data-testid", `board-card-${item.number}`);
+        card.addEventListener("dragstart", (e) => {
+          if (e.dataTransfer) e.dataTransfer.setData("text/plain", String(item.number));
+        });
+        const cl = item.checklist_progress || { done: 0, total: 0 };
+        const clHtml = cl.total > 0
+          ? `<span class="badge" data-testid="board-card-checklist-${item.number}">${cl.done}/${cl.total}</span>`
+          : "";
+        const claimHtml = item.is_ready
+          ? `<button type="button" class="btn btn-sm" data-testid="board-card-claim-${item.number}">Claim</button>`
+          : "";
+        card.innerHTML = `
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+            <a class="clickable-link" data-testid="board-card-open-${item.number}">${esc(item.display_id)}</a>
+            <span class="badge priority-${esc(item.priority)}">${esc(item.priority)}</span>
+          </div>
+          <div style="font-size:13px; font-weight:600;">${esc(item.summary)}</div>
+          <div style="display:flex; gap:4px; flex-wrap:wrap; align-items:center;">
+            <span class="badge type-${esc(item.issue_type)}">${esc(item.issue_type)}</span>
+            ${clHtml}
+            ${claimHtml}
+          </div>
+          <select data-testid="board-card-status-select-${item.number}" style="font-size:12px;">
+            ${statuses.map((s) => `<option value="${s}" ${s === item.status ? "selected" : ""}>${s}</option>`).join("")}
+          </select>
+        `;
+        byTestId(`board-card-open-${item.number}`, card).addEventListener("click", () => openIssueDetail(item.number));
+        const cBtn = byTestId(`board-card-claim-${item.number}`, card);
+        if (cBtn) {
+          cBtn.addEventListener("click", async () => {
+            try {
+              await apiFetch(`/api/issues/${item.number}/claim`, { method: "POST" });
+              await loadBoard();
+            } catch (err) {
+              showGlobalError(err.message);
+            }
+          });
+        }
+        byTestId(`board-card-status-select-${item.number}`, card).addEventListener("change", async (e) => {
+          try {
+            await apiFetch(`/api/issues/${item.number}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ status: e.target.value }),
+            });
+            await loadBoard();
+          } catch (err) {
+            showGlobalError(err.message);
+          }
+        });
+        col.appendChild(card);
+      }
+      grid.appendChild(col);
+    }
+    hostEl.appendChild(grid);
+  }
+
+  async function loadBoard() {
+    clearGlobalError();
+    const params = buildFilterQueryParams(false);
+    if (state.boardGroupBy && state.boardGroupBy !== "none") {
+      params.set("group_by", state.boardGroupBy);
+    }
+    try {
+      const data = await apiFetch(`/api/board?${params.toString()}`);
+      const container = qs("#board-container");
+      container.innerHTML = "";
+      const statuses = data.statuses || ["open", "in_progress", "blocked", "resolved", "closed"];
+      if (data.group_by && Array.isArray(data.swimlanes) && data.swimlanes.length > 0) {
+        for (const lane of data.swimlanes) {
+          const laneDiv = document.createElement("div");
+          laneDiv.className = "board-swimlane";
+          laneDiv.setAttribute("data-testid", `board-swimlane-${lane.key}`);
+          laneDiv.innerHTML = `<h3 style="margin:0 0 8px;">${esc(data.group_by)}: ${esc(lane.label)} (${lane.total})</h3>`;
+          renderBoardColumnSet(laneDiv, lane.columns, statuses);
+          container.appendChild(laneDiv);
+        }
+      } else {
+        renderBoardColumnSet(container, data.columns, statuses);
+      }
+    } catch (err) {
+      showGlobalError(err.message);
+    }
+  }
+
+  function renderBars(containerTestId, countsObj, total) {
+    const host = byTestId(containerTestId);
+    if (!host) return;
+    host.innerHTML = "";
+    const denom = Math.max(1, total || 0);
+    for (const [key, val] of Object.entries(countsObj || {})) {
+      const pct = Math.round((Number(val) / denom) * 100);
+      const row = document.createElement("div");
+      row.className = "bar-row";
+      row.innerHTML = `
+        <span>${esc(key)}</span>
+        <div class="bar-track"><div class="bar-fill" style="width:${pct}%;"></div></div>
+        <span class="mono">${esc(val)}</span>
+      `;
+      host.appendChild(row);
+    }
+  }
+
+  async function loadStats() {
+    clearGlobalError();
+    const msInput = byTestId("stats-milestone-filter");
+    const ms = msInput ? msInput.value.trim() : "";
+    const qsStr = ms ? `?milestone=${encodeURIComponent(ms)}` : "";
+    try {
+      const s = await apiFetch(`/api/stats${qsStr}`);
+      byTestId("stats-total-issues").textContent = String(s.total_issues ?? 0);
+      byTestId("stats-ready-count").textContent = String(s.ready_count ?? 0);
+      byTestId("stats-blocked-count").textContent = String(s.blocked_count ?? 0);
+      byTestId("stats-avg-lead-time").textContent = s.avg_lead_time_hours !== null && s.avg_lead_time_hours !== undefined ? String(s.avg_lead_time_hours) : "-";
+      byTestId("stats-avg-cycle-time").textContent = s.avg_cycle_time_hours !== null && s.avg_cycle_time_hours !== undefined ? String(s.avg_cycle_time_hours) : "-";
+      const cl = s.checklist_summary || { completed: 0, total: 0, completion_pct: 0 };
+      byTestId("stats-checklist-progress").textContent = `${cl.completed}/${cl.total}`;
+
+      renderBars("stats-status-bars", s.status_counts, s.total_issues);
+      renderBars("stats-priority-bars", s.priority_counts, s.total_issues);
+      renderBars("stats-type-bars", s.type_counts, s.total_issues);
+
+      const msHost = byTestId("stats-milestones-list");
+      msHost.innerHTML = "";
+      for (const m of s.milestones || []) {
+        const row = document.createElement("div");
+        row.className = "rel-row";
+        row.setAttribute("data-testid", `stats-milestone-row-${m.milestone}`);
+        row.innerHTML = `
+          <span><strong>${esc(m.milestone)}</strong> (${m.completed_issues}/${m.total} done &bull; ${m.completion_pct}% &bull; ready: ${m.ready})</span>
+          <span class="mono">checklists ${m.checklist_done}/${m.checklist_total}</span>
+        `;
+        msHost.appendChild(row);
+      }
+
+      const actHost = byTestId("stats-actor-throughput");
+      actHost.innerHTML = "";
+      const tp = s.actor_throughput || { human_events: 0, agent_events: 0, by_actor: [] };
+      const sumDiv = document.createElement("div");
+      sumDiv.style.marginBottom = "8px";
+      sumDiv.innerHTML = `<strong>Human events:</strong> ${esc(tp.human_events)} &bull; <strong>Agent events:</strong> ${esc(tp.agent_events)}`;
+      actHost.appendChild(sumDiv);
+      for (const a of tp.by_actor || []) {
+        const row = document.createElement("div");
+        row.className = "rel-row";
+        row.setAttribute("data-testid", `stats-actor-row-${a.actor}`);
+        row.innerHTML = `
+          <span><strong>${esc(a.actor)}</strong> <span class="badge">${esc(a.kind)}</span></span>
+          <span class="mono">events=${a.events} created=${a.created} claimed=${a.claimed} closed=${a.closed}</span>
+        `;
+        actHost.appendChild(row);
+      }
+    } catch (err) {
+      showGlobalError(err.message);
+    }
+  }
+
+  function buildPaletteCommands() {
+    const cmds = [
+      { label: "Go to Issues List", action: () => showListView() },
+      { label: "Go to Kanban Board", action: () => showBoardView() },
+      { label: "Go to Workspace Stats", action: () => showStatsView() },
+      { label: "Create New Issue", action: () => byTestId("btn-new-issue").click() },
+      { label: "Create New Todo", action: () => byTestId("btn-new-todo").click() },
+      { label: "Claim Next Ready Issue", action: () => byTestId("btn-claim-next").click() },
+      { label: "Toggle Dark/Light Theme", action: () => byTestId("btn-theme-toggle").click() },
+      { label: "Open Features & MCP Help", action: () => byTestId("nav-features").click() },
+    ];
+    for (const v of state.savedViews || []) {
+      cmds.push({ label: `Run Saved View: ${v.name}`, action: () => applySavedView(v.name) });
+    }
+    for (const it of state.currentItems || []) {
+      cmds.push({ label: `Open ${it.display_id}: ${it.summary}`, action: () => openIssueDetail(it.number) });
+    }
+    return cmds;
+  }
+
+  function renderPaletteResults(query) {
+    const host = byTestId("command-palette-results");
+    if (!host) return;
+    const q = String(query || "").trim().toLowerCase();
+    const all = buildPaletteCommands();
+    const matched = q ? all.filter((c) => c.label.toLowerCase().includes(q)) : all;
+    if (q.startsWith("#") || /^\d+$/.test(q)) {
+      const n = q.replace(/^#/, "");
+      if (/^\d+$/.test(n)) {
+        matched.unshift({ label: `Jump to Issue #${n}`, action: () => openIssueDetail(n) });
+      }
+    }
+    host.innerHTML = "";
+    matched.slice(0, 20).forEach((cmd, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "palette-item";
+      btn.setAttribute("data-testid", `command-palette-item-${idx}`);
+      btn.textContent = cmd.label;
+      btn.addEventListener("click", () => {
+        byTestId("command-palette-modal").classList.add("hidden");
+        cmd.action();
+      });
+      host.appendChild(btn);
+    });
+  }
+
+  function openCommandPalette() {
+    const modal = byTestId("command-palette-modal");
+    const inp = byTestId("command-palette-input");
+    if (!modal || !inp) return;
+    inp.value = "";
+    renderPaletteResults("");
+    modal.classList.remove("hidden");
+    inp.focus();
+  }
+
+  function applyTheme(themeName) {
+    const eff = themeName === "dark" ? "dark" : "light";
+    document.documentElement.dataset.theme = eff;
+    try {
+      localStorage.setItem("itrack-theme", eff);
+    } catch (_) {}
+  }
+
+  function initTheme() {
+    let saved = "light";
+    try {
+      saved = localStorage.getItem("itrack-theme") || "light";
+    } catch (_) {}
+    applyTheme(saved);
+  }
+
+  function routeFromHash() {
+    const h = window.location.hash || "";
+    const issueMatch = h.match(/^#\/issues\/(\d+)$/);
+    if (issueMatch) {
+      openIssueDetail(issueMatch[1], { skipHash: true });
+      return true;
+    }
+    if (h === "#/board") {
+      showBoardView({ skipHash: true });
+      return true;
+    }
+    if (h === "#/stats") {
+      showStatsView({ skipHash: true });
+      return true;
+    }
+    return false;
+  }
+
+  function closeLiveSync() {
+    if (state.sseRefreshTimer) {
+      clearTimeout(state.sseRefreshTimer);
+      state.sseRefreshTimer = null;
+    }
+    if (state.eventSource) {
+      try {
+        state.eventSource.close();
+      } catch (_) {}
+      state.eventSource = null;
+    }
+  }
+
+  function connectLiveSync() {
+    const pill = byTestId("live-sync-status");
+    if (!window.EventSource) {
+      if (pill) {
+        pill.setAttribute("data-state", "disconnected");
+        pill.textContent = "Live: unsupported";
+      }
+      return;
+    }
+    closeLiveSync();
+    if (pill) {
+      pill.setAttribute("data-state", "connecting");
+      pill.textContent = "Live: connecting";
+    }
+    const es = new EventSource("/api/events");
+    state.eventSource = es;
+    es.addEventListener("connected", () => {
+      if (pill) {
+        pill.setAttribute("data-state", "connected");
+        pill.textContent = "Live: connected";
+      }
+    });
+    es.onopen = () => {
+      if (pill) {
+        pill.setAttribute("data-state", "connected");
+        pill.textContent = "Live: connected";
+      }
+    };
+    es.onerror = () => {
+      if (pill) {
+        pill.setAttribute("data-state", "disconnected");
+        pill.textContent = "Live: disconnected";
+      }
+    };
+    const scheduleRefresh = () => {
+      if (state.sseRefreshTimer) clearTimeout(state.sseRefreshTimer);
+      state.sseRefreshTimer = setTimeout(() => {
+        state.sseRefreshTimer = null;
+        loadSavedViews();
+        if (state.activeView === "list") loadIssues();
+        else if (state.activeView === "board") loadBoard();
+        else if (state.activeView === "stats") loadStats();
+        else if (state.activeView === "detail" && state.currentIssue) {
+          openIssueDetail(state.currentIssue.number, { preserveTransient: true, skipHash: true });
+        }
+      }, 120);
+    };
+    [
+      "issue_created", "issue_updated", "issue_closed", "issue_reopened",
+      "issue_claimed", "issue_cloned", "issue_archived", "issue_restored", "issue_deleted",
+      "comment_added", "comment_updated", "comment_deleted",
+      "relationship_added", "relationship_removed",
+      "checklist_added", "checklist_updated", "checklist_deleted",
+      "commit_linked", "commit_unlinked", "git_synced",
+      "view_created", "view_deleted",
+      "attachment_added", "attachment_removed",
+      "label_created", "label_renamed", "label_deleted",
+      "bulk_updated", "bulk_deleted", "imported",
+    ].forEach((evtType) => es.addEventListener(evtType, scheduleRefresh));
+  }
+
   // ------------------------------------------------------------------
   // Labels Manager, Export/Import, Features
   // ------------------------------------------------------------------
@@ -2629,9 +3643,10 @@ _SPA_HTML = r"""<!DOCTYPE html>
 
   async function loadFeaturesView() {
     try {
-      const [data, health] = await Promise.all([
+      const [data, health, mcpData] = await Promise.all([
         apiFetch("/api/features"),
         apiFetch("/api/health").catch(() => null),
+        apiFetch("/api/mcp/tools").catch(() => null),
       ]);
       const wsInfo = byTestId("features-workspace-info");
       if (wsInfo) {
@@ -2663,6 +3678,21 @@ _SPA_HTML = r"""<!DOCTYPE html>
         `;
         list.appendChild(card);
       }
+      const mcpHost = byTestId("mcp-tools-list");
+      if (mcpHost) {
+        mcpHost.innerHTML = "";
+        const tools = (mcpData && mcpData.tools) || [];
+        for (const t of tools) {
+          const card = document.createElement("div");
+          card.className = "feature-card";
+          card.setAttribute("data-testid", `mcp-tool-item-${t.name}`);
+          card.innerHTML = `
+            <div><code class="mono"><strong>${esc(t.name)}</strong></code></div>
+            <div style="font-size:12px; color:var(--muted); margin-top:2px;">${esc(t.description)}</div>
+          `;
+          mcpHost.appendChild(card);
+        }
+      }
     } catch (err) {
       showGlobalError(err.message);
     }
@@ -2682,8 +3712,62 @@ _SPA_HTML = r"""<!DOCTYPE html>
     qs("#btn-dismiss-global-error").addEventListener("click", clearGlobalError);
     qs("#btn-dismiss-not-found").addEventListener("click", clearNotFoundError);
 
-    byTestId("nav-issues").addEventListener("click", showListView);
-    byTestId("btn-back-to-list").addEventListener("click", showListView);
+    byTestId("nav-issues").addEventListener("click", () => showListView());
+    byTestId("nav-board").addEventListener("click", () => showBoardView());
+    byTestId("nav-stats").addEventListener("click", () => showStatsView());
+    byTestId("btn-back-to-list").addEventListener("click", () => showListView());
+
+    byTestId("btn-theme-toggle").addEventListener("click", () => {
+      const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+      applyTheme(next);
+    });
+    byTestId("btn-open-command-palette").addEventListener("click", openCommandPalette);
+    qs("#btn-close-command-palette").addEventListener("click", () => {
+      byTestId("command-palette-modal").classList.add("hidden");
+    });
+    byTestId("command-palette-input").addEventListener("input", (e) => {
+      renderPaletteResults(e.target.value);
+    });
+    byTestId("board-group-by-select").addEventListener("change", (e) => {
+      state.boardGroupBy = e.target.value || "none";
+      loadBoard();
+    });
+    byTestId("btn-refresh-stats").addEventListener("click", loadStats);
+    byTestId("stats-milestone-filter").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") loadStats();
+    });
+    byTestId("btn-claim-next").addEventListener("click", async () => {
+      clearGlobalError();
+      try {
+        const claimed = await apiFetch("/api/issues/claim-next", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        openIssueDetail(claimed.number);
+      } catch (err) {
+        showGlobalError(err.message);
+      }
+    });
+    byTestId("btn-git-sync-header").addEventListener("click", async () => {
+      clearGlobalError();
+      try {
+        await apiFetch("/api/git-sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        if (state.activeView === "detail" && state.currentIssue) {
+          openIssueDetail(state.currentIssue.number, { preserveTransient: true });
+        } else if (state.activeView === "board") {
+          loadBoard();
+        } else {
+          loadIssues();
+        }
+      } catch (err) {
+        showGlobalError(err.message);
+      }
+    });
 
     byTestId("nav-labels").addEventListener("click", () => {
       clearModalError("labels-error-banner");
@@ -2778,7 +3862,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
       "filter-status", "filter-priority", "filter-type", "filter-label",
       "filter-assignee", "filter-reporter", "filter-milestone",
       "filter-created-from", "filter-created-to", "filter-updated-from", "filter-updated-to",
-      "filter-archived", "sort-by-select", "sort-order-select",
+      "filter-archived", "filter-parent", "filter-ready-only", "sort-by-select", "sort-order-select",
     ].forEach((id) => {
       byTestId(id).addEventListener("change", () => {
         state.page = 1;
@@ -2804,6 +3888,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
       byTestId("filter-updated-from").value = "";
       byTestId("filter-updated-to").value = "";
       byTestId("filter-archived").value = "exclude";
+      byTestId("filter-parent").value = "";
+      byTestId("filter-ready-only").checked = false;
       byTestId("sort-by-select").value = "number";
       byTestId("sort-order-select").value = "asc";
       byTestId("pagination-per-page").value = "10";
@@ -2811,6 +3897,62 @@ _SPA_HTML = r"""<!DOCTYPE html>
       state.selectedNumbers.clear();
       syncStateFromFilterInputs();
       loadIssues();
+    });
+
+    // Saved Views Bar & Modal
+    byTestId("saved-view-select").addEventListener("change", (e) => {
+      if (e.target.value) applySavedView(e.target.value);
+    });
+    byTestId("btn-save-current-view").addEventListener("click", () => {
+      clearModalError("save-view-error");
+      byTestId("save-view-name-input").value = "";
+      byTestId("save-view-desc-input").value = "";
+      byTestId("save-view-mode-select").value = state.activeView === "board" ? "board" : "table";
+      byTestId("save-view-modal").classList.remove("hidden");
+    });
+    byTestId("btn-save-view-cancel").addEventListener("click", () => {
+      byTestId("save-view-modal").classList.add("hidden");
+    });
+    byTestId("btn-save-view-submit").addEventListener("click", async () => {
+      clearModalError("save-view-error");
+      syncStateFromFilterInputs();
+      const filters = {};
+      if (state.search) filters.search = state.search;
+      if (state.status) filters.status = state.status;
+      if (state.priority) filters.priority = state.priority;
+      if (state.issue_type) filters.issue_type = state.issue_type;
+      if (state.label) filters.labels = state.label;
+      if (state.assignee) filters.assignee = state.assignee;
+      if (state.reporter) filters.reporter = state.reporter;
+      if (state.milestone) filters.milestone = state.milestone;
+      if (state.created_from) filters.created_from = state.created_from;
+      if (state.created_to) filters.created_to = state.created_to;
+      if (state.updated_from) filters.updated_from = state.updated_from;
+      if (state.updated_to) filters.updated_to = state.updated_to;
+      if (state.archived === "include") filters.include_archived = true;
+      else if (state.archived === "only") filters.archived_only = true;
+      if (state.ready_only) filters.ready_only = true;
+      if (state.parent_number) filters.parent_number = state.parent_number;
+      const mode = byTestId("save-view-mode-select").value;
+      try {
+        await apiFetch("/api/views", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: byTestId("save-view-name-input").value,
+            description: byTestId("save-view-desc-input").value,
+            filters,
+            sort_by: state.sort_by,
+            sort_order: state.sort_order,
+            view_mode: mode,
+            group_by: mode === "board" && state.boardGroupBy !== "none" ? state.boardGroupBy : null,
+          }),
+        });
+        byTestId("save-view-modal").classList.add("hidden");
+        await loadSavedViews();
+      } catch (err) {
+        showModalError("save-view-error", err.message);
+      }
     });
 
     // Pagination
@@ -2919,6 +4061,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
       byTestId("create-reporter-input").value = "";
       byTestId("create-milestone-input").value = "";
       byTestId("create-due-date-input").value = "";
+      const cParent = byTestId("create-parent-input");
+      if (cParent) cParent.value = "";
       const cRelType = byTestId("create-rel-type-select");
       if (cRelType) cRelType.value = "blocks";
       byTestId("create-rel-target-input").value = "";
@@ -2960,6 +4104,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         reporter: byTestId("create-reporter-input").value.trim() || null,
         milestone: byTestId("create-milestone-input").value.trim() || null,
         due_date: byTestId("create-due-date-input").value || null,
+        parent_number: byTestId("create-parent-input") ? (byTestId("create-parent-input").value.trim() || null) : null,
         relationships: rels,
       };
       let created = null;
@@ -3003,6 +4148,16 @@ _SPA_HTML = r"""<!DOCTYPE html>
     });
 
     // Detail Workflow & Edit Actions
+    byTestId("btn-claim-issue").addEventListener("click", async () => {
+      if (!state.currentIssue) return;
+      try {
+        const updated = await apiFetch(`/api/issues/${state.currentIssue.number}/claim`, { method: "POST" });
+        renderIssueDetail(updated);
+        syncOpenEditForm(updated);
+      } catch (err) {
+        showGlobalError(err.message);
+      }
+    });
     byTestId("detail-status-select").addEventListener("change", async () => {
       if (!state.currentIssue) return;
       const prevStatus = state.currentIssue.status;
@@ -3133,6 +4288,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
       byTestId("edit-milestone-input").value = iss.milestone || "";
       byTestId("edit-due-date-input").value = iss.due_date || "";
       byTestId("edit-labels-input").value = (iss.labels || []).join(", ");
+      if (byTestId("edit-parent-input")) {
+        byTestId("edit-parent-input").value = iss.parent_number ? String(iss.parent_number) : "";
+      }
       editors["edit-desc"].discardUploads();
       editors["edit-desc"].setValue(iss.description || "");
       state.editMarkedRemoveAttachmentIds.clear();
@@ -3171,6 +4329,11 @@ _SPA_HTML = r"""<!DOCTYPE html>
         due_date: byTestId("edit-due-date-input").value || null,
         set_labels: labelsRaw ? labelsRaw.split(",").map((s) => s.trim()).filter(Boolean) : [],
       };
+      if (byTestId("edit-parent-input")) {
+        const pVal = byTestId("edit-parent-input").value.trim();
+        if (pVal) payload.parent_number = pVal;
+        else payload.clear_parent = true;
+      }
       let patchDone = false;
       let removedCount = 0;
       try {
@@ -3438,7 +4601,137 @@ _SPA_HTML = r"""<!DOCTYPE html>
       }
     });
 
-    loadIssues();
+    // Checklist, Sub-Issues, and Commits on Detail View
+    byTestId("btn-add-checklist-item").addEventListener("click", async () => {
+      if (!state.currentIssue) return;
+      const inp = byTestId("checklist-add-input");
+      const title = inp.value;
+      try {
+        await apiFetch(`/api/issues/${state.currentIssue.number}/checklist`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ title }),
+        });
+        inp.value = "";
+        await openIssueDetail(state.currentIssue.number, { preserveTransient: true });
+      } catch (err) {
+        showGlobalError(err.message);
+      }
+    });
+    byTestId("btn-add-subissue").addEventListener("click", async () => {
+      if (!state.currentIssue) return;
+      const sumInp = byTestId("subissue-summary-input");
+      const descInp = byTestId("subissue-desc-input");
+      try {
+        await apiFetch(`/api/issues/${state.currentIssue.number}/subissues`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            summary: sumInp.value,
+            description: descInp.value,
+          }),
+        });
+        sumInp.value = "";
+        descInp.value = "";
+        await openIssueDetail(state.currentIssue.number, { preserveTransient: true });
+      } catch (err) {
+        showGlobalError(err.message);
+      }
+    });
+    byTestId("btn-git-sync").addEventListener("click", async () => {
+      if (!state.currentIssue) return;
+      try {
+        await apiFetch("/api/git-sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        await openIssueDetail(state.currentIssue.number, { preserveTransient: true });
+      } catch (err) {
+        showGlobalError(err.message);
+      }
+    });
+    byTestId("btn-link-commit").addEventListener("click", async () => {
+      if (!state.currentIssue) return;
+      const sha = byTestId("commit-sha-input").value.trim();
+      const subject = byTestId("commit-subject-input").value.trim();
+      const linkKind = byTestId("commit-kind-select").value;
+      try {
+        await apiFetch(`/api/issues/${state.currentIssue.number}/commits`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sha, subject, link_kind: linkKind }),
+        });
+        byTestId("commit-sha-input").value = "";
+        byTestId("commit-subject-input").value = "";
+        await openIssueDetail(state.currentIssue.number, { preserveTransient: true });
+      } catch (err) {
+        showGlobalError(err.message);
+      }
+    });
+
+    // Global Keyboard Navigation & Command Palette
+    document.addEventListener("keydown", (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        openCommandPalette();
+        return;
+      }
+      if (e.key === "Escape") {
+        const cp = byTestId("command-palette-modal");
+        if (cp && !cp.classList.contains("hidden")) cp.classList.add("hidden");
+        const sv = byTestId("save-view-modal");
+        if (sv && !sv.classList.contains("hidden")) sv.classList.add("hidden");
+        return;
+      }
+      const tgt = e.target;
+      const tag = tgt && tgt.tagName ? tgt.tagName.toUpperCase() : "";
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (tgt && tgt.isContentEditable)) {
+        return;
+      }
+      if (e.key === "/") {
+        e.preventDefault();
+        if (state.activeView !== "list") showListView();
+        byTestId("search-input").focus();
+        return;
+      }
+      if (e.key === "c") {
+        e.preventDefault();
+        openCreateModal("task");
+        return;
+      }
+      if (state.activeView === "list" && state.currentItems.length > 0) {
+        if (e.key === "j" || e.key === "k") {
+          e.preventDefault();
+          const rows = qsa("#issue-table-body tr");
+          if (rows.length === 0) return;
+          if (e.key === "j") state.activeRowIdx = Math.min(rows.length - 1, state.activeRowIdx + 1);
+          else state.activeRowIdx = Math.max(0, state.activeRowIdx <= 0 ? 0 : state.activeRowIdx - 1);
+          rows.forEach((r, idx) => {
+            if (idx === state.activeRowIdx) r.classList.add("row-active");
+            else r.classList.remove("row-active");
+          });
+        } else if (e.key === "Enter" && state.activeRowIdx >= 0 && state.currentItems[state.activeRowIdx]) {
+          e.preventDefault();
+          openIssueDetail(state.currentItems[state.activeRowIdx].number);
+        }
+      }
+    });
+
+    window.addEventListener("hashchange", () => {
+      if (!routeFromHash()) {
+        if (state.activeView !== "list") showListView({ skipHash: true });
+      }
+    });
+    window.addEventListener("pagehide", closeLiveSync);
+    window.addEventListener("beforeunload", closeLiveSync);
+
+    initTheme();
+    loadSavedViews();
+    if (!routeFromHash()) {
+      loadIssues();
+    }
+    connectLiveSync();
   }
 
   function openDeleteConfirm(message, onConfirm) {

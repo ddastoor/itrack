@@ -3,7 +3,14 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore[assignment]
 import json
 import math
 import os
@@ -125,9 +132,27 @@ def _allocate_free_port(host: str) -> int:
 
 
 def _is_pid_alive(pid: int) -> bool:
-    """Return True if pid is a live non-zombie process."""
+    """Return True if pid is a live non-zombie process across Linux, macOS/BSD, and Windows."""
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if handle:
+                try:
+                    exit_code = ctypes.c_ulong(0)
+                    if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                        return exit_code.value == STILL_ACTIVE
+                finally:
+                    kernel32.CloseHandle(handle)
+            return False
+        except Exception:
+            pass
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -148,6 +173,22 @@ def _is_pid_alive(pid: int) -> bool:
                     return False
         except (FileNotFoundError, ProcessLookupError):
             return False
+        except OSError:
+            pass
+    elif os.name != "nt" and not Path("/proc").exists():
+        # macOS / BSD fallback when /proc is absent
+        try:
+            proc = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "stat="],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return False
+            stat_val = proc.stdout.strip().upper()
+            if not stat_val or stat_val.startswith("Z"):
+                return False
         except OSError:
             pass
     return True
@@ -234,11 +275,22 @@ def _inspect_state(paths: ServerPaths, *, cleanup_stale: bool = True) -> dict[st
 def _server_lock(lock_file: Path) -> Iterator[None]:
     lock_file.parent.mkdir(parents=True, exist_ok=True)
     with lock_file.open("a+", encoding="utf-8") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        try:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        elif msvcrt is not None:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:  # pragma: no cover - fallback when neither fcntl nor msvcrt exists
             yield
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
@@ -486,16 +538,21 @@ def _start_server_unlocked(
 
     log_fh = paths.log_file.open("ab")
     try:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(DEFAULT_REPO_ROOT),
-            env=child_env,
-            stdin=subprocess.DEVNULL,
-            stdout=log_fh,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-            close_fds=True,
-        )
+        popen_kwargs: dict[str, Any] = {
+            "cwd": str(DEFAULT_REPO_ROOT),
+            "env": child_env,
+            "stdin": subprocess.DEVNULL,
+            "stdout": log_fh,
+            "stderr": subprocess.STDOUT,
+            "close_fds": True,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
+                subprocess, "DETACHED_PROCESS", 0
+            )
+        else:
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(cmd, **popen_kwargs)
     finally:
         log_fh.close()
 
@@ -620,7 +677,8 @@ def _stop_server_unlocked(
     if url is None and isinstance(host, str) and isinstance(port, int) and not isinstance(port, bool) and port > 0:
         url = _format_url(host, port)
 
-    sig = signal.SIGKILL if force else signal.SIGTERM
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    sig = sigkill if force else signal.SIGTERM
     sig_name = "SIGKILL" if force else "SIGTERM"
     forced = bool(force)
 
@@ -663,7 +721,7 @@ def _stop_server_unlocked(
         forced = True
         sig_name = "SIGKILL"
         try:
-            os.kill(pid, signal.SIGKILL)
+            os.kill(pid, sigkill)
         except ProcessLookupError:
             pass
         except PermissionError as exc:

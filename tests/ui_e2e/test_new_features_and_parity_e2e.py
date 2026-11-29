@@ -1,0 +1,494 @@
+"""Playwright Chromium E2E and CLI-UI parity tests for all v1.1.4 Web UI capabilities."""
+
+from __future__ import annotations
+
+import os
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from playwright.sync_api import Browser, BrowserContext, expect
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tests.ui_e2e.conftest import LiveUIEnv  # noqa: E402
+from tests.unit_and_cli.conftest import CLIRunner  # noqa: E402
+
+PYTHON_BIN = sys.executable
+SERVER_ENTRY = REPO_ROOT / "itrack-server.py"
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _wait_health(base_url: str, proc: subprocess.Popen[str]) -> None:
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            out, err = proc.communicate(timeout=2)
+            raise RuntimeError(f"Server exited prematurely ({proc.returncode}):\n{out}\n{err}")
+        try:
+            with urllib.request.urlopen(f"{base_url}/api/health", timeout=1.0) as resp:
+                if resp.status == 200:
+                    return
+        except Exception:
+            time.sleep(0.08)
+    raise TimeoutError(f"Server at {base_url} did not become healthy")
+
+
+def test_list_ready_queue_claim_checklists_subissues_graph_and_manual_commits_e2e(
+    ui_env: LiveUIEnv,
+) -> None:
+    page = ui_env.page
+    cli = ui_env.cli
+
+    # Default `/` renders #list-view, hides #board-view and #stats-view, connects SSE live sync
+    expect(page.get_by_test_id("issue-list-table")).to_be_visible()
+    expect(page.get_by_test_id("kanban-board-view")).to_be_hidden()
+    expect(page.get_by_test_id("stats-view")).to_be_hidden()
+    expect(page.get_by_test_id("live-sync-status")).to_have_attribute("data-state", "connected", timeout=5000)
+
+    # Seed issues via CLI: #1 (high, checklist 0/2, blocks #2), #2 (critical, blocked), #3 (low, child of #1)
+    i1 = cli.run_json(
+        "create",
+        "--summary",
+        "Blocker Epic",
+        "--description",
+        "<p>Epic root</p>",
+        "--priority",
+        "high",
+        "--checklist",
+        "Step A",
+        "--checklist",
+        "Step B",
+    )
+    i2 = cli.run_json(
+        "create",
+        "--summary",
+        "Blocked Critical",
+        "--description",
+        "<p>Blocked task</p>",
+        "--priority",
+        "critical",
+        "--milestone",
+        "v2.0",
+        "--link",
+        f"blocked_by:{i1['number']}",
+    )
+    i3 = cli.run_json(
+        "create",
+        "--summary",
+        "Subtask Child",
+        "--description",
+        "<p>Child task</p>",
+        "--priority",
+        "low",
+        "--parent",
+        str(i1["number"]),
+    )
+
+    # Wait for SSE refresh on list view
+    expect(page.get_by_test_id(f"issue-row-{i3['number']}")).to_be_visible(timeout=6000)
+    expect(page.get_by_test_id(f"issue-ready-badge-{i1['number']}")).to_be_visible()
+    expect(page.get_by_test_id(f"issue-ready-badge-{i2['number']}")).to_have_count(0)
+    expect(page.get_by_test_id(f"issue-checklist-progress-{i1['number']}")).to_have_text("0/2")
+    expect(page.get_by_test_id(f"issue-parent-badge-{i3['number']}")).to_have_text(f"parent:#{i1['number']}")
+
+    # Ready Queue filter toggle & Parent filter
+    page.get_by_test_id("filter-ready-only").check()
+    expect(page.get_by_test_id(f"issue-row-{i2['number']}")).to_have_count(0)
+    expect(page.get_by_test_id(f"issue-row-{i1['number']}")).to_be_visible()
+    expect(page.get_by_test_id(f"issue-row-{i3['number']}")).to_be_visible()
+    page.get_by_test_id("filter-ready-only").uncheck()
+    expect(page.get_by_test_id(f"issue-row-{i2['number']}")).to_be_visible()
+
+    page.get_by_test_id("filter-parent").fill(str(i1["number"]))
+    page.get_by_test_id("btn-apply-filters").click()
+    expect(page.get_by_test_id("issue-list-table").locator("tbody tr")).to_have_count(1)
+    expect(page.get_by_test_id(f"issue-row-{i3['number']}")).to_be_visible()
+    page.get_by_test_id("btn-reset-filters").click()
+    expect(page.get_by_test_id("issue-list-table").locator("tbody tr")).to_have_count(3)
+
+    # Claim Next claims #1 (highest ready unblocked) and opens detail view
+    page.get_by_test_id("btn-claim-next").click()
+    expect(page.get_by_test_id("issue-detail-view")).to_be_visible()
+    expect(page.get_by_test_id("detail-number")).to_have_text(f"#{i1['number']}")
+    expect(page.get_by_test_id("detail-status")).to_have_text("in_progress")
+    assert page.get_by_test_id("detail-claimed-by").inner_text().strip() != "-"
+    assert page.get_by_test_id("detail-claimed-at").inner_text().strip() != "-"
+    cli_show1 = cli.run_json("show", str(i1["number"]))
+    assert cli_show1["status"] == "in_progress"
+    assert cli_show1["claimed_by"] == page.get_by_test_id("detail-claimed-by").inner_text().strip()
+
+    # Interactive checklists: toggle, add, edit, delete + CLI parity
+    c1_id = i1["checklist"][0]["id"]
+    c2_id = i1["checklist"][1]["id"]
+    page.get_by_test_id(f"checklist-checkbox-{c1_id}").click()
+    expect(page.get_by_test_id("checklist-progress-label")).to_have_text("1/2")
+
+    page.get_by_test_id("checklist-add-input").fill("Step C")
+    page.get_by_test_id("btn-add-checklist-item").click()
+    expect(page.get_by_test_id("checklist-progress-label")).to_have_text("1/3")
+
+    page.get_by_test_id(f"btn-edit-checklist-{c2_id}").click()
+    page.get_by_test_id(f"checklist-edit-input-{c2_id}").fill("Step B Updated")
+    page.get_by_test_id(f"btn-save-checklist-{c2_id}").click()
+    expect(page.get_by_test_id(f"checklist-title-{c2_id}")).to_have_text("Step B Updated")
+
+    # Delete newly added Step C (3rd item)
+    cli_cl = cli.run_json("checklist", "list", str(i1["number"]))
+    c3_id = [it["id"] for it in cli_cl["checklist"] if it["title"] == "Step C"][0]
+    page.get_by_test_id(f"btn-delete-checklist-{c3_id}").click()
+    expect(page.get_by_test_id("checklist-progress-label")).to_have_text("1/2")
+    assert len(cli.run_json("checklist", "list", str(i1["number"]))["checklist"]) == 2
+
+    # Sub-issues section: verify child #3, add child #4, navigate child <-> parent
+    expect(page.get_by_test_id(f"subissue-item-{i3['number']}")).to_be_visible()
+    expect(page.get_by_test_id("subissues-progress")).to_have_text("0/1")
+    page.get_by_test_id("subissue-summary-input").fill("UI Child Two")
+    page.get_by_test_id("subissue-desc-input").fill("Added from parent detail")
+    page.get_by_test_id("btn-add-subissue").click()
+    expect(page.get_by_test_id("subissues-progress")).to_have_text("0/2")
+
+    page.get_by_test_id(f"subissue-link-{i3['number']}").click()
+    expect(page.get_by_test_id("detail-number")).to_have_text(f"#{i3['number']}")
+    expect(page.get_by_test_id("detail-parent-link")).to_have_text(f"#{i1['number']}")
+    page.get_by_test_id("detail-parent-link").click()
+    expect(page.get_by_test_id("detail-number")).to_have_text(f"#{i1['number']}")
+
+    # Manual commit link & unlink on #1
+    page.get_by_test_id("commit-sha-input").fill("a1b2c3d4")
+    page.get_by_test_id("commit-subject-input").fill("Manual UI link")
+    page.get_by_test_id("commit-kind-select").select_option("fixes")
+    page.get_by_test_id("btn-link-commit").click()
+    expect(page.locator('[data-testid^="commit-item-"]')).to_have_count(1)
+    cli_commits = cli.run_json("commit", "list", str(i1["number"]))["commits"]
+    assert len(cli_commits) == 1 and cli_commits[0]["short_sha"] == "a1b2c3d"
+    page.get_by_test_id(f"btn-unlink-commit-{cli_commits[0]['id']}").click()
+    expect(page.locator('[data-testid^="commit-item-"]')).to_have_count(0)
+
+    # Inline SVG Dependency Graph on #2 and click-navigation back to #1
+    page.get_by_test_id("issue-jump-input").fill(str(i2["number"]))
+    page.get_by_test_id("btn-issue-jump").click()
+    expect(page.get_by_test_id("detail-number")).to_have_text(f"#{i2['number']}")
+    expect(page.get_by_test_id("dependency-graph-svg")).to_be_visible()
+    expect(page.get_by_test_id(f"graph-node-{i1['number']}")).to_be_visible()
+    expect(page.get_by_test_id(f"graph-node-{i2['number']}")).to_be_visible()
+    expect(page.get_by_test_id(f"graph-edge-{i1['number']}-{i2['number']}")).to_be_attached()
+    page.get_by_test_id(f"graph-node-{i1['number']}").click()
+    expect(page.get_by_test_id("detail-number")).to_have_text(f"#{i1['number']}")
+
+
+def test_kanban_board_drag_drop_swimlanes_saved_views_and_stats_e2e(
+    ui_env: LiveUIEnv,
+) -> None:
+    page = ui_env.page
+    cli = ui_env.cli
+
+    i1 = cli.run_json(
+        "--actor",
+        "alice",
+        "create",
+        "--summary",
+        "High ready card",
+        "--description",
+        "<p>High</p>",
+        "--priority",
+        "high",
+        "--milestone",
+        "M1",
+        "--checklist",
+        "Verify board",
+    )
+    i2 = cli.run_json(
+        "--actor",
+        "claude-agent",
+        "create",
+        "--summary",
+        "Low blocked card",
+        "--description",
+        "<p>Blocked</p>",
+        "--priority",
+        "low",
+        "--status",
+        "blocked",
+        "--milestone",
+        "M2",
+    )
+    i3 = cli.run_json(
+        "--actor",
+        "claude-agent",
+        "create",
+        "--summary",
+        "Closed M1 card",
+        "--description",
+        "<p>Done</p>",
+        "--priority",
+        "high",
+        "--milestone",
+        "M1",
+    )
+    cli.run_json("--actor", "claude-agent", "claim", str(i3["number"]))
+    cli.run_json("--actor", "claude-agent", "close", str(i3["number"]))
+
+    # Navigate to Kanban Board
+    page.get_by_test_id("nav-board").click()
+    expect(page.get_by_test_id("kanban-board-view")).to_be_visible()
+    assert page.url.endswith("#/board")
+
+    cli_board = cli.run_json("board")
+    for st in ("open", "in_progress", "blocked", "resolved", "closed"):
+        expect(page.get_by_test_id(f"board-column-{st}")).to_be_visible()
+        expect(page.get_by_test_id(f"board-column-count-{st}")).to_have_text(str(len(cli_board["columns"][st])))
+
+    expect(page.get_by_test_id(f"board-card-checklist-{i1['number']}")).to_have_text("0/1")
+    expect(page.get_by_test_id(f"board-card-claim-{i1['number']}")).to_be_visible()
+
+    # Drag-and-drop open card #1 -> in_progress column
+    page.get_by_test_id(f"board-card-{i1['number']}").drag_to(page.get_by_test_id("board-column-in_progress"))
+    expect(page.get_by_test_id("board-column-count-in_progress")).to_have_text("1", timeout=5000)
+    expect(page.get_by_test_id("board-column-count-open")).to_have_text("0")
+    assert cli.run_json("show", str(i1["number"]))["status"] == "in_progress"
+
+    # Swimlanes by priority and milestone
+    page.get_by_test_id("board-group-by-select").select_option("priority")
+    expect(page.get_by_test_id("board-swimlane-high")).to_be_visible()
+    expect(page.get_by_test_id("board-swimlane-low")).to_be_visible()
+    page.get_by_test_id("board-group-by-select").select_option("milestone")
+    expect(page.get_by_test_id("board-swimlane-M1")).to_be_visible()
+    expect(page.get_by_test_id("board-swimlane-M2")).to_be_visible()
+    page.get_by_test_id("board-group-by-select").select_option("none")
+
+    # Saved Views Bar & Modal
+    page.get_by_test_id("nav-issues").click()
+    page.get_by_test_id("filter-priority").select_option("high")
+    page.get_by_test_id("btn-save-current-view").click()
+    expect(page.get_by_test_id("save-view-modal")).to_be_visible()
+    page.get_by_test_id("save-view-name-input").fill("high-items")
+    page.get_by_test_id("save-view-desc-input").fill("High priority issues")
+    page.get_by_test_id("btn-save-view-submit").click()
+    expect(page.get_by_test_id("save-view-modal")).to_be_hidden()
+    expect(page.get_by_test_id("saved-view-chip-high-items")).to_be_visible()
+
+    # Duplicate saved view name renders error banner inside modal
+    page.get_by_test_id("btn-save-current-view").click()
+    page.get_by_test_id("save-view-name-input").fill("high-items")
+    page.get_by_test_id("btn-save-view-submit").click()
+    expect(page.get_by_test_id("save-view-error")).to_be_visible()
+    page.get_by_test_id("btn-save-view-cancel").click()
+
+    # Reset filters, apply saved view chip -> matches CLI `view run`
+    page.get_by_test_id("btn-reset-filters").click()
+    expect(page.get_by_test_id("issue-list-table").locator("tbody tr")).to_have_count(3)
+    page.get_by_test_id("saved-view-chip-high-items").click()
+    cli_view_run = cli.run_json("view", "run", "high-items")
+    expect(page.get_by_test_id("issue-list-table").locator("tbody tr")).to_have_count(len(cli_view_run["results"]["items"]))
+
+    # Delete saved view chip
+    page.get_by_test_id("btn-delete-saved-view-high-items").click()
+    expect(page.get_by_test_id("saved-view-chip-high-items")).to_have_count(0)
+    assert cli.run_json("view", "list")["views"] == []
+
+    # Workspace Pulse / Stats view
+    page.get_by_test_id("nav-stats").click()
+    expect(page.get_by_test_id("stats-view")).to_be_visible()
+    assert page.url.endswith("#/stats")
+    cli_stats = cli.run_json("stats")
+    expect(page.get_by_test_id("stats-total-issues")).to_have_text(str(cli_stats["total_issues"]))
+    expect(page.get_by_test_id("stats-ready-count")).to_have_text(str(cli_stats["ready_count"]))
+    expect(page.get_by_test_id("stats-blocked-count")).to_have_text(str(cli_stats["blocked_count"]))
+    expect(page.get_by_test_id("stats-checklist-progress")).to_have_text(
+        f"{cli_stats['checklist_summary']['completed']}/{cli_stats['checklist_summary']['total']}"
+    )
+    expect(page.get_by_test_id("stats-milestone-row-M1")).to_be_visible()
+    expect(page.get_by_test_id("stats-actor-row-claude-agent")).to_be_visible()
+
+    # Milestone filter in Stats view
+    page.get_by_test_id("stats-milestone-filter").fill("M1")
+    page.get_by_test_id("btn-refresh-stats").click()
+    cli_m1_stats = cli.run_json("stats", "--milestone", "M1")
+    expect(page.get_by_test_id("stats-total-issues")).to_have_text(str(cli_m1_stats["total_issues"]))
+
+
+def test_command_palette_shortcuts_theme_hash_routing_mcp_panel_and_sse_e2e(
+    ui_env: LiveUIEnv,
+) -> None:
+    page = ui_env.page
+    cli = ui_env.cli
+
+    i1 = cli.run_json("create", "--summary", "Alpha Ticket", "--description", "<p>Alpha</p>")
+    i2 = cli.run_json("create", "--summary", "Beta Ticket", "--description", "<p>Beta</p>")
+    expect(page.get_by_test_id(f"issue-row-{i2['number']}")).to_be_visible(timeout=6000)
+
+    # Theme toggle + reload persistence
+    assert page.locator("html").get_attribute("data-theme") == "light"
+    page.get_by_test_id("btn-theme-toggle").click()
+    assert page.locator("html").get_attribute("data-theme") == "dark"
+    page.reload(wait_until="networkidle")
+    assert page.locator("html").get_attribute("data-theme") == "dark"
+    page.get_by_test_id("btn-theme-toggle").click()
+    assert page.locator("html").get_attribute("data-theme") == "light"
+
+    # Keyboard shortcuts: j/k/Enter navigation
+    page.locator("body").click()
+    page.keyboard.press("j")
+    expect(page.get_by_test_id(f"issue-row-{i1['number']}")).to_have_class("row-active")
+    page.keyboard.press("j")
+    expect(page.get_by_test_id(f"issue-row-{i2['number']}")).to_have_class("row-active")
+    page.keyboard.press("k")
+    expect(page.get_by_test_id(f"issue-row-{i1['number']}")).to_have_class("row-active")
+    page.keyboard.press("Enter")
+    expect(page.get_by_test_id("detail-number")).to_have_text(f"#{i1['number']}")
+
+    # Return to list & verify input-guard prevents shortcuts inside <input> / <textarea> / [contenteditable]
+    page.get_by_test_id("btn-back-to-list").click()
+    search_inp = page.get_by_test_id("search-input")
+    search_inp.click()
+    search_inp.type("jkc/")
+    expect(page.get_by_test_id("create-issue-modal")).to_be_hidden()
+    expect(search_inp).to_have_value("jkc/")
+    search_inp.fill("")
+    search_inp.evaluate("el => el.blur()")
+
+    # `/` focuses search-input; `c` opens create modal (and verify [contenteditable] guard inside create editor)
+    page.keyboard.press("/")
+    assert page.evaluate("() => document.activeElement?.getAttribute('data-testid')") == "search-input"
+    search_inp.evaluate("el => el.blur()")
+    page.keyboard.press("c")
+    expect(page.get_by_test_id("create-issue-modal")).to_be_visible()
+    ce = page.locator("#create-desc-host [contenteditable='true']")
+    ce.click()
+    ce.type("jkc/")
+    expect(page.get_by_test_id("command-palette-modal")).to_be_hidden()
+    page.get_by_test_id("btn-create-cancel").click()
+
+    # Cmd/Ctrl+K Command Palette
+    page.keyboard.press("Control+k")
+    expect(page.get_by_test_id("command-palette-modal")).to_be_visible()
+    page.get_by_test_id("command-palette-input").fill(f"#{i2['number']}")
+    page.get_by_test_id("command-palette-item-0").click()
+    expect(page.get_by_test_id("command-palette-modal")).to_be_hidden()
+    expect(page.get_by_test_id("detail-number")).to_have_text(f"#{i2['number']}")
+
+    page.keyboard.press("Control+k")
+    expect(page.get_by_test_id("command-palette-modal")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.get_by_test_id("command-palette-modal")).to_be_hidden()
+
+    # URL Hash Permalinks (#/board, #/stats, #/issues/<N>)
+    page.goto(f"{ui_env.base_url}/#/board", wait_until="networkidle")
+    expect(page.get_by_test_id("kanban-board-view")).to_be_visible()
+    page.goto(f"{ui_env.base_url}/#/stats", wait_until="networkidle")
+    expect(page.get_by_test_id("stats-view")).to_be_visible()
+    page.goto(f"{ui_env.base_url}/#/issues/{i2['number']}", wait_until="networkidle")
+    expect(page.get_by_test_id("detail-number")).to_have_text(f"#{i2['number']}")
+
+    # Features modal preserves 20 feature cards + renders MCP tools panel
+    page.get_by_test_id("nav-features").click()
+    expect(page.get_by_test_id("features-view")).to_be_visible()
+    expect(page.locator('[data-testid^="feature-item-"]')).to_have_count(20)
+    expect(page.get_by_test_id("features-mcp-panel")).to_be_visible()
+    cli_tools = cli.run_json("mcp", "--manifest")["tools"]
+    expect(page.locator('[data-testid^="mcp-tool-item-"]')).to_have_count(len(cli_tools))
+    for tool in cli_tools:
+        expect(page.get_by_test_id(f"mcp-tool-item-{tool['name']}")).to_be_visible()
+    page.get_by_test_id("btn-close-features").click()
+
+    # Live SSE auto-refresh: CLI creates ticket & adds [SYNC-POINT] while browser observes without manual reload
+    page.get_by_test_id("nav-issues").click()
+    expect(page.get_by_test_id("live-sync-status")).to_have_attribute("data-state", "connected", timeout=5000)
+    live_iss = cli.run_json("create", "--summary", "SSE Streamed Ticket", "--description", "<p>Live update</p>")
+    expect(page.get_by_test_id(f"issue-summary-{live_iss['number']}")).to_have_text("SSE Streamed Ticket", timeout=6000)
+
+    page.get_by_test_id(f"issue-summary-{live_iss['number']}").click()
+    expect(page.get_by_test_id("detail-sync-point-banner")).to_be_hidden()
+    cli.run_json("comment", "sync", str(live_iss["number"]), "--body", "Current state: SSE handoff")
+    expect(page.get_by_test_id("detail-sync-point-banner")).to_be_visible(timeout=6000)
+    expect(page.get_by_test_id("detail-sync-point-body")).to_contain_text("SSE handoff")
+
+
+def test_ui_git_sync_against_temp_git_repo_e2e(tmp_path: Path, browser_instance: Browser) -> None:
+    repo_dir = tmp_path / "ui_git_repo"
+    repo_dir.mkdir()
+    subprocess.run(["git", "init"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "UI Tester"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "ui@example.com"], cwd=str(repo_dir), check=True, capture_output=True)
+
+    data_dir = tmp_path / "ui_git_store"
+    cli = CLIRunner(data_dir)
+    cli.run_json("--init")
+    iss = cli.run_json("create", "--summary", "Git Sync UI Target", "--description", "<p>Link commit from UI</p>")
+
+    (repo_dir / "feature.py").write_text("VALUE = 42\n", encoding="utf-8")
+    subprocess.run(["git", "add", "feature.py"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "commit.gpgsign=false", "commit", "-m", f"Fixes #{iss['number']}: implement feature"],
+        cwd=str(repo_dir),
+        check=True,
+        capture_output=True,
+    )
+    head_sha = subprocess.run(
+        ["git", "rev-parse", "--short=7", "HEAD"], cwd=str(repo_dir), check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    port = _find_free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["ITRACK_DATA_DIR"] = str(data_dir)
+    proc = subprocess.Popen(
+        [PYTHON_BIN, "-B", str(SERVER_ENTRY), "--host", "127.0.0.1", "--port", str(port), "--data-dir", str(data_dir)],
+        cwd=str(repo_dir),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    context: BrowserContext | None = None
+    page_errors: list[str] = []
+    server_5xx: list[str] = []
+    try:
+        _wait_health(base_url, proc)
+        context = browser_instance.new_context(viewport={"width": 1440, "height": 900})
+        page = context.new_page()
+        page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+        page.on(
+            "response",
+            lambda r: server_5xx.append(f"{r.status} {r.url}") if r.status >= 500 else None,
+        )
+        page.on("dialog", lambda d: (page_errors.append(d.message), d.dismiss()))
+        page.goto(base_url, wait_until="networkidle")
+
+        page.get_by_test_id(f"issue-summary-{iss['number']}").click()
+        expect(page.locator('[data-testid^="commit-item-"]')).to_have_count(0)
+        page.get_by_test_id("btn-git-sync").click()
+        expect(page.locator('[data-testid^="commit-item-"]')).to_have_count(1, timeout=5000)
+        expect(page.get_by_test_id("commits-list")).to_contain_text(head_sha)
+        expect(page.get_by_test_id("commits-list")).to_contain_text("implement feature")
+
+        cli_commits = cli.run_json("commit", "list", str(iss["number"]))["commits"]
+        assert len(cli_commits) == 1
+        assert cli_commits[0]["short_sha"] == head_sha
+        assert cli_commits[0]["link_kind"] == "fixes"
+
+        assert not page_errors
+        assert not server_5xx
+    finally:
+        if context is not None:
+            context.close()
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)

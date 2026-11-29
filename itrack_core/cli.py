@@ -7,10 +7,12 @@ import html
 import json
 import os
 import sys
+import time
 import webbrowser
 from pathlib import Path
 from typing import Any, NoReturn, Sequence
 
+from itrack_core.analytics import compute_workspace_stats
 from itrack_core.discovery import (
     TOP_LEVEL_HELP_TEXT,
     ZERO_ARG_TEXT,
@@ -20,15 +22,26 @@ from itrack_core.discovery import (
     render_self_learn_prompt,
 )
 from itrack_core.exporter import export_issues, import_issues_json
+from itrack_core.git_tracker import (
+    get_git_hook_status,
+    inspect_git_commit,
+    install_git_hook,
+    remove_git_hook,
+    sync_repo_commits,
+)
+from itrack_core.mcp_server import get_mcp_tools_manifest, run_mcp_stdio_server
 from itrack_core.models import (
     FEATURES_CATALOG,
     ITrackError,
     NotFoundError,
     SYNC_POINT_MARKER,
     ServerError,
+    VALID_BOARD_GROUP_BY,
+    VALID_COMMIT_LINK_KINDS,
     VALID_EXPORT_FORMATS,
     VALID_ISSUE_TYPES,
     VALID_STATUSES,
+    VALID_VIEW_MODES,
     VERSION,
     ValidationError,
     normalize_label_list,
@@ -119,9 +132,16 @@ def _add_list_filter_args(parser: argparse.ArgumentParser, *, include_type: bool
     parser.add_argument("--sort-order", default="asc", help="Sort order (asc|desc).")
     parser.add_argument("--include-archived", action="store_true", help="Include archived issues.")
     parser.add_argument("--archived-only", action="store_true", help="Show archived issues only.")
+    parser.add_argument("--ready", dest="ready_only", action="store_true", help="Show only ready unblocked open issues.")
+    parser.add_argument("--parent", dest="parent_number", default=None, help="Filter by parent issue number.")
 
 
-def _add_issue_create_args(parser: argparse.ArgumentParser, *, include_type: bool = True) -> None:
+def _add_issue_create_args(
+    parser: argparse.ArgumentParser,
+    *,
+    include_type: bool = True,
+    include_parent: bool = True,
+) -> None:
     parser.add_argument("--summary", default=None, help="Mandatory single-line summary.")
     parser.add_argument("--description", default=None, help="Mandatory rich-text description (HTML or Markdown).")
     parser.add_argument("--description-file", default=None, help="Read description from file path.")
@@ -141,6 +161,9 @@ def _add_issue_create_args(parser: argparse.ArgumentParser, *, include_type: boo
     parser.add_argument("--reporter", default=None, help="Reporter username.")
     parser.add_argument("--milestone", default=None, help="Milestone name.")
     parser.add_argument("--due-date", default=None, help="Due date (YYYY-MM-DD).")
+    if include_parent:
+        parser.add_argument("--parent", dest="parent_number", default=None, help="Parent issue number.")
+    parser.add_argument("--checklist", dest="checklist_items", action="append", default=None, help="Add acceptance checklist item (repeatable).")
     parser.add_argument("--link", action="append", default=None, help="Initial link <REL_TYPE>:<TARGET_NUM>.")
     parser.add_argument("--image", action="append", default=None, help="Upload & embed local image file.")
     parser.add_argument("--image-alt", action="append", default=None, help="Alt text for embedded image.")
@@ -192,6 +215,8 @@ def _add_server_stop_args(parser: argparse.ArgumentParser) -> None:
 def _register_issue_subcommands(
     subparsers: argparse._SubParsersAction[Any],
     global_parent: _ITrackArgumentParser,
+    *,
+    include_view_alias: bool = True,
 ) -> None:
     # create
     p_create = subparsers.add_parser("create", parents=[global_parent], help="Create a new auto-numbered issue.")
@@ -216,7 +241,8 @@ def _register_issue_subcommands(
     p_find.set_defaults(_handler="find")
 
     # show / view
-    for cmd_name in ("show", "view"):
+    show_cmds = ("show", "view") if include_view_alias else ("show",)
+    for cmd_name in show_cmds:
         p_show = subparsers.add_parser(cmd_name, parents=[global_parent], help="Show full issue details.")
         p_show.add_argument("issue_number", help="Issue number (e.g. 1 or #1).")
         p_show.set_defaults(_handler="show")
@@ -251,6 +277,8 @@ def _register_issue_subcommands(
     p_edit.add_argument("--clear-milestone", action="store_true", help="Clear milestone.")
     p_edit.add_argument("--due-date", default=None, help="New due date (YYYY-MM-DD).")
     p_edit.add_argument("--clear-due-date", action="store_true", help="Clear due date.")
+    p_edit.add_argument("--parent", dest="parent_number", default=None, help="Set parent issue number.")
+    p_edit.add_argument("--clear-parent", action="store_true", help="Clear parent issue link.")
     p_edit.add_argument("--set-labels", default=None, help="Replace labels with CSV list.")
     p_edit.add_argument("--clear-labels", action="store_true", help="Remove all labels.")
     p_edit.add_argument("--add-label", action="append", default=None, help="Add label(s).")
@@ -332,13 +360,13 @@ def build_parser() -> _ITrackArgumentParser:
     p_help = subparsers.add_parser("help", parents=[global_parent], help="Display CLI help overview.")
     p_help.set_defaults(_handler="help")
 
-    # Top-level issue subcommands
-    _register_issue_subcommands(subparsers, global_parent)
+    # Top-level issue subcommands (keep `view` top-level as saved views + issue alias)
+    _register_issue_subcommands(subparsers, global_parent, include_view_alias=False)
 
     # Alias group: itrack.py issue <subcommand>
     p_issue_grp = subparsers.add_parser("issue", parents=[global_parent], help="Issue management commands.")
     issue_sub = p_issue_grp.add_subparsers(dest="issue_subcommand", metavar="<issue_subcommand>")
-    _register_issue_subcommands(issue_sub, global_parent)
+    _register_issue_subcommands(issue_sub, global_parent, include_view_alias=True)
     p_issue_grp.set_defaults(_handler="issue_help")
 
     # Convenience group: itrack.py todo <add|list>
@@ -575,6 +603,215 @@ def build_parser() -> _ITrackArgumentParser:
     _add_server_stop_args(p_stop)
     p_stop.set_defaults(_handler="server_stop")
 
+    # Ready queue & atomic claiming: next / claim
+    p_next = subparsers.add_parser(
+        "next",
+        parents=[global_parent],
+        help="List dependency-aware ready unblocked issues ordered by priority and downstream fan-out.",
+    )
+    p_next.add_argument("--limit", type=int, default=None, help="Maximum ready issues to return (alias for --per-page).")
+    p_next.add_argument("--page", type=int, default=1, help="Page number (default: 1).")
+    p_next.add_argument("--per-page", "--page-size", dest="per_page", type=int, default=10, help="Items per page (default: 10).")
+    p_next.add_argument("--type", dest="issue_type", action="append", default=None, help="Filter by issue type.")
+    p_next.add_argument("--priority", action="append", default=None, help="Filter by priority.")
+    p_next.add_argument("--label", dest="labels", action="append", default=None, help="Filter by label(s).")
+    p_next.add_argument("--milestone", default=None, help="Filter by milestone.")
+    p_next.add_argument("--assignee", default=None, help="Filter by assignee.")
+    p_next.add_argument("--search", default=None, help="Filter by search query.")
+    p_next.set_defaults(_handler="next")
+
+    p_claim = subparsers.add_parser(
+        "claim",
+        parents=[global_parent],
+        help="Atomically claim an open unblocked issue (by number or --next).",
+    )
+    p_claim.add_argument("issue_number", nargs="?", default=None, help="Issue number to claim (or pass --next).")
+    p_claim.add_argument("--next", dest="claim_next", action="store_true", help="Claim the top-ranked ready unblocked issue.")
+    p_claim.add_argument("--force", action="store_true", help="Force claiming even when unresolved blockers exist.")
+    p_claim.add_argument("--type", dest="issue_type", action="append", default=None, help="Filter --next by issue type.")
+    p_claim.add_argument("--priority", action="append", default=None, help="Filter --next by priority.")
+    p_claim.add_argument("--label", dest="labels", action="append", default=None, help="Filter --next by label(s).")
+    p_claim.add_argument("--milestone", default=None, help="Filter --next by milestone.")
+    p_claim.set_defaults(_handler="claim")
+
+    # Checklists: checklist & check
+    p_cl = subparsers.add_parser("checklist", parents=[global_parent], help="Manage per-issue acceptance checklists.")
+    cl_sub = p_cl.add_subparsers(dest="checklist_action", metavar="<list|add|check|uncheck|toggle|edit|remove>")
+
+    p_cl_list = cl_sub.add_parser("list", parents=[global_parent], help="List checklist items for an issue.")
+    p_cl_list.add_argument("issue_number", help="Issue number.")
+    p_cl_list.set_defaults(_handler="checklist_list")
+
+    p_cl_add = cl_sub.add_parser("add", parents=[global_parent], help="Add a checklist item to an issue.")
+    p_cl_add.add_argument("issue_number", help="Issue number.")
+    p_cl_add.add_argument("title", help="Checklist item text (single-line).")
+    p_cl_add.add_argument("--checked", action="store_true", help="Create item already checked.")
+    p_cl_add.set_defaults(_handler="checklist_add")
+
+    p_cl_check = cl_sub.add_parser("check", parents=[global_parent], help="Mark a checklist item completed.")
+    p_cl_check.add_argument("issue_number", help="Issue number.")
+    p_cl_check.add_argument("item_id", help="Checklist item ID.")
+    p_cl_check.set_defaults(_handler="checklist_check")
+
+    p_cl_uncheck = cl_sub.add_parser("uncheck", parents=[global_parent], help="Mark a checklist item incomplete.")
+    p_cl_uncheck.add_argument("issue_number", help="Issue number.")
+    p_cl_uncheck.add_argument("item_id", help="Checklist item ID.")
+    p_cl_uncheck.set_defaults(_handler="checklist_uncheck")
+
+    p_cl_toggle = cl_sub.add_parser("toggle", parents=[global_parent], help="Toggle a checklist item.")
+    p_cl_toggle.add_argument("issue_number", help="Issue number.")
+    p_cl_toggle.add_argument("item_id", help="Checklist item ID.")
+    p_cl_toggle.set_defaults(_handler="checklist_toggle")
+
+    p_cl_edit = cl_sub.add_parser("edit", parents=[global_parent], help="Edit a checklist item.")
+    p_cl_edit.add_argument("issue_number", help="Issue number.")
+    p_cl_edit.add_argument("item_id", help="Checklist item ID.")
+    p_cl_edit.add_argument("--title", default=None, help="Updated checklist item text.")
+    p_cl_edit.add_argument("--checked", action="store_true", help="Mark checked.")
+    p_cl_edit.add_argument("--unchecked", action="store_true", help="Mark unchecked.")
+    p_cl_edit.add_argument("--position", type=int, default=None, help="New 1-based position.")
+    p_cl_edit.set_defaults(_handler="checklist_edit")
+
+    p_cl_rem = cl_sub.add_parser("remove", parents=[global_parent], help="Remove a checklist item.")
+    p_cl_rem.add_argument("issue_number", help="Issue number.")
+    p_cl_rem.add_argument("item_id", help="Checklist item ID.")
+    p_cl_rem.add_argument("--yes", "-y", action="store_true", help="Optional confirmation flag.")
+    p_cl_rem.set_defaults(_handler="checklist_remove")
+    p_cl.set_defaults(_handler="checklist_help")
+
+    p_check = subparsers.add_parser("check", parents=[global_parent], help="Check (or --uncheck) a checklist item.")
+    p_check.add_argument("issue_number", help="Issue number.")
+    p_check.add_argument("item_id", help="Checklist item ID.")
+    p_check.add_argument("--uncheck", action="store_true", help="Uncheck instead of checking.")
+    p_check.set_defaults(_handler="check_shorthand")
+
+    # Sub-issues & Milestones
+    p_sub = subparsers.add_parser("subissue", parents=[global_parent], help="Manage parent/sub-issue hierarchies.")
+    sub_sub = p_sub.add_subparsers(dest="subissue_action", metavar="<list|add>")
+
+    p_sub_list = sub_sub.add_parser("list", parents=[global_parent], help="List sub-issues and rollup progress for a parent issue.")
+    p_sub_list.add_argument("issue_number", help="Parent issue number.")
+    p_sub_list.set_defaults(_handler="subissue_list")
+
+    p_sub_add = sub_sub.add_parser("add", parents=[global_parent], help="Create a new sub-issue under a parent issue.")
+    p_sub_add.add_argument("parent_number", help="Parent issue number.")
+    _add_issue_create_args(p_sub_add, include_type=True, include_parent=False)
+    p_sub_add.set_defaults(_handler="subissue_add")
+    p_sub.set_defaults(_handler="subissue_help")
+
+    p_ms = subparsers.add_parser("milestone", parents=[global_parent], help="Inspect milestone rollups.")
+    ms_sub = p_ms.add_subparsers(dest="milestone_action", metavar="<list>")
+    p_ms_list = ms_sub.add_parser("list", parents=[global_parent], help="List milestone progress rollups.")
+    p_ms_list.add_argument("--include-archived", action="store_true", help="Include archived issues in rollups.")
+    p_ms_list.set_defaults(_handler="milestone_list")
+    p_ms.set_defaults(_handler="milestone_help")
+
+    # Board & Dependency Graph
+    p_board = subparsers.add_parser("board", parents=[global_parent], help="Display Kanban board grouped by status and optional swimlanes.")
+    p_board.add_argument("--group-by", default=None, help="Swimlane grouping (priority|milestone|assignee).")
+    _add_list_filter_args(p_board)
+    p_board.add_argument("--search", default=None, help="Full-text search query.")
+    p_board.set_defaults(_handler="board")
+
+    p_graph = subparsers.add_parser("graph", parents=[global_parent], help="Inspect upstream and downstream dependency DAG for an issue.")
+    p_graph.add_argument("issue_number", help="Root issue number.")
+    p_graph.set_defaults(_handler="graph")
+
+    # Saved Views (`view list|create|show|run|delete`, while also preserving `view <issue_number>`)
+    p_view = subparsers.add_parser(
+        "view",
+        parents=[global_parent],
+        usage="itrack.py view {<list|create|show|run|delete> | <issue_number>} [options]",
+        description="Manage saved views (list|create|show|run|delete) or show an issue by issue_number (e.g. `itrack.py view #1`).",
+        help="Manage saved views or inspect an issue by issue_number.",
+    )
+    view_sub = p_view.add_subparsers(dest="view_action", metavar="<list|create|show|run|delete>")
+
+    p_view_list = view_sub.add_parser("list", parents=[global_parent], help="List saved views.")
+    p_view_list.set_defaults(_handler="view_list")
+
+    p_view_create = view_sub.add_parser("create", parents=[global_parent], help="Create a saved view preset.")
+    p_view_create.add_argument("name", help="Unique saved view name.")
+    p_view_create.add_argument("--description", default="", help="Optional view description.")
+    p_view_create.add_argument("--view-mode", default="table", help="Display mode (table|board, default: table).")
+    p_view_create.add_argument("--group-by", default=None, help="Board swimlane grouping (priority|milestone|assignee).")
+    _add_list_filter_args(p_view_create)
+    p_view_create.add_argument("--search", default=None, help="Saved search query.")
+    p_view_create.set_defaults(_handler="view_create")
+
+    p_view_show = view_sub.add_parser("show", parents=[global_parent], help="Show saved view definition.")
+    p_view_show.add_argument("view_ref", help="Saved view name or numeric ID.")
+    p_view_show.set_defaults(_handler="view_show")
+
+    p_view_run = view_sub.add_parser("run", parents=[global_parent], help="Execute a saved view preset.")
+    p_view_run.add_argument("view_ref", help="Saved view name or numeric ID.")
+    p_view_run.add_argument("--page", type=int, default=1, help="Page number for table view (default: 1).")
+    p_view_run.add_argument("--per-page", "--page-size", dest="per_page", type=int, default=10, help="Items per page (default: 10).")
+    p_view_run.set_defaults(_handler="view_run")
+
+    p_view_del = view_sub.add_parser("delete", parents=[global_parent], help="Delete a saved view (requires --yes).")
+    p_view_del.add_argument("view_ref", help="Saved view name or numeric ID.")
+    p_view_del.add_argument("--yes", "-y", action="store_true", help="Confirm saved view deletion.")
+    p_view_del.set_defaults(_handler="view_delete")
+    p_view.set_defaults(_handler="view_help")
+
+    # Workspace Pulse & Cycle-Time Analytics
+    p_stats = subparsers.add_parser("stats", parents=[global_parent], help="Show workspace pulse, cycle-time, milestone, and actor analytics.")
+    p_stats.add_argument("--milestone", default=None, help="Filter analytics to a milestone.")
+    p_stats.add_argument("--include-archived", action="store_true", help="Include archived issues.")
+    p_stats.set_defaults(_handler="stats")
+
+    # Git Traceability & Hooks
+    p_git_sync = subparsers.add_parser("git-sync", parents=[global_parent], help="Scan local git commits for Refs/Fixes/Closes #N references.")
+    p_git_sync.add_argument("--repo", default=None, help="Path to git repository (default: current directory).")
+    p_git_sync.add_argument("--since", default=None, help="Commit range, ref, or date filter.")
+    p_git_sync.add_argument("--limit", type=int, default=100, help="Max commits to scan (default: 100).")
+    p_git_sync.set_defaults(_handler="git_sync")
+
+    p_git_hook = subparsers.add_parser("git-hook", parents=[global_parent], help="Manage non-destructive post-commit git-sync hook.")
+    gh_sub = p_git_hook.add_subparsers(dest="git_hook_action", metavar="<install|status|remove>")
+    for act in ("install", "status", "remove"):
+        p_gh_act = gh_sub.add_parser(act, parents=[global_parent], help=f"{act.title()} iTrack post-commit hook.")
+        p_gh_act.add_argument("--repo", default=None, help="Path to git repository (default: current directory).")
+        p_gh_act.set_defaults(_handler=f"git_hook_{act}")
+    p_git_hook.set_defaults(_handler="git_hook_help")
+
+    p_commit = subparsers.add_parser("commit", parents=[global_parent], help="Manage git commit links on issues.")
+    cm_sub = p_commit.add_subparsers(dest="commit_action", metavar="<list|link|unlink>")
+
+    p_cm_list = cm_sub.add_parser("list", parents=[global_parent], help="List commits linked to an issue.")
+    p_cm_list.add_argument("issue_number", help="Issue number.")
+    p_cm_list.set_defaults(_handler="commit_list")
+
+    p_cm_link = cm_sub.add_parser("link", parents=[global_parent], help="Manually link a commit SHA to an issue.")
+    p_cm_link.add_argument("issue_number", help="Issue number.")
+    p_cm_link.add_argument("sha", help="Git commit SHA (7-64 hex chars).")
+    p_cm_link.add_argument("--repo", default=None, help="Optional git repository path to inspect commit metadata.")
+    p_cm_link.add_argument("--subject", default=None, help="Commit subject summary.")
+    p_cm_link.add_argument("--branch", default=None, help="Branch name.")
+    p_cm_link.add_argument("--author", default=None, help="Commit author.")
+    p_cm_link.add_argument("--kind", default="refs", help="Link kind (refs|fixes|closes, default: refs).")
+    p_cm_link.set_defaults(_handler="commit_link")
+
+    p_cm_unlink = cm_sub.add_parser("unlink", parents=[global_parent], help="Unlink a commit from an issue.")
+    p_cm_unlink.add_argument("issue_number", help="Issue number.")
+    p_cm_unlink.add_argument("commit_ref", help="Commit link ID or SHA.")
+    p_cm_unlink.set_defaults(_handler="commit_unlink")
+    p_commit.set_defaults(_handler="commit_help")
+
+    # Events & MCP Server
+    p_events = subparsers.add_parser("events", parents=[global_parent], help="Poll or stream workspace change events.")
+    p_events.add_argument("--since-id", type=int, default=0, help="Return events after this event ID (default: 0).")
+    p_events.add_argument("--limit", type=int, default=100, help="Max events per query (default: 100).")
+    p_events.add_argument("--follow", action="store_true", help="Stream new events continuously until timeout or interrupt.")
+    p_events.add_argument("--poll-interval", type=float, default=0.5, help="Follow poll interval in seconds (default: 0.5).")
+    p_events.add_argument("--timeout", type=float, default=None, help="Optional follow duration timeout in seconds.")
+    p_events.set_defaults(_handler="events")
+
+    p_mcp = subparsers.add_parser("mcp", parents=[global_parent], help="Start zero-dependency stdio JSON-RPC 2.0 MCP server (or inspect --manifest).")
+    p_mcp.add_argument("--manifest", action="store_true", help="Print MCP tool manifest and exit.")
+    p_mcp.set_defaults(_handler="mcp")
+
     return parser
 
 
@@ -738,9 +975,44 @@ def _print_issue_detail_human(issue: dict[str, Any]) -> None:
     ]
     if issue.get("cloned_from"):
         lines.append(f"Cloned From: #{issue['cloned_from']}")
+    if issue.get("parent_number"):
+        lines.append(f"Parent Issue: #{issue['parent_number']}")
+    if issue.get("claimed_by"):
+        lines.append(f"Claimed By: {issue['claimed_by']} at {issue.get('claimed_at') or '-'}")
+    lines.append(f"Ready Queue Eligible: {'yes' if issue.get('is_ready') else 'no'}")
     lines.append("")
     lines.append("Description:")
     lines.append(render_rich_html_for_cli(issue.get("description", "")))
+
+    checklist = issue.get("checklist", [])
+    cl_prog = issue.get("checklist_progress") or {"done": 0, "total": len(checklist), "pct": 0.0}
+    lines.append("")
+    lines.append(f"Checklist ({cl_prog['done']}/{cl_prog['total']}):")
+    if checklist:
+        for item in checklist:
+            mark = "x" if item.get("completed") else " "
+            lines.append(f"  [{mark}] (#{item['id']}) {item['title']}")
+    else:
+        lines.append("  (none)")
+
+    subissues = issue.get("subissues", [])
+    sub_prog = issue.get("subissue_progress") or {"done": 0, "total": len(subissues), "pct": 0.0}
+    lines.append("")
+    lines.append(f"Sub-Issues ({sub_prog['done']}/{sub_prog['total']} done):")
+    if subissues:
+        for sub in subissues:
+            lines.append(f"  {sub['display_id']} [{sub['status']}] {sub['summary']}")
+    else:
+        lines.append("  (none)")
+
+    commits = issue.get("commits", [])
+    lines.append("")
+    lines.append(f"Git Commits ({len(commits)}):")
+    if commits:
+        for cm in commits:
+            lines.append(f"  [{cm['id']}] {cm['short_sha']} ({cm['link_kind']}) {cm['subject']} — {cm['author'] or 'unknown'}")
+    else:
+        lines.append("  (none)")
 
     rels = issue.get("relationships", [])
     lines.append("")
@@ -989,6 +1261,35 @@ def _rewrite_leading_help(parser: argparse.ArgumentParser, argv_list: Sequence[s
     return None
 
 
+def _rewrite_legacy_view_alias(argv_list: Sequence[str]) -> list[str]:
+    """Preserve `itrack.py view <issue_number>` alias for `show` while allowing `view list|create|show|run|delete`."""
+    saved_view_actions = {"list", "create", "show", "run", "delete"}
+    tokens = list(argv_list)
+    non_global_indices: list[int] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            break
+        if tok in ("--data-dir", "--actor"):
+            i += 2
+            continue
+        if tok.startswith(("--data-dir=", "--actor=")) or tok in ("--json", "-h", "--help"):
+            i += 1
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        non_global_indices.append(i)
+        i += 1
+    if len(non_global_indices) >= 2:
+        cmd_idx = non_global_indices[0]
+        arg_idx = non_global_indices[1]
+        if tokens[cmd_idx] == "view" and tokens[arg_idx] not in saved_view_actions:
+            tokens[cmd_idx] = "show"
+    return tokens
+
+
 def _subcommand_help_tokens(args: argparse.Namespace) -> list[str]:
     tokens = [args.command]
     for attr in (
@@ -1000,6 +1301,12 @@ def _subcommand_help_tokens(args: argparse.Namespace) -> list[str]:
         "comment_action",
         "attachment_action",
         "server_action",
+        "checklist_action",
+        "subissue_action",
+        "milestone_action",
+        "view_action",
+        "git_hook_action",
+        "commit_action",
     ):
         sub_val = getattr(args, attr, None)
         if isinstance(sub_val, str) and sub_val:
@@ -1019,11 +1326,12 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
 
     try:
-        rewritten_help = _rewrite_leading_help(parser, argv_list)
+        effective_argv = _rewrite_legacy_view_alias(argv_list)
+        rewritten_help = _rewrite_leading_help(parser, effective_argv)
         if rewritten_help is not None:
             parser.parse_args(rewritten_help)
             return 0
-        args = parser.parse_args(argv_list)
+        args = parser.parse_args(effective_argv)
         wants_json_hint = bool(getattr(args, "json_output", False))
         has_options = bool(getattr(args, "options", False))
         has_self_learn = bool(getattr(args, "self_learn", False))
@@ -1167,7 +1475,22 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     sys.stdout.write(f"  UI:  {feat['ui_location']}\n")
             return 0
 
-        if handler in ("issue_help", "todo_help", "link_help", "label_help", "bulk_help", "comment_help", "attachment_help", "server_help"):
+        if handler in (
+            "issue_help",
+            "todo_help",
+            "link_help",
+            "label_help",
+            "bulk_help",
+            "comment_help",
+            "attachment_help",
+            "server_help",
+            "checklist_help",
+            "subissue_help",
+            "milestone_help",
+            "view_help",
+            "git_hook_help",
+            "commit_help",
+        ):
             raise ValidationError("Incomplete subcommand. Run with --help to see available subcommands.")
 
         if handler == "ui":
@@ -1242,9 +1565,50 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 _print_server_result_human(res, "restart")
             return 0
 
+        if handler == "mcp" and args.manifest:
+            manifest = get_mcp_tools_manifest()
+            if json_mode:
+                _print_json(manifest)
+            else:
+                sys.stdout.write(f"iTrack MCP Server ({manifest['protocol']}, {manifest['total']} tools):\n")
+                for t in manifest["tools"]:
+                    sys.stdout.write(f"  - {t['name']}: {t['description']}\n")
+            return 0
+
+        if handler == "git_hook_status":
+            res = get_git_hook_status(repo_path=args.repo)
+            if json_mode:
+                _print_json(res)
+            else:
+                state_lbl = "installed" if res["installed"] else "not installed"
+                sys.stdout.write(f"iTrack post-commit hook is {state_lbl}: {res['hook_path']} (repo={res['repo_root']})\n")
+            return 0
+
+        if handler == "git_hook_install":
+            itrack_entry = Path(__file__).resolve().parent.parent / "itrack.py"
+            res = install_git_hook(
+                repo_path=args.repo,
+                itrack_script=itrack_entry if itrack_entry.is_file() else None,
+                data_dir=data_dir_arg,
+            )
+            if json_mode:
+                _print_json(res)
+            else:
+                sys.stdout.write(f"Installed iTrack post-commit hook at {res['hook_path']} (repo={res['repo_root']})\n")
+            return 0
+
+        if handler == "git_hook_remove":
+            res = remove_git_hook(repo_path=args.repo)
+            if json_mode:
+                _print_json(res)
+            else:
+                msg = "Removed" if res["removed"] else "No"
+                sys.stdout.write(f"{msg} iTrack post-commit hook block at {res['hook_path']}\n")
+            return 0
+
         store = IssueStore(data_dir_arg)
         try:
-            if handler == "create":
+            if handler in ("create", "subissue_add"):
                 raw_desc = _read_text_source(
                     args.description, args.description_file, args.description_stdin, "description"
                 )
@@ -1257,6 +1621,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         store, args.image, args.image_url, args.image_alt, uploaded_asset_ids=uploaded_assets
                     )
                     full_desc = _combine_rich_text_and_images(raw_desc, imgs_html)
+                    parent_arg = args.parent_number
                     issue = store.create_issue(
                         summary=args.summary,
                         description=full_desc,  # type: ignore[arg-type]
@@ -1269,6 +1634,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         milestone=args.milestone,
                         due_date=args.due_date,
                         relationships=rels,
+                        parent_number=parent_arg,
+                        checklist=args.checklist_items,
                         actor=explicit_actor,
                     )
                     if preloaded_atts:
@@ -1317,6 +1684,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     sort_order=args.sort_order,
                     include_archived=args.include_archived,
                     archived_only=args.archived_only,
+                    ready_only=bool(getattr(args, "ready_only", False)),
+                    parent_number=getattr(args, "parent_number", None),
                 )
                 if json_mode:
                     _print_json(res)
@@ -1349,6 +1718,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     raise ValidationError("Cannot combine --milestone and --clear-milestone.")
                 if args.clear_due_date and args.due_date is not None:
                     raise ValidationError("Cannot combine --due-date and --clear-due-date.")
+                if args.clear_parent and args.parent_number is not None:
+                    raise ValidationError("Cannot combine --parent and --clear-parent.")
                 if args.clear_labels and args.set_labels is not None:
                     raise ValidationError("Cannot combine --set-labels and --clear-labels.")
 
@@ -1394,6 +1765,12 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     elif args.due_date is not None:
                         due_arg = args.due_date
 
+                    parent_arg: Any = ...
+                    if args.clear_parent:
+                        parent_arg = None
+                    elif args.parent_number is not None:
+                        parent_arg = args.parent_number
+
                     set_labels_arg: list[str] | None = None
                     if args.clear_labels:
                         set_labels_arg = []
@@ -1411,6 +1788,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         reporter=reporter_arg,
                         milestone=milestone_arg,
                         due_date=due_arg,
+                        parent_number=parent_arg,
                         set_labels=set_labels_arg,
                         add_labels=args.add_label,
                         remove_labels=args.remove_label,
@@ -2097,6 +2475,427 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         f"Imported {res['imported_count']} issues: {', '.join(f'#{n}' for n in res['imported_numbers'])}\n"
                     )
                 return 0
+
+            if handler == "next":
+                eff_per_page = args.limit if args.limit is not None else args.per_page
+                res = store.list_ready_issues(
+                    page=args.page,
+                    per_page=eff_per_page,
+                    issue_type=args.issue_type,
+                    priority=args.priority,
+                    labels=args.labels,
+                    assignee=args.assignee,
+                    milestone=args.milestone,
+                    search=args.search,
+                )
+                if json_mode:
+                    _print_json(res)
+                else:
+                    _print_paginated_list_human(res)
+                return 0
+
+            if handler == "claim":
+                if args.claim_next and args.issue_number is not None:
+                    raise ValidationError("Cannot combine an explicit issue number with --next.")
+                if not args.claim_next and args.issue_number is None:
+                    raise ValidationError("Specify an issue number or pass --next.")
+                if args.claim_next:
+                    if args.force:
+                        raise ValidationError("--force is only valid when claiming an explicit issue number.")
+                    issue = store.claim_next_issue(
+                        actor=actor,
+                        issue_type=args.issue_type,
+                        priority=args.priority,
+                        labels=args.labels,
+                        milestone=args.milestone,
+                    )
+                else:
+                    issue = store.claim_issue(args.issue_number, actor=actor, force=bool(args.force))
+                if json_mode:
+                    _print_json(issue)
+                else:
+                    _print_issue_detail_human(issue)
+                return 0
+
+            if handler == "checklist_list":
+                num = parse_issue_number(args.issue_number)
+                items = store.list_checklist(num)
+                done = sum(1 for it in items if it.get("completed"))
+                total = len(items)
+                payload = {
+                    "issue_number": num,
+                    "checklist": items,
+                    "progress": {"done": done, "total": total, "pct": round((done / total) * 100.0, 1) if total else 0.0},
+                }
+                if json_mode:
+                    _print_json(payload)
+                else:
+                    sys.stdout.write(f"Checklist for #{num} ({done}/{total}):\n")
+                    for it in items:
+                        mark = "x" if it.get("completed") else " "
+                        sys.stdout.write(f"  [{mark}] (#{it['id']}) {it['title']}\n")
+                return 0
+
+            if handler == "checklist_add":
+                item = store.add_checklist_item(
+                    args.issue_number,
+                    args.title,
+                    completed=bool(args.checked),
+                    actor=actor,
+                )
+                if json_mode:
+                    _print_json(item)
+                else:
+                    mark = "x" if item["completed"] else " "
+                    sys.stdout.write(f"Added checklist item #{item['id']} [{mark}] to #{item['issue_number']}: {item['title']}\n")
+                return 0
+
+            if handler in ("checklist_check", "checklist_uncheck"):
+                completed_flag = handler == "checklist_check"
+                item = store.update_checklist_item(args.issue_number, args.item_id, completed=completed_flag, actor=actor)
+                if json_mode:
+                    _print_json(item)
+                else:
+                    mark = "x" if item["completed"] else " "
+                    sys.stdout.write(f"Checklist item #{item['id']} [{mark}] on #{item['issue_number']}: {item['title']}\n")
+                return 0
+
+            if handler == "checklist_toggle":
+                item = store.toggle_checklist_item(args.issue_number, args.item_id, actor=actor)
+                if json_mode:
+                    _print_json(item)
+                else:
+                    mark = "x" if item["completed"] else " "
+                    sys.stdout.write(f"Toggled checklist item #{item['id']} [{mark}] on #{item['issue_number']}: {item['title']}\n")
+                return 0
+
+            if handler == "checklist_edit":
+                if args.checked and args.unchecked:
+                    raise ValidationError("Cannot combine --checked and --unchecked.")
+                comp_arg: bool | None = True if args.checked else (False if args.unchecked else None)
+                item = store.update_checklist_item(
+                    args.issue_number,
+                    args.item_id,
+                    title=args.title,
+                    completed=comp_arg,
+                    position=args.position,
+                    actor=actor,
+                )
+                if json_mode:
+                    _print_json(item)
+                else:
+                    mark = "x" if item["completed"] else " "
+                    sys.stdout.write(f"Updated checklist item #{item['id']} [{mark}] on #{item['issue_number']}: {item['title']}\n")
+                return 0
+
+            if handler == "checklist_remove":
+                res = store.delete_checklist_item(args.issue_number, args.item_id, actor=actor)
+                if json_mode:
+                    _print_json(res)
+                else:
+                    sys.stdout.write(f"Removed checklist item #{res['id']} from #{res['issue_number']}.\n")
+                return 0
+
+            if handler == "check_shorthand":
+                item = store.update_checklist_item(
+                    args.issue_number,
+                    args.item_id,
+                    completed=not bool(args.uncheck),
+                    actor=actor,
+                )
+                if json_mode:
+                    _print_json(item)
+                else:
+                    mark = "x" if item["completed"] else " "
+                    sys.stdout.write(f"Checklist item #{item['id']} [{mark}] on #{item['issue_number']}: {item['title']}\n")
+                return 0
+
+            if handler == "subissue_list":
+                res = store.list_subissues(args.issue_number)
+                if json_mode:
+                    _print_json(res)
+                else:
+                    prog = res["progress"]
+                    sys.stdout.write(f"Sub-issues of #{res['parent_number']} ({prog['done']}/{prog['total']} done, {prog['pct']}%):\n")
+                    for sub in res["subissues"]:
+                        sys.stdout.write(f"  {sub['display_id']} [{sub['status']} | {sub['priority']}] {sub['summary']}\n")
+                return 0
+
+            if handler == "milestone_list":
+                milestones = store.list_milestones(include_archived=bool(args.include_archived))
+                if json_mode:
+                    _print_json({"milestones": milestones, "total": len(milestones)})
+                else:
+                    sys.stdout.write(f"Milestones ({len(milestones)}):\n")
+                    for m in milestones:
+                        sys.stdout.write(
+                            f"  {m['milestone']}: {m['completed_issues']}/{m['total']} done ({m['completion_pct']}%) "
+                            f"| ready={m['ready']} | checklists={m['checklist_done']}/{m['checklist_total']}\n"
+                        )
+                return 0
+
+            if handler == "board":
+                board = store.get_board_data(
+                    group_by=args.group_by,
+                    status=args.status,
+                    priority=args.priority,
+                    issue_type=args.issue_type,
+                    labels=args.labels,
+                    assignee=args.assignee,
+                    reporter=args.reporter,
+                    milestone=args.milestone,
+                    search=args.search,
+                    ready_only=bool(args.ready_only),
+                    include_archived=args.include_archived,
+                    archived_only=args.archived_only,
+                )
+                if json_mode:
+                    _print_json(board)
+                else:
+                    gb = f" (group_by={board['group_by']})" if board.get("group_by") else ""
+                    sys.stdout.write(f"Kanban Board{gb} — {board['total']} issue(s):\n")
+                    for st in board["statuses"]:
+                        col = board["columns"][st]
+                        sys.stdout.write(f"  [{st}] ({len(col)}):\n")
+                        for it in col:
+                            sys.stdout.write(f"    {it['display_id']} [{it['priority']}] {it['summary']}\n")
+                return 0
+
+            if handler == "graph":
+                graph = store.get_dependency_graph(args.issue_number)
+                if json_mode:
+                    _print_json(graph)
+                else:
+                    sys.stdout.write(
+                        f"Dependency Graph for #{graph['root_number']} ({graph['node_count']} nodes, {graph['edge_count']} edges):\n"
+                    )
+                    for n in graph["nodes"]:
+                        tag = " [ROOT]" if n["is_root"] else ""
+                        sys.stdout.write(f"  layer {n['layer']:+d}: {n['display_id']} [{n['status']}] {n['summary']}{tag}\n")
+                    for e in graph["edges"]:
+                        sys.stdout.write(f"  edge: #{e['from']} -> blocks -> #{e['to']}\n")
+                return 0
+
+            if handler == "view_list":
+                views = store.list_saved_views()
+                if json_mode:
+                    _print_json({"views": views, "total": len(views)})
+                else:
+                    sys.stdout.write(f"Saved Views ({len(views)}):\n")
+                    for v in views:
+                        sys.stdout.write(f"  [{v['id']}] {v['name']} ({v['view_mode']}) — {v['description'] or 'no description'}\n")
+                return 0
+
+            if handler == "view_create":
+                filters: dict[str, Any] = {}
+                for k in (
+                    "status",
+                    "priority",
+                    "issue_type",
+                    "labels",
+                    "assignee",
+                    "reporter",
+                    "milestone",
+                    "created_from",
+                    "created_to",
+                    "updated_from",
+                    "updated_to",
+                    "search",
+                    "parent_number",
+                ):
+                    val = getattr(args, k, None)
+                    if val is not None:
+                        filters[k] = val
+                if getattr(args, "ready_only", False):
+                    filters["ready_only"] = True
+                if getattr(args, "include_archived", False):
+                    filters["include_archived"] = True
+                if getattr(args, "archived_only", False):
+                    filters["archived_only"] = True
+                v = store.create_saved_view(
+                    args.name,
+                    description=args.description,
+                    filters=filters,
+                    sort_by=args.sort_by,
+                    sort_order=args.sort_order,
+                    view_mode=args.view_mode,
+                    group_by=args.group_by,
+                    actor=actor,
+                )
+                if json_mode:
+                    _print_json(v)
+                else:
+                    sys.stdout.write(f"Saved view '{v['name']}' (#{v['id']}, mode={v['view_mode']}) created.\n")
+                return 0
+
+            if handler == "view_show":
+                v = store.get_saved_view(args.view_ref)
+                if json_mode:
+                    _print_json(v)
+                else:
+                    sys.stdout.write(
+                        f"Saved View #{v['id']}: {v['name']} (mode={v['view_mode']}, sort={v['sort_by']} {v['sort_order']})\n"
+                        f"  Filters: {json.dumps(v['filters'])}\n"
+                    )
+                return 0
+
+            if handler == "view_run":
+                res = store.run_saved_view(args.view_ref, page=args.page, per_page=args.per_page)
+                if json_mode:
+                    _print_json(res)
+                else:
+                    v = res["view"]
+                    sys.stdout.write(f"Running Saved View '{v['name']}' ({v['view_mode']}):\n")
+                    if v["view_mode"] == "board":
+                        for st in res["results"]["statuses"]:
+                            col = res["results"]["columns"][st]
+                            sys.stdout.write(f"  [{st}] ({len(col)})\n")
+                    else:
+                        _print_paginated_list_human(res["results"])
+                return 0
+
+            if handler == "view_delete":
+                if not args.yes:
+                    raise ValidationError("Confirmation required: pass --yes to delete a saved view.")
+                res = store.delete_saved_view(args.view_ref, actor=actor)
+                if json_mode:
+                    _print_json(res)
+                else:
+                    sys.stdout.write(f"Deleted saved view '{res['name']}' (#{res['id']}).\n")
+                return 0
+
+            if handler == "stats":
+                stats = compute_workspace_stats(
+                    store,
+                    milestone=args.milestone,
+                    include_archived=bool(args.include_archived),
+                )
+                if json_mode:
+                    _print_json(stats)
+                else:
+                    sys.stdout.write(
+                        f"Workspace Stats: total={stats['total_issues']} | ready={stats['ready_count']} | "
+                        f"blocked={stats['blocked_count']} | archived={stats['archived_count']}\n"
+                        f"  Avg Lead Time (h): {stats['avg_lead_time_hours']} | Avg Cycle Time (h): {stats['avg_cycle_time_hours']} | "
+                        f"Avg Blocked Time (h): {stats['avg_blocked_hours']}\n"
+                        f"  Checklists: {stats['checklist_summary']['completed']}/{stats['checklist_summary']['total']} "
+                        f"({stats['checklist_summary']['completion_pct']}%)\n"
+                    )
+                return 0
+
+            if handler == "git_sync":
+                res = sync_repo_commits(
+                    store,
+                    repo_path=args.repo,
+                    since=args.since,
+                    limit=args.limit,
+                    actor=actor,
+                )
+                if json_mode:
+                    _print_json(res)
+                else:
+                    sys.stdout.write(
+                        f"Git sync ({res['repo_root']}): linked={res['linked_count']}, "
+                        f"skipped_existing={res['skipped_existing']}, scanned={res['scanned_matching_commits']}\n"
+                    )
+                return 0
+
+            if handler == "commit_list":
+                num = parse_issue_number(args.issue_number)
+                commits = store.list_commits(num)
+                if json_mode:
+                    _print_json({"issue_number": num, "commits": commits})
+                else:
+                    sys.stdout.write(f"Git Commits for #{num} ({len(commits)}):\n")
+                    for cm in commits:
+                        sys.stdout.write(
+                            f"  [{cm['id']}] {cm['short_sha']} ({cm['link_kind']}) {cm['subject']} — {cm['author'] or 'unknown'}\n"
+                        )
+                return 0
+
+            if handler == "commit_link":
+                inspected: dict[str, Any] | None = None
+                if args.repo is not None:
+                    inspected = inspect_git_commit(args.sha, repo_path=args.repo)
+                else:
+                    try:
+                        inspected = inspect_git_commit(args.sha)
+                    except ValidationError:
+                        inspected = None
+                sha_val = inspected["sha"] if inspected else args.sha
+                branch_val = args.branch if args.branch is not None else (inspected["branch"] if inspected else "")
+                author_val = args.author if args.author is not None else (inspected["author"] if inspected else actor)
+                subject_val = args.subject if args.subject is not None else (inspected["subject"] if inspected else "")
+                committed_val = inspected["committed_at"] if inspected else None
+                files_val = inspected["files"] if inspected else []
+                cm = store.link_commit(
+                    args.issue_number,
+                    sha_val,
+                    branch=branch_val,
+                    author=author_val,
+                    committed_at=committed_val,
+                    subject=subject_val,
+                    files=files_val,
+                    link_kind=args.kind,
+                    actor=actor,
+                )
+                if json_mode:
+                    _print_json(cm)
+                else:
+                    sys.stdout.write(f"Linked commit {cm['short_sha']} ({cm['link_kind']}) to #{cm['issue_number']}: {cm['subject']}\n")
+                return 0
+
+            if handler == "commit_unlink":
+                res = store.unlink_commit(args.issue_number, args.commit_ref, actor=actor)
+                if json_mode:
+                    _print_json(res)
+                else:
+                    sys.stdout.write(f"Unlinked commit {res['sha']} from #{res['issue_number']}.\n")
+                return 0
+
+            if handler == "events":
+                if not args.follow:
+                    evs = store.list_events_since(args.since_id, limit=args.limit)
+                    latest_id = store.get_latest_event_id()
+                    if json_mode:
+                        _print_json({"events": evs, "latest_event_id": latest_id, "count": len(evs)})
+                    else:
+                        sys.stdout.write(f"Workspace Events (latest_id={latest_id}, count={len(evs)}):\n")
+                        for ev in evs:
+                            iss_tag = f" #{ev['issue_number']}" if ev.get("issue_number") else ""
+                            sys.stdout.write(f"  [{ev['id']}] {ev['created_at']} {ev['event_type']}{iss_tag} by {ev['actor']}: {ev['summary']}\n")
+                    return 0
+
+                if args.poll_interval <= 0:
+                    raise ValidationError("--poll-interval must be > 0.")
+                if args.timeout is not None and args.timeout <= 0:
+                    raise ValidationError("--timeout must be > 0.")
+                cursor = args.since_id
+                deadline = (time.monotonic() + args.timeout) if args.timeout is not None else None
+                try:
+                    while True:
+                        evs = store.list_events_since(cursor, limit=args.limit)
+                        for ev in evs:
+                            cursor = int(ev["id"])
+                            if json_mode:
+                                sys.stdout.write(json.dumps(ev) + "\n")
+                            else:
+                                iss_tag = f" #{ev['issue_number']}" if ev.get("issue_number") else ""
+                                sys.stdout.write(f"[{ev['id']}] {ev['created_at']} {ev['event_type']}{iss_tag} by {ev['actor']}: {ev['summary']}\n")
+                        sys.stdout.flush()
+                        if deadline is not None:
+                            rem = deadline - time.monotonic()
+                            if rem <= 0:
+                                break
+                            time.sleep(min(args.poll_interval, rem))
+                        else:
+                            time.sleep(args.poll_interval)
+                except KeyboardInterrupt:
+                    pass
+                return 0
+
+            if handler == "mcp":
+                return run_mcp_stdio_server(store)
 
             raise ValidationError(f"Unknown command handler: {handler}")
         finally:

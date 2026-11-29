@@ -20,7 +20,7 @@ If you are an **AI agent** setting up iTrack in another project, follow Steps 1�
 
 ## Prerequisites
 
-- **Python `3.12`** (precompiled `.pyc` bytecode inside `itrack_core-1.1.3-py3.12.egg` requires Python 3.12, with standard-library `sqlite3` / FTS5 enabled).
+- **Python `3.10`–`3.13`** (with standard-library `sqlite3` / FTS5 enabled). The bundle ships a precompiled `.egg` (`itrack_core-1.1.3-py3.12.egg` / matching host Python tag) **plus** an embedded `EGG-INFO/universal_core.zlib` fallback loader (`_UniversalEggFinder`), so `itrack.py` and `itrack-server.py` run seamlessly across Python `3.10`, `3.11`, `3.12`, and `3.13` on **Linux, macOS, and Windows**.
 - Zero external databases, cloud credentials, or network access required.
 
 ---
@@ -41,7 +41,7 @@ unzip itrack-v1.1.3.zip
 ### Step 2 — Choose Python Environment (Headless CLI vs. Full Web UI)
 
 1. **Immediate Headless CLI Mode (Zero `pip install` Required):**
-   Self-discovery (`--help`, `--options`, `--self-learn`), workspace initialization (`--init`), and headless CLI issue operations run out-of-the-box on Python `3.12` standard library alone (matching the precompiled `py3.12` `.egg`; or Python `3.10+` when running from source). You can jump straight to **Step 3** using `python3 itrack/itrack.py`.
+   Self-discovery (`--help`, `--options`, `--self-learn`), workspace initialization (`--init`), headless CLI issue operations, and the built-in stdio MCP server (`itrack.py mcp`) run out-of-the-box on Python `3.10`–`3.13` standard library alone (using native `zipimport` when a matching `.egg` is present or the embedded universal fallback loader otherwise). You can jump straight to **Step 3** using `python3 itrack/itrack.py`.
 
 2. **Full CLI + Web UI HTTP Server Mode (Recommended When Humans Need the Browser UI):**
    Create a dedicated virtual environment (or reuse the target project's existing `.venv`) and install `itrack-requirements.txt` (`fastapi`, `uvicorn`, `pydantic`, `python-multipart`, `httpx`, `markdown-it-py`):
@@ -129,8 +129,10 @@ Use `--port 0` on `server start` to automatically bind an available ephemeral po
 
 - **Always pass `--json`** in automated agent runs for deterministic structured output and error envelopes (`{"ok": false, "error": "...", "message": "...", "exit_code": 1|2}`).
 - **Exit codes:** `0` = success, `1` = validation / conflict / server error, `2` = resource not found.
-- **Non-interactive flags:** Pass `--yes` (`-y`) on `delete`, `comment delete`, `label delete`, and `bulk delete`. Pass `--description-file` / `--description-stdin` (`create`, `edit`, `todo add`) and `--body-file` / `--stdin` (`comment add`, `comment edit`, `comment append`, `comment sync`) for multi-line rich text (Markdown or HTML).
+- **Non-interactive flags:** Pass `--yes` (`-y`) on `delete`, `comment delete`, `label delete`, `view delete`, and `bulk delete`. Pass `--description-file` / `--description-stdin` (`create`, `edit`, `todo add`, `subissue add`) and `--body-file` / `--stdin` (`comment add`, `comment edit`, `comment append`, `comment sync`) for multi-line rich text (Markdown or HTML).
 - **Issue types (`--type`):** `bug`, `feature`, `task` (default), `improvement`, and `todo` (with convenience commands `todo add` / `todo list`, inline `type <N> <TYPE>`, and `bulk update <N...> --type <TYPE>`).
+- **Ready Queue, Atomic Claiming, Checklists & Hierarchy:** Use `next` to list dependency-unblocked open tickets ordered by priority + downstream fan-out, `claim [<N> | --next]` to atomically claim work (`status=in_progress`, `claimed_by`), `checklist add|list|check|uncheck|toggle|edit|remove` (or `check <N> <ITEM_ID>`) for acceptance checklists, `--parent <N>` / `subissue list|add` for parent/sub-issue hierarchies, and `milestone list` for milestone rollups.
+- **Board, Dependency DAG, Saved Views, Git Traceability, Stats, Events & MCP:** Use `board [--group-by priority|milestone|assignee]` for Kanban views, `graph <N>` for dependency DAGs, `view list|create|show|run|delete` for saved presets, `git-sync` / `git-hook install|status|remove` / `commit list|link|unlink` for commit traceability (`Refs #N`, `Fixes #N`, `Closes #N`), `stats` for lead/cycle-time & actor throughput analytics, `events` for live workspace events, and `mcp [--manifest]` for the built-in zero-dependency stdio JSON-RPC 2.0 MCP server.
 - **Search, context & sync-point commands:** Use `find [<QUERY>] [filters...]` to check existing issues, `context <N>` to load issue state plus extracted `[SYNC-POINT]` handoff comments, `comment append <N> <CID>` (or `comment edit --append`) to append logs/evidence, and `comment sync <N>` (or `comment add|edit --sync-point [--status <STATUS>]`) to maintain `[SYNC-POINT]` handoffs.
 - **Subcommand help:** Run `python3 itrack/itrack.py <subcommand> --help` for exact flags on any individual command.
 

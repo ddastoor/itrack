@@ -25,10 +25,13 @@ from itrack_core.models import (
     SORT_FIELD_ALIASES,
     SYNC_POINT_MARKER,
     VALID_ATTACHMENT_SCOPES,
+    VALID_BOARD_GROUP_BY,
+    VALID_COMMIT_LINK_KINDS,
     VALID_ISSUE_TYPES,
     VALID_PRIORITIES,
     VALID_RELATIONSHIP_TYPES,
     VALID_STATUSES,
+    VALID_VIEW_MODES,
     VERSION,
     ValidationError,
     normalize_filter_bound,
@@ -38,7 +41,9 @@ from itrack_core.models import (
     parse_positive_int,
     sanitize_attachment_filename,
     utc_now_iso,
+    validate_checklist_text,
     validate_enum,
+    validate_git_sha,
     validate_hex_color,
     validate_iso_date,
     validate_label_name,
@@ -46,6 +51,7 @@ from itrack_core.models import (
     validate_sort_by,
     validate_sort_order,
     validate_summary,
+    validate_view_name,
 )
 from itrack_core.richtext import (
     extract_visible_text_and_images,
@@ -673,6 +679,9 @@ class IssueStore:
                     due_date TEXT,
                     archived INTEGER NOT NULL DEFAULT 0,
                     cloned_from INTEGER,
+                    parent_number INTEGER REFERENCES issues(number) ON DELETE SET NULL,
+                    claimed_by TEXT,
+                    claimed_at TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     closed_at TEXT
@@ -745,6 +754,58 @@ class IssueStore:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS issue_checklists (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    issue_number INTEGER NOT NULL REFERENCES issues(number) ON DELETE CASCADE,
+                    position INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    completed INTEGER NOT NULL DEFAULT 0,
+                    created_by TEXT NOT NULL DEFAULT 'anonymous',
+                    completed_by TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    completed_at TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS issue_commits (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    issue_number INTEGER NOT NULL REFERENCES issues(number) ON DELETE CASCADE,
+                    sha TEXT NOT NULL,
+                    short_sha TEXT NOT NULL,
+                    branch TEXT NOT NULL DEFAULT '',
+                    author TEXT NOT NULL DEFAULT '',
+                    committed_at TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    files_json TEXT NOT NULL DEFAULT '[]',
+                    link_kind TEXT NOT NULL DEFAULT 'refs',
+                    created_at TEXT NOT NULL,
+                    UNIQUE (issue_number, sha)
+                );
+
+                CREATE TABLE IF NOT EXISTS saved_views (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    description TEXT NOT NULL DEFAULT '',
+                    filters_json TEXT NOT NULL DEFAULT '{}',
+                    sort_by TEXT NOT NULL DEFAULT 'number',
+                    sort_order TEXT NOT NULL DEFAULT 'asc',
+                    view_mode TEXT NOT NULL DEFAULT 'table',
+                    group_by TEXT,
+                    created_by TEXT NOT NULL DEFAULT 'anonymous',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS workspace_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_type TEXT NOT NULL,
+                    issue_number INTEGER,
+                    actor TEXT NOT NULL DEFAULT 'anonymous',
+                    summary TEXT NOT NULL DEFAULT '',
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+
                 CREATE VIRTUAL TABLE IF NOT EXISTS issues_fts USING fts5(
                     issue_number UNINDEXED,
                     number_text,
@@ -766,8 +827,23 @@ class IssueStore:
                 CREATE INDEX IF NOT EXISTS idx_att_issue ON issue_attachments(issue_number, id);
                 CREATE INDEX IF NOT EXISTS idx_att_comment ON issue_attachments(comment_id, id);
                 CREATE INDEX IF NOT EXISTS idx_att_asset ON issue_attachments(asset_id);
+                CREATE INDEX IF NOT EXISTS idx_checklist_issue ON issue_checklists(issue_number, position, id);
+                CREATE INDEX IF NOT EXISTS idx_commits_issue ON issue_commits(issue_number, committed_at, id);
+                CREATE INDEX IF NOT EXISTS idx_commits_sha ON issue_commits(sha);
+                CREATE INDEX IF NOT EXISTS idx_workspace_events_id ON workspace_events(id);
                 """
         )
+        issue_cols = {
+            r["name"] for r in cur.execute("PRAGMA table_info(issues);").fetchall()
+        }
+        if "parent_number" not in issue_cols:
+            cur.execute("ALTER TABLE issues ADD COLUMN parent_number INTEGER;")
+        if "claimed_by" not in issue_cols:
+            cur.execute("ALTER TABLE issues ADD COLUMN claimed_by TEXT;")
+        if "claimed_at" not in issue_cols:
+            cur.execute("ALTER TABLE issues ADD COLUMN claimed_at TEXT;")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_issues_parent ON issues(parent_number);")
+
         fts_cols = {
             r["name"] for r in cur.execute("PRAGMA table_info(issues_fts);").fetchall()
         }
@@ -857,6 +933,192 @@ class IssueStore:
             """,
             (issue_number, event_type, actor_clean, summary, json.dumps(changes or []), ts),
         )
+
+    def _record_workspace_event(
+        self,
+        cur: sqlite3.Cursor,
+        event_type: str,
+        issue_number: int | None,
+        actor: str | None,
+        summary: str,
+        payload: dict[str, Any] | None = None,
+        created_at: str | None = None,
+    ) -> None:
+        actor_clean = _clean_actor(actor)
+        ts = created_at or utc_now_iso()
+        cur.execute(
+            """
+            INSERT INTO workspace_events (event_type, issue_number, actor, summary, payload_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?);
+            """,
+            (event_type, issue_number, actor_clean, summary, json.dumps(payload or {}), ts),
+        )
+
+    def _check_blocking_cycle_cur(
+        self,
+        cur: sqlite3.Cursor,
+        blocker_num: int,
+        blocked_num: int,
+    ) -> None:
+        """Raise ConflictError if adding edge `blocker_num blocks blocked_num` creates a cycle."""
+        if blocker_num == blocked_num:
+            raise ConflictError(
+                f"Adding blocking edge #{blocker_num} -> #{blocked_num} would create a dependency cycle.",
+                code="dependency_cycle",
+            )
+        rows = cur.execute(
+            "SELECT source_number, relation_type, target_number FROM issue_relationships WHERE relation_type IN ('blocks', 'blocked_by');"
+        ).fetchall()
+        adj: dict[int, set[int]] = {}
+        for r in rows:
+            src = int(r["source_number"])
+            tgt = int(r["target_number"])
+            if r["relation_type"] == "blocks":
+                adj.setdefault(src, set()).add(tgt)
+            else:
+                adj.setdefault(tgt, set()).add(src)
+        # Check if blocker_num is already reachable from blocked_num
+        stack = [blocked_num]
+        visited: set[int] = set()
+        while stack:
+            curr = stack.pop()
+            if curr == blocker_num:
+                raise ConflictError(
+                    f"Adding blocking relationship (#{blocker_num} blocks #{blocked_num}) would create a dependency cycle.",
+                    code="dependency_cycle",
+                )
+            if curr in visited:
+                continue
+            visited.add(curr)
+            for nxt in adj.get(curr, ()):
+                if nxt not in visited:
+                    stack.append(nxt)
+
+    def _validate_parent_assignment_cur(
+        self,
+        cur: sqlite3.Cursor,
+        child_num: int | None,
+        parent_num: int,
+    ) -> None:
+        """Validate parent exists and assigning `parent_num` to `child_num` introduces no hierarchy cycle."""
+        self._ensure_issue_exists(cur, parent_num)
+        if child_num is None:
+            return
+        if parent_num == child_num:
+            raise ConflictError(
+                f"Issue #{child_num} cannot be its own parent.",
+                code="hierarchy_cycle",
+            )
+        seen: set[int] = {child_num}
+        curr: int | None = parent_num
+        while curr is not None:
+            if curr in seen:
+                raise ConflictError(
+                    f"Setting parent #{parent_num} on issue #{child_num} would create a hierarchy cycle.",
+                    code="hierarchy_cycle",
+                )
+            seen.add(curr)
+            row = cur.execute("SELECT parent_number FROM issues WHERE number = ?;", (curr,)).fetchone()
+            if row is None or row["parent_number"] is None:
+                break
+            curr = int(row["parent_number"])
+
+    def _is_issue_ready_cur(self, cur: sqlite3.Cursor, row: sqlite3.Row) -> bool:
+        if bool(row["archived"]) or row["status"] != "open":
+            return False
+        num = int(row["number"])
+        blocker = cur.execute(
+            """
+            SELECT 1
+            FROM issue_relationships r
+            JOIN issues b ON b.number = (
+                CASE WHEN r.relation_type = 'blocked_by' THEN r.target_number ELSE r.source_number END
+            )
+            WHERE (
+                (r.source_number = ? AND r.relation_type = 'blocked_by')
+                OR (r.target_number = ? AND r.relation_type = 'blocks')
+            )
+            AND b.status NOT IN ('resolved', 'closed')
+            LIMIT 1;
+            """,
+            (num, num),
+        ).fetchone()
+        return blocker is None
+
+    def _get_checklist_progress_cur(self, cur: sqlite3.Cursor, number: int) -> dict[str, Any]:
+        row = cur.execute(
+            """
+            SELECT COUNT(*) AS total,
+                   SUM(CASE WHEN completed = 1 THEN 1 ELSE 0 END) AS done
+            FROM issue_checklists
+            WHERE issue_number = ?;
+            """,
+            (number,),
+        ).fetchone()
+        total = int(row["total"] or 0)
+        done = int(row["done"] or 0)
+        pct = round((done / total) * 100.0, 1) if total else 0.0
+        return {"done": done, "total": total, "pct": pct}
+
+    @staticmethod
+    def _row_to_checklist_item(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": int(row["id"]),
+            "issue_number": int(row["issue_number"]),
+            "position": int(row["position"]),
+            "title": row["title"],
+            "completed": bool(row["completed"]),
+            "created_by": row["created_by"],
+            "completed_by": row["completed_by"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "completed_at": row["completed_at"],
+        }
+
+    def _list_checklist_cur(self, cur: sqlite3.Cursor, number: int) -> list[dict[str, Any]]:
+        rows = cur.execute(
+            "SELECT * FROM issue_checklists WHERE issue_number = ? ORDER BY position ASC, id ASC;",
+            (number,),
+        ).fetchall()
+        return [self._row_to_checklist_item(r) for r in rows]
+
+    @staticmethod
+    def _row_to_commit(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            files = json.loads(row["files_json"] or "[]")
+        except (TypeError, ValueError):
+            files = []
+        return {
+            "id": int(row["id"]),
+            "issue_number": int(row["issue_number"]),
+            "sha": row["sha"],
+            "short_sha": row["short_sha"],
+            "branch": row["branch"],
+            "author": row["author"],
+            "committed_at": row["committed_at"],
+            "subject": row["subject"],
+            "files": files if isinstance(files, list) else [],
+            "link_kind": row["link_kind"],
+            "created_at": row["created_at"],
+        }
+
+    def _list_commits_cur(self, cur: sqlite3.Cursor, number: int) -> list[dict[str, Any]]:
+        rows = cur.execute(
+            "SELECT * FROM issue_commits WHERE issue_number = ? ORDER BY committed_at DESC, id DESC;",
+            (number,),
+        ).fetchall()
+        return [self._row_to_commit(r) for r in rows]
+
+    def _list_subissues_cur(self, cur: sqlite3.Cursor, parent_num: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        rows = cur.execute(
+            "SELECT * FROM issues WHERE parent_number = ? ORDER BY number ASC;",
+            (parent_num,),
+        ).fetchall()
+        items = [self._row_to_issue_summary(cur, r) for r in rows]
+        total = len(items)
+        done = sum(1 for it in items if it["status"] in ("resolved", "closed"))
+        pct = round((done / total) * 100.0, 1) if total else 0.0
+        return items, {"done": done, "total": total, "pct": pct}
 
     def _sync_fts(self, cur: sqlite3.Cursor, issue_number: int) -> None:
         issue = cur.execute(
@@ -1026,6 +1288,9 @@ class IssueStore:
             "SELECT COUNT(*) AS cnt FROM issue_attachments WHERE issue_number = ?;",
             (num,),
         ).fetchone()["cnt"]
+        parent_num = row["parent_number"] if "parent_number" in row.keys() else None
+        claimed_by = row["claimed_by"] if "claimed_by" in row.keys() else None
+        claimed_at = row["claimed_at"] if "claimed_at" in row.keys() else None
         return {
             "number": num,
             "display_id": f"#{num}",
@@ -1043,6 +1308,11 @@ class IssueStore:
             "due_date": row["due_date"],
             "archived": bool(row["archived"]),
             "cloned_from": row["cloned_from"],
+            "parent_number": int(parent_num) if parent_num is not None else None,
+            "claimed_by": claimed_by,
+            "claimed_at": claimed_at,
+            "is_ready": self._is_issue_ready_cur(cur, row),
+            "checklist_progress": self._get_checklist_progress_cur(cur, num),
             "comment_count": int(comment_count),
             "attachment_count": int(attachment_count),
             "created_at": row["created_at"],
@@ -1159,6 +1429,11 @@ class IssueStore:
         detail["attachments"] = self._list_attachments_cur(cur, num)
         detail["comments"] = self._list_comments_cur(cur, num)
         detail["activity"] = self._get_activity_cur(cur, num)
+        detail["checklist"] = self._list_checklist_cur(cur, num)
+        subissues, subissue_progress = self._list_subissues_cur(cur, num)
+        detail["subissues"] = subissues
+        detail["subissue_progress"] = subissue_progress
+        detail["commits"] = self._list_commits_cur(cur, num)
         return detail
 
     # ------------------------------------------------------------------
@@ -1308,6 +1583,15 @@ class IssueStore:
                     created_at=now,
                 )
                 self._sync_fts(cur, num)
+                self._record_workspace_event(
+                    cur,
+                    "attachment_added",
+                    num,
+                    actor_clean,
+                    summary_msg,
+                    {"attachment_id": att_id, "filename": clean_filename},
+                    created_at=now,
+                )
                 row = cur.execute("SELECT * FROM issue_attachments WHERE id = ?;", (att_id,)).fetchone()
                 result = self._row_to_attachment(row)
                 cur.execute("COMMIT;")
@@ -1405,6 +1689,15 @@ class IssueStore:
                     created_at=now,
                 )
                 self._sync_fts(cur, num)
+                self._record_workspace_event(
+                    cur,
+                    "attachment_removed",
+                    num,
+                    actor_clean,
+                    f"Attachment '{fname}' removed",
+                    {"attachment_id": att_id, "filename": fname},
+                    created_at=now,
+                )
                 paths_to_unlink = self._cleanup_candidate_assets(cur, {aid})
                 cur.execute("COMMIT;")
             except Exception:
@@ -1461,6 +1754,8 @@ class IssueStore:
         milestone: str | None = None,
         due_date: str | None = None,
         relationships: Sequence[dict[str, Any]] | None = None,
+        parent_number: int | str | None = None,
+        checklist: Sequence[str] | None = None,
         actor: str | None = None,
     ) -> dict[str, Any]:
         clean_summary = validate_summary(summary)
@@ -1475,7 +1770,15 @@ class IssueStore:
         clean_reporter = validate_optional_text(reporter) or validate_optional_text(actor)
         clean_milestone = validate_optional_text(milestone)
         clean_due_date = validate_iso_date(due_date, "due_date")
+        clean_parent = parse_issue_number(parent_number) if parent_number is not None else None
         actor_clean = _clean_actor(actor, default=clean_reporter or "anonymous")
+
+        clean_checklist: list[str] = []
+        if checklist is not None:
+            if not isinstance(checklist, (list, tuple)):
+                raise ValidationError("'checklist' must be a list of strings.")
+            for item_title in checklist:
+                clean_checklist.append(validate_checklist_text(item_title))
 
         parsed_rels: list[tuple[str, int]] = []
         if relationships is not None:
@@ -1504,6 +1807,8 @@ class IssueStore:
         with self._lock:
             cur = self._begin_immediate()
             try:
+                if clean_parent is not None:
+                    self._ensure_issue_exists(cur, clean_parent)
                 for _, target_num in parsed_rels:
                     self._ensure_issue_exists(cur, target_num)
 
@@ -1519,8 +1824,9 @@ class IssueStore:
                     INSERT INTO issues (
                         number, summary, description, description_text, description_images_json,
                         status, priority, issue_type, assignee, reporter, milestone, due_date,
-                        archived, cloned_from, created_at, updated_at, closed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?);
+                        archived, cloned_from, parent_number, claimed_by, claimed_at,
+                        created_at, updated_at, closed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, NULL, NULL, ?, ?, ?);
                     """,
                     (
                         next_num,
@@ -1535,6 +1841,7 @@ class IssueStore:
                         clean_reporter,
                         clean_milestone,
                         clean_due_date,
+                        clean_parent,
                         now,
                         now,
                         closed_at,
@@ -1543,6 +1850,16 @@ class IssueStore:
 
                 if clean_labels:
                     self._set_issue_labels(cur, next_num, clean_labels, now)
+
+                for pos, cl_title in enumerate(clean_checklist, start=1):
+                    cur.execute(
+                        """
+                        INSERT INTO issue_checklists (
+                            issue_number, position, title, completed, created_by, completed_by, created_at, updated_at, completed_at
+                        ) VALUES (?, ?, ?, 0, ?, NULL, ?, ?, NULL);
+                        """,
+                        (next_num, pos, cl_title, actor_clean, now, now),
+                    )
 
                 self._log_activity(
                     cur,
@@ -1557,6 +1874,10 @@ class IssueStore:
                 for rt, target_num in parsed_rels:
                     if target_num == next_num:
                         raise ConflictError("An issue cannot be linked to itself.")
+                    if rt == "blocks":
+                        self._check_blocking_cycle_cur(cur, next_num, target_num)
+                    elif rt == "blocked_by":
+                        self._check_blocking_cycle_cur(cur, target_num, next_num)
                     cur.execute(
                         """
                         INSERT INTO issue_relationships (source_number, relation_type, target_number, created_at)
@@ -1585,6 +1906,15 @@ class IssueStore:
                     )
 
                 self._sync_fts(cur, next_num)
+                self._record_workspace_event(
+                    cur,
+                    "issue_created",
+                    next_num,
+                    actor_clean,
+                    f"Issue #{next_num} created: {clean_summary}",
+                    {"status": clean_status, "priority": clean_priority, "issue_type": clean_type, "parent_number": clean_parent},
+                    created_at=now,
+                )
                 issue_row = self._ensure_issue_exists(cur, next_num)
                 result = self._build_issue_detail(cur, issue_row)
                 cur.execute("COMMIT;")
@@ -1639,6 +1969,8 @@ class IssueStore:
         sort_order: str = "asc",
         include_archived: bool = False,
         archived_only: bool = False,
+        ready_only: bool = False,
+        parent_number: int | str | None = None,
     ) -> dict[str, Any]:
         if isinstance(page, bool) or not isinstance(page, int) or page < 1:
             raise ValidationError("page must be an integer >= 1.")
@@ -1654,6 +1986,7 @@ class IssueStore:
         clean_assignee = validate_optional_text(assignee)
         clean_reporter = validate_optional_text(reporter)
         clean_milestone = validate_optional_text(milestone)
+        clean_parent = parse_issue_number(parent_number) if parent_number is not None else None
         c_from = normalize_filter_bound(created_from, is_upper=False, field_name="created_from")
         c_to = normalize_filter_bound(created_to, is_upper=True, field_name="created_to")
         u_from = normalize_filter_bound(updated_from, is_upper=False, field_name="updated_from")
@@ -1668,6 +2001,20 @@ class IssueStore:
             where_clauses.append("i.archived = 1")
         elif not include_archived:
             where_clauses.append("i.archived = 0")
+
+        if ready_only:
+            where_clauses.append(
+                "i.archived = 0 AND i.status = 'open' AND NOT EXISTS ("
+                "SELECT 1 FROM issue_relationships r "
+                "JOIN issues b ON b.number = (CASE WHEN r.relation_type = 'blocked_by' THEN r.target_number ELSE r.source_number END) "
+                "WHERE ((r.source_number = i.number AND r.relation_type = 'blocked_by') "
+                "OR (r.target_number = i.number AND r.relation_type = 'blocks')) "
+                "AND b.status NOT IN ('resolved', 'closed'))"
+            )
+
+        if clean_parent is not None:
+            where_clauses.append("i.parent_number = ?")
+            params.append(clean_parent)
 
         if statuses:
             placeholders = ", ".join("?" for _ in statuses)
@@ -1838,6 +2185,7 @@ class IssueStore:
         reporter: str | None = ...,
         milestone: str | None = ...,
         due_date: str | None = ...,
+        parent_number: int | str | None = ...,
         set_labels: Sequence[str] | None = None,
         add_labels: Sequence[str] | None = None,
         remove_labels: Sequence[str] | None = None,
@@ -1934,6 +2282,17 @@ class IssueStore:
                         changes.append({"field": "due_date", "old": existing["due_date"], "new": new_due_date})
                         updates["due_date"] = new_due_date
 
+                if parent_number is not ...:
+                    if parent_number is None:
+                        new_parent: int | None = None
+                    else:
+                        new_parent = parse_issue_number(parent_number)
+                        self._validate_parent_assignment_cur(cur, num, new_parent)
+                    old_parent = existing["parent_number"] if "parent_number" in existing.keys() else None
+                    if new_parent != old_parent:
+                        changes.append({"field": "parent_number", "old": old_parent, "new": new_parent})
+                        updates["parent_number"] = new_parent
+
                 old_labels = self._get_issue_labels(cur, num)
                 new_labels: list[str] | None = None
                 if set_labels is not None or add_labels is not None or remove_labels is not None:
@@ -1973,6 +2332,15 @@ class IssueStore:
                         created_at=now,
                     )
                     self._sync_fts(cur, num)
+                    self._record_workspace_event(
+                        cur,
+                        "issue_updated",
+                        num,
+                        actor_clean,
+                        f"Issue #{num} updated ({changed_fields})",
+                        {"fields": [c["field"] for c in changes]},
+                        created_at=now,
+                    )
                     if candidate_assets:
                         paths_to_unlink = self._cleanup_candidate_assets(cur, candidate_assets)
 
@@ -2009,6 +2377,15 @@ class IssueStore:
                         [{"field": "status", "old": prev_status, "new": "closed"}],
                         created_at=now,
                     )
+                    self._record_workspace_event(
+                        cur,
+                        "issue_closed",
+                        num,
+                        actor_clean,
+                        f"Issue #{num} closed",
+                        {"old_status": prev_status},
+                        created_at=now,
+                    )
                 row = self._ensure_issue_exists(cur, num)
                 result = self._build_issue_detail(cur, row)
                 cur.execute("COMMIT;")
@@ -2038,6 +2415,15 @@ class IssueStore:
                         actor_clean,
                         f"Issue #{num} reopened",
                         [{"field": "status", "old": prev_status, "new": "open"}],
+                        created_at=now,
+                    )
+                    self._record_workspace_event(
+                        cur,
+                        "issue_reopened",
+                        num,
+                        actor_clean,
+                        f"Issue #{num} reopened",
+                        {"old_status": prev_status},
                         created_at=now,
                     )
                 row = self._ensure_issue_exists(cur, num)
@@ -2135,6 +2521,15 @@ class IssueStore:
                     created_at=now,
                 )
                 self._sync_fts(cur, new_num)
+                self._record_workspace_event(
+                    cur,
+                    "issue_cloned",
+                    new_num,
+                    actor_clean,
+                    f"Issue #{new_num} cloned from #{num}",
+                    {"cloned_from": num},
+                    created_at=now,
+                )
                 row = self._ensure_issue_exists(cur, new_num)
                 result = self._build_issue_detail(cur, row)
                 cur.execute("COMMIT;")
@@ -2163,6 +2558,14 @@ class IssueStore:
                         actor_clean,
                         f"Issue #{num} archived",
                         [{"field": "archived", "old": False, "new": True}],
+                        created_at=now,
+                    )
+                    self._record_workspace_event(
+                        cur,
+                        "issue_archived",
+                        num,
+                        actor_clean,
+                        f"Issue #{num} archived",
                         created_at=now,
                     )
                 row = self._ensure_issue_exists(cur, num)
@@ -2195,6 +2598,14 @@ class IssueStore:
                         [{"field": "archived", "old": True, "new": False}],
                         created_at=now,
                     )
+                    self._record_workspace_event(
+                        cur,
+                        "issue_restored",
+                        num,
+                        actor_clean,
+                        f"Issue #{num} restored",
+                        created_at=now,
+                    )
                 row = self._ensure_issue_exists(cur, num)
                 result = self._build_issue_detail(cur, row)
                 cur.execute("COMMIT;")
@@ -2205,15 +2616,24 @@ class IssueStore:
 
     def delete_issue(self, number: int | str, *, actor: str | None = None) -> dict[str, Any]:
         num = parse_issue_number(number)
+        actor_clean = _clean_actor(actor)
         paths_to_unlink: list[Path] = []
         with self._lock:
             cur = self._begin_immediate()
             try:
                 self._ensure_issue_exists(cur, num)
                 candidate_assets = self._collect_issue_asset_ids(cur, num)
+                cur.execute("UPDATE issues SET parent_number = NULL WHERE parent_number = ?;", (num,))
                 cur.execute("DELETE FROM issues_fts WHERE issue_number = ?;", (num,))
                 cur.execute("DELETE FROM issues WHERE number = ?;", (num,))
                 paths_to_unlink = self._cleanup_candidate_assets(cur, candidate_assets)
+                self._record_workspace_event(
+                    cur,
+                    "issue_deleted",
+                    num,
+                    actor_clean,
+                    f"Issue #{num} deleted",
+                )
                 cur.execute("COMMIT;")
             except Exception:
                 cur.execute("ROLLBACK;")
@@ -2267,6 +2687,11 @@ class IssueStore:
                     if inv_dup is not None:
                         raise ConflictError(f"Equivalent relationship between #{num} and #{target_num} already exists.")
 
+                if rt == "blocks":
+                    self._check_blocking_cycle_cur(cur, num, target_num)
+                elif rt == "blocked_by":
+                    self._check_blocking_cycle_cur(cur, target_num, num)
+
                 now = utc_now_iso()
                 cur.execute(
                     """
@@ -2293,6 +2718,15 @@ class IssueStore:
                     actor_clean,
                     f"Linked #{target_num} {inv_rt or rt} #{num}",
                     [{"field": "relationship", "old": None, "new": f"{inv_rt or rt} #{num}"}],
+                    created_at=now,
+                )
+                self._record_workspace_event(
+                    cur,
+                    "relationship_added",
+                    num,
+                    actor_clean,
+                    f"Linked #{num} {rt} #{target_num}",
+                    {"relation_type": rt, "target_number": target_num},
                     created_at=now,
                 )
                 cur.execute("COMMIT;")
@@ -2386,6 +2820,15 @@ class IssueStore:
                     [{"field": "relationship", "old": f"{inv_val} #{src_num}", "new": None}],
                     created_at=now,
                 )
+                self._record_workspace_event(
+                    cur,
+                    "relationship_removed",
+                    src_num,
+                    actor_clean,
+                    f"Removed link #{src_num} {rt_val} #{tgt_num}",
+                    {"relation_type": rt_val, "target_number": tgt_num},
+                    created_at=now,
+                )
                 cur.execute("COMMIT;")
                 return {"deleted": True, "id": rel_id}
             except Exception:
@@ -2439,6 +2882,15 @@ class IssueStore:
                 cur.execute(
                     "INSERT INTO labels (name, color, created_at) VALUES (?, ?, ?);",
                     (clean_name, clean_color, now),
+                )
+                self._record_workspace_event(
+                    cur,
+                    "label_created",
+                    None,
+                    None,
+                    f"Label '{clean_name}' created",
+                    {"name": clean_name, "color": clean_color},
+                    created_at=now,
                 )
                 cur.execute("COMMIT;")
                 return {
@@ -2501,6 +2953,15 @@ class IssueStore:
                         (clean_new,),
                     ).fetchone()["cnt"]
                 )
+                self._record_workspace_event(
+                    cur,
+                    "label_renamed",
+                    None,
+                    actor_clean,
+                    f"Label '{clean_old}' renamed to '{clean_new}'",
+                    {"old_name": clean_old, "new_name": clean_new, "color": new_color},
+                    created_at=now,
+                )
                 cur.execute("COMMIT;")
                 return {
                     "name": clean_new,
@@ -2539,6 +3000,15 @@ class IssueStore:
                         created_at=now,
                     )
                 cur.execute("DELETE FROM labels WHERE name = ?;", (clean_name,))
+                self._record_workspace_event(
+                    cur,
+                    "label_deleted",
+                    None,
+                    actor_clean,
+                    f"Label '{clean_name}' deleted",
+                    {"name": clean_name},
+                    created_at=now,
+                )
                 cur.execute("COMMIT;")
                 return {"deleted": True, "name": clean_name}
             except Exception:
@@ -2663,6 +3133,15 @@ class IssueStore:
                             changes,
                             created_at=now,
                         )
+                self._record_workspace_event(
+                    cur,
+                    "bulk_updated",
+                    None,
+                    actor_clean,
+                    f"Bulk updated {len(nums)} issue(s)",
+                    {"issue_numbers": nums},
+                    created_at=now,
+                )
                 cur.execute("COMMIT;")
             except Exception:
                 cur.execute("ROLLBACK;")
@@ -2681,6 +3160,7 @@ class IssueStore:
                 seen.add(num)
                 nums.append(num)
 
+        actor_clean = _clean_actor(actor)
         paths_to_unlink: list[Path] = []
         with self._lock:
             cur = self._begin_immediate()
@@ -2689,10 +3169,20 @@ class IssueStore:
                 for num in nums:
                     self._ensure_issue_exists(cur, num)
                     candidate_assets |= self._collect_issue_asset_ids(cur, num)
+                ph = ", ".join("?" for _ in nums)
+                cur.execute(f"UPDATE issues SET parent_number = NULL WHERE parent_number IN ({ph});", nums)
                 for num in nums:
                     cur.execute("DELETE FROM issues_fts WHERE issue_number = ?;", (num,))
                     cur.execute("DELETE FROM issues WHERE number = ?;", (num,))
                 paths_to_unlink = self._cleanup_candidate_assets(cur, candidate_assets)
+                self._record_workspace_event(
+                    cur,
+                    "bulk_deleted",
+                    None,
+                    actor_clean,
+                    f"Bulk deleted {len(nums)} issue(s)",
+                    {"issue_numbers": nums},
+                )
                 cur.execute("COMMIT;")
             except Exception:
                 cur.execute("ROLLBACK;")
@@ -2731,6 +3221,15 @@ class IssueStore:
                     created_at=now,
                 )
                 self._sync_fts(cur, num)
+                self._record_workspace_event(
+                    cur,
+                    "comment_added",
+                    num,
+                    author_clean,
+                    f"Comment #{cid} added on issue #{num}",
+                    {"comment_id": cid},
+                    created_at=now,
+                )
                 crow = cur.execute("SELECT * FROM comments WHERE id = ?;", (cid,)).fetchone()
                 result = self._row_to_comment(crow, cur=cur)
                 cur.execute("COMMIT;")
@@ -2812,6 +3311,15 @@ class IssueStore:
             created_at=now,
         )
         self._sync_fts(cur, num)
+        self._record_workspace_event(
+            cur,
+            "comment_updated",
+            num,
+            actor_clean,
+            f"Comment #{cid} updated on issue #{num}",
+            {"comment_id": cid},
+            created_at=now,
+        )
         crow = cur.execute("SELECT * FROM comments WHERE id = ?;", (cid,)).fetchone()
         return self._row_to_comment(crow, cur=cur), candidate_assets
 
@@ -3005,6 +3513,15 @@ class IssueStore:
                         created_at=now,
                     )
                     self._sync_fts(cur, num)
+                    self._record_workspace_event(
+                        cur,
+                        "comment_added",
+                        num,
+                        author_clean,
+                        f"Sync-point comment #{cid} added on issue #{num}",
+                        {"comment_id": cid, "sync_point": True},
+                        created_at=now,
+                    )
                     crow = cur.execute("SELECT * FROM comments WHERE id = ?;", (cid,)).fetchone()
                     result = self._row_to_comment(crow, cur=cur)
                 cur.execute("COMMIT;")
@@ -3058,6 +3575,15 @@ class IssueStore:
                     created_at=now,
                 )
                 self._sync_fts(cur, num)
+                self._record_workspace_event(
+                    cur,
+                    "comment_deleted",
+                    num,
+                    actor_clean,
+                    f"Comment #{cid} deleted on issue #{num}",
+                    {"comment_id": cid},
+                    created_at=now,
+                )
                 paths_to_unlink = self._cleanup_candidate_assets(cur, candidate_assets)
                 cur.execute("COMMIT;")
             except Exception:
@@ -3135,6 +3661,1297 @@ class IssueStore:
         }
 
     # ------------------------------------------------------------------
+    # Ready Queue & Atomic Claiming
+    # ------------------------------------------------------------------
+    def _ready_where_and_params(
+        self,
+        *,
+        issue_type: Sequence[str] | str | None = None,
+        priority: Sequence[str] | str | None = None,
+        labels: Sequence[str] | str | None = None,
+        assignee: str | None = None,
+        reporter: str | None = None,
+        milestone: str | None = None,
+        search: str | None = None,
+    ) -> tuple[str, list[Any]]:
+        issue_types = _normalize_multi_filter(issue_type, VALID_ISSUE_TYPES, "issue_type")
+        priorities = _normalize_multi_filter(priority, VALID_PRIORITIES, "priority")
+        filter_labels = normalize_label_list(labels)
+        clean_assignee = validate_optional_text(assignee)
+        clean_reporter = validate_optional_text(reporter)
+        clean_milestone = validate_optional_text(milestone)
+        clean_search = validate_optional_text(search) or ""
+
+        where_clauses: list[str] = [
+            "i.archived = 0",
+            "i.status = 'open'",
+            (
+                "NOT EXISTS ("
+                "SELECT 1 FROM issue_relationships r "
+                "JOIN issues b ON b.number = (CASE WHEN r.relation_type = 'blocked_by' THEN r.target_number ELSE r.source_number END) "
+                "WHERE ((r.source_number = i.number AND r.relation_type = 'blocked_by') "
+                "OR (r.target_number = i.number AND r.relation_type = 'blocks')) "
+                "AND b.status NOT IN ('resolved', 'closed'))"
+            ),
+        ]
+        params: list[Any] = []
+        if priorities:
+            ph = ", ".join("?" for _ in priorities)
+            where_clauses.append(f"i.priority IN ({ph})")
+            params.extend(priorities)
+        if issue_types:
+            ph = ", ".join("?" for _ in issue_types)
+            where_clauses.append(f"i.issue_type IN ({ph})")
+            params.extend(issue_types)
+        for lbl in filter_labels:
+            where_clauses.append(
+                "EXISTS (SELECT 1 FROM issue_labels il WHERE il.issue_number = i.number AND il.label_name = ?)"
+            )
+            params.append(lbl)
+        if clean_assignee is not None:
+            where_clauses.append("i.assignee = ?")
+            params.append(clean_assignee)
+        if clean_reporter is not None:
+            where_clauses.append("i.reporter = ?")
+            params.append(clean_reporter)
+        if clean_milestone is not None:
+            where_clauses.append("i.milestone = ?")
+            params.append(clean_milestone)
+        if clean_search:
+            like_pat = f"%{_escape_like(clean_search)}%"
+            where_clauses.append(
+                "(CAST(i.number AS TEXT) = ? OR i.summary LIKE ? ESCAPE '\\' OR i.description_text LIKE ? ESCAPE '\\')"
+            )
+            params.extend([clean_search.lstrip("#"), like_pat, like_pat])
+        return "WHERE " + " AND ".join(where_clauses), params
+
+    _READY_ORDER_SQL: str = """
+        CASE i.priority WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END DESC,
+        (
+            SELECT COUNT(*) FROM issue_relationships r2
+            WHERE (r2.source_number = i.number AND r2.relation_type = 'blocks')
+               OR (r2.target_number = i.number AND r2.relation_type = 'blocked_by')
+        ) DESC,
+        i.number ASC
+    """
+
+    def list_ready_issues(
+        self,
+        *,
+        page: int = 1,
+        per_page: int = 10,
+        issue_type: Sequence[str] | str | None = None,
+        priority: Sequence[str] | str | None = None,
+        labels: Sequence[str] | str | None = None,
+        assignee: str | None = None,
+        reporter: str | None = None,
+        milestone: str | None = None,
+        search: str | None = None,
+    ) -> dict[str, Any]:
+        if isinstance(page, bool) or not isinstance(page, int) or page < 1:
+            raise ValidationError("page must be an integer >= 1.")
+        if isinstance(per_page, bool) or not isinstance(per_page, int) or per_page < 1 or per_page > 500:
+            raise ValidationError("per_page must be an integer between 1 and 500.")
+
+        where_sql, params = self._ready_where_and_params(
+            issue_type=issue_type,
+            priority=priority,
+            labels=labels,
+            assignee=assignee,
+            reporter=reporter,
+            milestone=milestone,
+            search=search,
+        )
+        with self._lock:
+            cur = self._conn.cursor()
+            total = int(
+                cur.execute(
+                    f"SELECT COUNT(*) AS cnt FROM issues i {where_sql};",
+                    params,
+                ).fetchone()["cnt"]
+            )
+            total_pages = max(1, (total + per_page - 1) // per_page)
+            page = min(page, total_pages)
+            offset = (page - 1) * per_page
+            rows = cur.execute(
+                f"SELECT i.* FROM issues i {where_sql} ORDER BY {self._READY_ORDER_SQL} LIMIT ? OFFSET ?;",
+                [*params, per_page, offset],
+            ).fetchall()
+            items = [self._row_to_issue_summary(cur, r) for r in rows]
+
+        has_prev = page > 1
+        has_next = page < total_pages
+        return {
+            "items": items,
+            "issues": list(items),
+            "total": total,
+            "page": page,
+            "per_page": per_page,
+            "total_pages": total_pages,
+            "has_prev": has_prev,
+            "has_next": has_next,
+            "first_page": 1,
+            "prev_page": (page - 1) if has_prev else None,
+            "next_page": (page + 1) if has_next else None,
+            "last_page": total_pages,
+        }
+
+    def _claim_issue_in_tx(
+        self,
+        cur: sqlite3.Cursor,
+        existing: sqlite3.Row,
+        *,
+        actor_clean: str,
+        force: bool,
+    ) -> dict[str, Any]:
+        num = int(existing["number"])
+        if bool(existing["archived"]):
+            raise ConflictError(
+                f"Issue #{num} is archived and cannot be claimed.",
+                code="already_claimed",
+            )
+        if existing["status"] != "open":
+            raise ConflictError(
+                f"Issue #{num} cannot be claimed because its status is '{existing['status']}' (expected 'open').",
+                code="already_claimed",
+            )
+        if not force and not self._is_issue_ready_cur(cur, existing):
+            raise ConflictError(
+                f"Issue #{num} has unresolved blocking dependencies. Resolve blockers or pass force=True.",
+                code="issue_blocked",
+            )
+        now = utc_now_iso()
+        cur.execute(
+            """
+            UPDATE issues
+            SET status = 'in_progress', assignee = ?, claimed_by = ?, claimed_at = ?, updated_at = ?, closed_at = NULL
+            WHERE number = ?;
+            """,
+            (actor_clean, actor_clean, now, now, num),
+        )
+        changes: list[dict[str, Any]] = [
+            {"field": "status", "old": existing["status"], "new": "in_progress"},
+            {"field": "claimed_by", "old": existing["claimed_by"], "new": actor_clean},
+        ]
+        if existing["assignee"] != actor_clean:
+            changes.append({"field": "assignee", "old": existing["assignee"], "new": actor_clean})
+        self._log_activity(
+            cur,
+            num,
+            "issue_claimed",
+            actor_clean,
+            f"Issue #{num} claimed by {actor_clean}",
+            changes,
+            created_at=now,
+        )
+        self._record_workspace_event(
+            cur,
+            "issue_claimed",
+            num,
+            actor_clean,
+            f"Issue #{num} claimed by {actor_clean}",
+            {"claimed_by": actor_clean, "claimed_at": now},
+            created_at=now,
+        )
+        row = self._ensure_issue_exists(cur, num)
+        return self._build_issue_detail(cur, row)
+
+    def claim_issue(
+        self,
+        number: int | str,
+        *,
+        actor: str | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        num = parse_issue_number(number)
+        actor_clean = _clean_actor(actor)
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                existing = self._ensure_issue_exists(cur, num)
+                result = self._claim_issue_in_tx(cur, existing, actor_clean=actor_clean, force=bool(force))
+                cur.execute("COMMIT;")
+                return result
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+
+    def claim_next_issue(
+        self,
+        *,
+        actor: str | None = None,
+        issue_type: Sequence[str] | str | None = None,
+        priority: Sequence[str] | str | None = None,
+        labels: Sequence[str] | str | None = None,
+        milestone: str | None = None,
+    ) -> dict[str, Any]:
+        actor_clean = _clean_actor(actor)
+        where_sql, params = self._ready_where_and_params(
+            issue_type=issue_type,
+            priority=priority,
+            labels=labels,
+            milestone=milestone,
+        )
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                candidate = cur.execute(
+                    f"SELECT i.* FROM issues i {where_sql} ORDER BY {self._READY_ORDER_SQL} LIMIT 1;",
+                    params,
+                ).fetchone()
+                if candidate is None:
+                    raise NotFoundError(
+                        "No ready unblocked issues available to claim.",
+                        code="no_ready_issues",
+                    )
+                result = self._claim_issue_in_tx(cur, candidate, actor_clean=actor_clean, force=False)
+                cur.execute("COMMIT;")
+                return result
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+
+    # ------------------------------------------------------------------
+    # Acceptance Checklists
+    # ------------------------------------------------------------------
+    def list_checklist(self, issue_number: int | str) -> list[dict[str, Any]]:
+        num = parse_issue_number(issue_number)
+        with self._lock:
+            cur = self._conn.cursor()
+            self._ensure_issue_exists(cur, num)
+            return self._list_checklist_cur(cur, num)
+
+    def add_checklist_item(
+        self,
+        issue_number: int | str,
+        title: str,
+        *,
+        completed: bool = False,
+        position: int | None = None,
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        num = parse_issue_number(issue_number)
+        clean_title = validate_checklist_text(title)
+        if not isinstance(completed, bool):
+            raise ValidationError("'completed' must be a boolean.")
+        if position is not None and (isinstance(position, bool) or not isinstance(position, int) or position < 1):
+            raise ValidationError("'position' must be a positive integer.")
+        actor_clean = _clean_actor(actor)
+        now = utc_now_iso()
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                self._ensure_issue_exists(cur, num)
+                if position is None:
+                    max_row = cur.execute(
+                        "SELECT COALESCE(MAX(position), 0) AS mx FROM issue_checklists WHERE issue_number = ?;",
+                        (num,),
+                    ).fetchone()
+                    eff_pos = int(max_row["mx"]) + 1
+                else:
+                    eff_pos = position
+                comp_flag = 1 if completed else 0
+                comp_by = actor_clean if completed else None
+                comp_at = now if completed else None
+                cur.execute(
+                    """
+                    INSERT INTO issue_checklists (
+                        issue_number, position, title, completed, created_by, completed_by, created_at, updated_at, completed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (num, eff_pos, clean_title, comp_flag, actor_clean, comp_by, now, now, comp_at),
+                )
+                item_id = int(cur.lastrowid)
+                cur.execute("UPDATE issues SET updated_at = ? WHERE number = ?;", (now, num))
+                self._log_activity(
+                    cur,
+                    num,
+                    "checklist_added",
+                    actor_clean,
+                    f"Checklist item #{item_id} added: {clean_title}",
+                    [{"field": "checklist", "old": None, "new": clean_title}],
+                    created_at=now,
+                )
+                self._record_workspace_event(
+                    cur,
+                    "checklist_added",
+                    num,
+                    actor_clean,
+                    f"Checklist item added on issue #{num}",
+                    {"item_id": item_id, "title": clean_title},
+                    created_at=now,
+                )
+                row = cur.execute("SELECT * FROM issue_checklists WHERE id = ?;", (item_id,)).fetchone()
+                result = self._row_to_checklist_item(row)
+                cur.execute("COMMIT;")
+                return result
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+
+    def update_checklist_item(
+        self,
+        issue_number: int | str,
+        item_id: int | str,
+        *,
+        title: str | None = None,
+        completed: bool | None = None,
+        position: int | None = None,
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        num = parse_issue_number(issue_number)
+        cid = parse_positive_int(item_id, "checklist_item_id")
+        if title is None and completed is None and position is None:
+            raise ValidationError("Provide title, completed, or position to update checklist item.")
+        clean_title = validate_checklist_text(title) if title is not None else None
+        if completed is not None and not isinstance(completed, bool):
+            raise ValidationError("'completed' must be a boolean.")
+        if position is not None and (isinstance(position, bool) or not isinstance(position, int) or position < 1):
+            raise ValidationError("'position' must be a positive integer.")
+        actor_clean = _clean_actor(actor)
+        now = utc_now_iso()
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                self._ensure_issue_exists(cur, num)
+                existing = cur.execute(
+                    "SELECT * FROM issue_checklists WHERE id = ? AND issue_number = ?;",
+                    (cid, num),
+                ).fetchone()
+                if existing is None:
+                    raise NotFoundError(f"Checklist item #{cid} on issue #{num} not found.")
+                updates: dict[str, Any] = {}
+                changes: list[dict[str, Any]] = []
+                if clean_title is not None and clean_title != existing["title"]:
+                    updates["title"] = clean_title
+                    changes.append({"field": "checklist_title", "old": existing["title"], "new": clean_title})
+                if position is not None and position != int(existing["position"]):
+                    updates["position"] = position
+                    changes.append({"field": "checklist_position", "old": int(existing["position"]), "new": position})
+                if completed is not None and completed != bool(existing["completed"]):
+                    updates["completed"] = 1 if completed else 0
+                    updates["completed_by"] = actor_clean if completed else None
+                    updates["completed_at"] = now if completed else None
+                    changes.append({"field": "checklist_completed", "old": bool(existing["completed"]), "new": completed})
+                if updates:
+                    updates["updated_at"] = now
+                    set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
+                    cur.execute(
+                        f"UPDATE issue_checklists SET {set_clause} WHERE id = ? AND issue_number = ?;",
+                        [*updates.values(), cid, num],
+                    )
+                    cur.execute("UPDATE issues SET updated_at = ? WHERE number = ?;", (now, num))
+                    self._log_activity(
+                        cur,
+                        num,
+                        "checklist_updated",
+                        actor_clean,
+                        f"Checklist item #{cid} updated",
+                        changes,
+                        created_at=now,
+                    )
+                    self._record_workspace_event(
+                        cur,
+                        "checklist_updated",
+                        num,
+                        actor_clean,
+                        f"Checklist item #{cid} updated on issue #{num}",
+                        {"item_id": cid},
+                        created_at=now,
+                    )
+                row = cur.execute("SELECT * FROM issue_checklists WHERE id = ?;", (cid,)).fetchone()
+                result = self._row_to_checklist_item(row)
+                cur.execute("COMMIT;")
+                return result
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+
+    def toggle_checklist_item(
+        self,
+        issue_number: int | str,
+        item_id: int | str,
+        *,
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        num = parse_issue_number(issue_number)
+        cid = parse_positive_int(item_id, "checklist_item_id")
+        with self._lock:
+            cur = self._conn.cursor()
+            self._ensure_issue_exists(cur, num)
+            row = cur.execute(
+                "SELECT completed FROM issue_checklists WHERE id = ? AND issue_number = ?;",
+                (cid, num),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError(f"Checklist item #{cid} on issue #{num} not found.")
+            target_completed = not bool(row["completed"])
+        return self.update_checklist_item(num, cid, completed=target_completed, actor=actor)
+
+    def delete_checklist_item(
+        self,
+        issue_number: int | str,
+        item_id: int | str,
+        *,
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        num = parse_issue_number(issue_number)
+        cid = parse_positive_int(item_id, "checklist_item_id")
+        actor_clean = _clean_actor(actor)
+        now = utc_now_iso()
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                self._ensure_issue_exists(cur, num)
+                existing = cur.execute(
+                    "SELECT * FROM issue_checklists WHERE id = ? AND issue_number = ?;",
+                    (cid, num),
+                ).fetchone()
+                if existing is None:
+                    raise NotFoundError(f"Checklist item #{cid} on issue #{num} not found.")
+                cur.execute("DELETE FROM issue_checklists WHERE id = ? AND issue_number = ?;", (cid, num))
+                cur.execute("UPDATE issues SET updated_at = ? WHERE number = ?;", (now, num))
+                self._log_activity(
+                    cur,
+                    num,
+                    "checklist_deleted",
+                    actor_clean,
+                    f"Checklist item #{cid} deleted: {existing['title']}",
+                    [{"field": "checklist", "old": existing["title"], "new": None}],
+                    created_at=now,
+                )
+                self._record_workspace_event(
+                    cur,
+                    "checklist_deleted",
+                    num,
+                    actor_clean,
+                    f"Checklist item #{cid} deleted on issue #{num}",
+                    {"item_id": cid},
+                    created_at=now,
+                )
+                cur.execute("COMMIT;")
+                return {"deleted": True, "id": cid, "issue_number": num}
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+
+    # ------------------------------------------------------------------
+    # Sub-Issues & Milestones
+    # ------------------------------------------------------------------
+    def list_subissues(self, parent_number: int | str) -> dict[str, Any]:
+        p_num = parse_issue_number(parent_number)
+        with self._lock:
+            cur = self._conn.cursor()
+            self._ensure_issue_exists(cur, p_num)
+            subissues, progress = self._list_subissues_cur(cur, p_num)
+        return {
+            "parent_number": p_num,
+            "subissues": subissues,
+            "progress": progress,
+        }
+
+    def create_subissue(
+        self,
+        parent_number: int | str,
+        summary: str,
+        description: str,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        p_num = parse_issue_number(parent_number)
+        kwargs = dict(kwargs)
+        kwargs["parent_number"] = p_num
+        return self.create_issue(summary, description, **kwargs)
+
+    def list_milestones(self, *, include_archived: bool = False) -> list[dict[str, Any]]:
+        from itrack_core.analytics import compute_milestone_rollups
+
+        with self._lock:
+            return compute_milestone_rollups(self._conn, include_archived=bool(include_archived))
+
+    # ------------------------------------------------------------------
+    # Kanban Board & Dependency Graph
+    # ------------------------------------------------------------------
+    def get_board_data(
+        self,
+        *,
+        group_by: str | None = None,
+        status: Sequence[str] | str | None = None,
+        priority: Sequence[str] | str | None = None,
+        issue_type: Sequence[str] | str | None = None,
+        labels: Sequence[str] | str | None = None,
+        assignee: str | None = None,
+        reporter: str | None = None,
+        milestone: str | None = None,
+        search: str | None = None,
+        ready_only: bool = False,
+        include_archived: bool = False,
+        archived_only: bool = False,
+    ) -> dict[str, Any]:
+        clean_group_by: str | None = None
+        if group_by is not None and str(group_by).strip() and str(group_by).strip().lower() != "none":
+            clean_group_by = validate_enum(str(group_by), VALID_BOARD_GROUP_BY, "group_by")
+
+        # Collect all matching issues across pages up to 500 per page
+        all_items: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            res = self.list_issues(
+                page=page,
+                per_page=500,
+                status=status,
+                priority=priority,
+                issue_type=issue_type,
+                labels=labels,
+                assignee=assignee,
+                reporter=reporter,
+                milestone=milestone,
+                search=search,
+                sort_by="number",
+                sort_order="asc",
+                include_archived=include_archived,
+                archived_only=archived_only,
+                ready_only=ready_only,
+            )
+            all_items.extend(res["items"])
+            if not res["has_next"]:
+                break
+            page += 1
+
+        columns: dict[str, list[dict[str, Any]]] = {st: [] for st in VALID_STATUSES}
+        for item in all_items:
+            st = item["status"]
+            if st in columns:
+                columns[st].append(item)
+
+        swimlanes: list[dict[str, Any]] = []
+        if clean_group_by is not None:
+            lane_buckets: dict[str, dict[str, list[dict[str, Any]]]] = {}
+            for item in all_items:
+                if clean_group_by == "priority":
+                    key = item["priority"]
+                elif clean_group_by == "milestone":
+                    key = item.get("milestone") or "(no milestone)"
+                else:
+                    key = item.get("assignee") or "(unassigned)"
+                if key not in lane_buckets:
+                    lane_buckets[key] = {st: [] for st in VALID_STATUSES}
+                lane_buckets[key][item["status"]].append(item)
+
+            if clean_group_by == "priority":
+                ordered_keys = [p for p in ("critical", "high", "medium", "low") if p in lane_buckets]
+            else:
+                ordered_keys = sorted(
+                    lane_buckets.keys(),
+                    key=lambda k: (k.startswith("("), k.lower(), k),
+                )
+            for key in ordered_keys:
+                cols = lane_buckets[key]
+                swimlanes.append(
+                    {
+                        "key": key,
+                        "label": key,
+                        "total": sum(len(v) for v in cols.values()),
+                        "columns": cols,
+                    }
+                )
+
+        return {
+            "group_by": clean_group_by,
+            "statuses": list(VALID_STATUSES),
+            "total": len(all_items),
+            "columns": columns,
+            "swimlanes": swimlanes,
+        }
+
+    def get_dependency_graph(self, number: int | str) -> dict[str, Any]:
+        root_num = parse_issue_number(number)
+        with self._lock:
+            cur = self._conn.cursor()
+            self._ensure_issue_exists(cur, root_num)
+            rel_rows = cur.execute(
+                "SELECT id, source_number, relation_type, target_number FROM issue_relationships WHERE relation_type IN ('blocks', 'blocked_by');"
+            ).fetchall()
+
+            # Directed edges: blocker -> blocked
+            forward: dict[int, set[int]] = {}
+            backward: dict[int, set[int]] = {}
+            for r in rel_rows:
+                s = int(r["source_number"])
+                t = int(r["target_number"])
+                if r["relation_type"] == "blocks":
+                    u, v = s, t
+                else:
+                    u, v = t, s
+                forward.setdefault(u, set()).add(v)
+                backward.setdefault(v, set()).add(u)
+
+            depth_map: dict[int, int] = {root_num: 0}
+            # Upstream BFS (blockers -> negative depth)
+            q_up: list[int] = [root_num]
+            while q_up:
+                curr = q_up.pop(0)
+                for prev_n in sorted(backward.get(curr, ())):
+                    if prev_n not in depth_map:
+                        depth_map[prev_n] = depth_map[curr] - 1
+                        q_up.append(prev_n)
+            # Downstream BFS (blocked -> positive depth)
+            q_dn: list[int] = [root_num]
+            while q_dn:
+                curr = q_dn.pop(0)
+                for nxt_n in sorted(forward.get(curr, ())):
+                    if nxt_n not in depth_map:
+                        depth_map[nxt_n] = depth_map[curr] + 1
+                        q_dn.append(nxt_n)
+
+            node_nums = sorted(depth_map.keys())
+            ph = ", ".join("?" for _ in node_nums)
+            issue_rows = cur.execute(
+                f"SELECT * FROM issues WHERE number IN ({ph}) ORDER BY number ASC;",
+                node_nums,
+            ).fetchall()
+            row_by_num = {int(r["number"]): r for r in issue_rows}
+
+            nodes: list[dict[str, Any]] = []
+            for n in sorted(node_nums, key=lambda x: (depth_map[x], x)):
+                r = row_by_num[n]
+                nodes.append(
+                    {
+                        "number": n,
+                        "display_id": f"#{n}",
+                        "summary": r["summary"],
+                        "status": r["status"],
+                        "priority": r["priority"],
+                        "issue_type": r["issue_type"],
+                        "is_root": n == root_num,
+                        "is_ready": self._is_issue_ready_cur(cur, r),
+                        "layer": depth_map[n],
+                    }
+                )
+
+            edges: list[dict[str, Any]] = []
+            seen_edges: set[tuple[int, int]] = set()
+            for u in sorted(forward.keys()):
+                if u not in depth_map:
+                    continue
+                for v in sorted(forward[u]):
+                    if v in depth_map and (u, v) not in seen_edges:
+                        seen_edges.add((u, v))
+                        edges.append(
+                            {
+                                "from": u,
+                                "to": v,
+                                "relation_type": "blocks",
+                            }
+                        )
+
+        return {
+            "root_number": root_num,
+            "nodes": nodes,
+            "edges": edges,
+            "node_count": len(nodes),
+            "edge_count": len(edges),
+        }
+
+    # ------------------------------------------------------------------
+    # Saved Views
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _row_to_saved_view(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            filters = json.loads(row["filters_json"] or "{}")
+        except (TypeError, ValueError):
+            filters = {}
+        return {
+            "id": int(row["id"]),
+            "name": row["name"],
+            "description": row["description"],
+            "filters": filters if isinstance(filters, dict) else {},
+            "sort_by": row["sort_by"],
+            "sort_order": row["sort_order"],
+            "view_mode": row["view_mode"],
+            "group_by": row["group_by"],
+            "created_by": row["created_by"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    @staticmethod
+    def _normalize_view_filters(raw: dict[str, Any] | None) -> dict[str, Any]:
+        if raw is None:
+            return {}
+        if not isinstance(raw, dict):
+            raise ValidationError("Saved view 'filters' must be a JSON object.")
+        allowed_keys = {
+            "status",
+            "priority",
+            "issue_type",
+            "labels",
+            "assignee",
+            "reporter",
+            "milestone",
+            "created_from",
+            "created_to",
+            "updated_from",
+            "updated_to",
+            "search",
+            "include_archived",
+            "archived_only",
+            "ready_only",
+            "parent_number",
+        }
+        cleaned: dict[str, Any] = {}
+        for k, v in raw.items():
+            if k not in allowed_keys or v in (None, "", []):
+                continue
+            if k in ("include_archived", "archived_only", "ready_only"):
+                cleaned[k] = bool(v)
+            else:
+                cleaned[k] = v
+        return cleaned
+
+    def list_saved_views(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM saved_views ORDER BY LOWER(name) ASC, id ASC;"
+            ).fetchall()
+            return [self._row_to_saved_view(r) for r in rows]
+
+    def create_saved_view(
+        self,
+        name: str,
+        *,
+        description: str = "",
+        filters: dict[str, Any] | None = None,
+        sort_by: str = "number",
+        sort_order: str = "asc",
+        view_mode: str = "table",
+        group_by: str | None = None,
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        clean_name = validate_view_name(name)
+        clean_desc = validate_optional_text(description) or ""
+        clean_filters = self._normalize_view_filters(filters)
+        clean_sort_by = validate_sort_by(sort_by)
+        clean_sort_order = validate_sort_order(sort_order)
+        clean_mode = validate_enum(view_mode or "table", VALID_VIEW_MODES, "view_mode")
+        clean_group_by: str | None = None
+        if group_by is not None and str(group_by).strip() and str(group_by).strip().lower() != "none":
+            clean_group_by = validate_enum(str(group_by), VALID_BOARD_GROUP_BY, "group_by")
+        actor_clean = _clean_actor(actor)
+        now = utc_now_iso()
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                dup = cur.execute("SELECT id FROM saved_views WHERE name = ?;", (clean_name,)).fetchone()
+                if dup is not None:
+                    raise ConflictError(f"Saved view '{clean_name}' already exists.", code="duplicate_view")
+                cur.execute(
+                    """
+                    INSERT INTO saved_views (
+                        name, description, filters_json, sort_by, sort_order, view_mode, group_by,
+                        created_by, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        clean_name,
+                        clean_desc,
+                        json.dumps(clean_filters),
+                        clean_sort_by,
+                        clean_sort_order,
+                        clean_mode,
+                        clean_group_by,
+                        actor_clean,
+                        now,
+                        now,
+                    ),
+                )
+                vid = int(cur.lastrowid)
+                self._record_workspace_event(
+                    cur,
+                    "view_created",
+                    None,
+                    actor_clean,
+                    f"Saved view '{clean_name}' created",
+                    {"id": vid, "name": clean_name},
+                    created_at=now,
+                )
+                row = cur.execute("SELECT * FROM saved_views WHERE id = ?;", (vid,)).fetchone()
+                result = self._row_to_saved_view(row)
+                cur.execute("COMMIT;")
+                return result
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+
+    def _find_saved_view_row(self, cur: sqlite3.Cursor, ref: int | str) -> sqlite3.Row:
+        if isinstance(ref, int) and not isinstance(ref, bool):
+            row = cur.execute("SELECT * FROM saved_views WHERE id = ?;", (ref,)).fetchone()
+        elif isinstance(ref, str):
+            cleaned = ref.strip()
+            if not cleaned:
+                raise ValidationError("Saved view identifier or name cannot be empty.")
+            row = cur.execute("SELECT * FROM saved_views WHERE name = ?;", (cleaned,)).fetchone()
+            if row is None and cleaned.isascii() and cleaned.isdigit():
+                row = cur.execute("SELECT * FROM saved_views WHERE id = ?;", (int(cleaned),)).fetchone()
+        else:
+            raise ValidationError("Invalid saved view identifier.")
+        if row is None:
+            raise NotFoundError(f"Saved view '{ref}' not found.")
+        return row
+
+    def get_saved_view(self, ref: int | str) -> dict[str, Any]:
+        with self._lock:
+            cur = self._conn.cursor()
+            return self._row_to_saved_view(self._find_saved_view_row(cur, ref))
+
+    def update_saved_view(
+        self,
+        ref: int | str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        filters: dict[str, Any] | None = None,
+        sort_by: str | None = None,
+        sort_order: str | None = None,
+        view_mode: str | None = None,
+        group_by: str | None = ...,
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        actor_clean = _clean_actor(actor)
+        now = utc_now_iso()
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                existing = self._find_saved_view_row(cur, ref)
+                vid = int(existing["id"])
+                updates: dict[str, Any] = {}
+                if name is not None:
+                    new_name = validate_view_name(name)
+                    if new_name != existing["name"]:
+                        dup = cur.execute(
+                            "SELECT id FROM saved_views WHERE name = ? AND id != ?;",
+                            (new_name, vid),
+                        ).fetchone()
+                        if dup is not None:
+                            raise ConflictError(f"Saved view '{new_name}' already exists.", code="duplicate_view")
+                        updates["name"] = new_name
+                if description is not None:
+                    updates["description"] = validate_optional_text(description) or ""
+                if filters is not None:
+                    updates["filters_json"] = json.dumps(self._normalize_view_filters(filters))
+                if sort_by is not None:
+                    updates["sort_by"] = validate_sort_by(sort_by)
+                if sort_order is not None:
+                    updates["sort_order"] = validate_sort_order(sort_order)
+                if view_mode is not None:
+                    updates["view_mode"] = validate_enum(view_mode, VALID_VIEW_MODES, "view_mode")
+                if group_by is not ...:
+                    if group_by is None or str(group_by).strip().lower() in ("", "none"):
+                        updates["group_by"] = None
+                    else:
+                        updates["group_by"] = validate_enum(str(group_by), VALID_BOARD_GROUP_BY, "group_by")
+                if updates:
+                    updates["updated_at"] = now
+                    set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
+                    cur.execute(
+                        f"UPDATE saved_views SET {set_clause} WHERE id = ?;",
+                        [*updates.values(), vid],
+                    )
+                    self._record_workspace_event(
+                        cur,
+                        "view_created",
+                        None,
+                        actor_clean,
+                        f"Saved view '{updates.get('name', existing['name'])}' updated",
+                        {"id": vid},
+                        created_at=now,
+                    )
+                row = cur.execute("SELECT * FROM saved_views WHERE id = ?;", (vid,)).fetchone()
+                result = self._row_to_saved_view(row)
+                cur.execute("COMMIT;")
+                return result
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+
+    def run_saved_view(self, ref: int | str, *, page: int = 1, per_page: int = 10) -> dict[str, Any]:
+        view = self.get_saved_view(ref)
+        f = dict(view["filters"])
+        if view["view_mode"] == "board":
+            results: dict[str, Any] = self.get_board_data(
+                group_by=view["group_by"],
+                status=f.get("status"),
+                priority=f.get("priority"),
+                issue_type=f.get("issue_type"),
+                labels=f.get("labels"),
+                assignee=f.get("assignee"),
+                reporter=f.get("reporter"),
+                milestone=f.get("milestone"),
+                search=f.get("search"),
+                ready_only=bool(f.get("ready_only", False)),
+                include_archived=bool(f.get("include_archived", False)),
+                archived_only=bool(f.get("archived_only", False)),
+            )
+        else:
+            results = self.list_issues(
+                page=page,
+                per_page=per_page,
+                status=f.get("status"),
+                priority=f.get("priority"),
+                issue_type=f.get("issue_type"),
+                labels=f.get("labels"),
+                assignee=f.get("assignee"),
+                reporter=f.get("reporter"),
+                milestone=f.get("milestone"),
+                created_from=f.get("created_from"),
+                created_to=f.get("created_to"),
+                updated_from=f.get("updated_from"),
+                updated_to=f.get("updated_to"),
+                search=f.get("search"),
+                sort_by=view["sort_by"],
+                sort_order=view["sort_order"],
+                include_archived=bool(f.get("include_archived", False)),
+                archived_only=bool(f.get("archived_only", False)),
+                ready_only=bool(f.get("ready_only", False)),
+                parent_number=f.get("parent_number"),
+            )
+        return {"view": view, "results": results}
+
+    def delete_saved_view(self, ref: int | str, *, actor: str | None = None) -> dict[str, Any]:
+        actor_clean = _clean_actor(actor)
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                existing = self._find_saved_view_row(cur, ref)
+                vid = int(existing["id"])
+                vname = existing["name"]
+                cur.execute("DELETE FROM saved_views WHERE id = ?;", (vid,))
+                self._record_workspace_event(
+                    cur,
+                    "view_deleted",
+                    None,
+                    actor_clean,
+                    f"Saved view '{vname}' deleted",
+                    {"id": vid, "name": vname},
+                )
+                cur.execute("COMMIT;")
+                return {"deleted": True, "id": vid, "name": vname}
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+
+    # ------------------------------------------------------------------
+    # Git Commits Traceability
+    # ------------------------------------------------------------------
+    def list_commits(self, issue_number: int | str) -> list[dict[str, Any]]:
+        num = parse_issue_number(issue_number)
+        with self._lock:
+            cur = self._conn.cursor()
+            self._ensure_issue_exists(cur, num)
+            return self._list_commits_cur(cur, num)
+
+    def _insert_commit_cur(
+        self,
+        cur: sqlite3.Cursor,
+        issue_number: int,
+        *,
+        sha: str,
+        short_sha: str,
+        branch: str,
+        author: str,
+        committed_at: str,
+        subject: str,
+        files: Sequence[str],
+        link_kind: str,
+        actor_clean: str,
+        now: str,
+        raise_on_duplicate: bool,
+    ) -> tuple[dict[str, Any], bool]:
+        existing = cur.execute(
+            "SELECT * FROM issue_commits WHERE issue_number = ? AND sha = ?;",
+            (issue_number, sha),
+        ).fetchone()
+        if existing is not None:
+            if raise_on_duplicate:
+                raise ConflictError(
+                    f"Commit {short_sha} is already linked to issue #{issue_number}.",
+                    code="duplicate_commit_link",
+                )
+            return self._row_to_commit(existing), False
+
+        cur.execute(
+            """
+            INSERT INTO issue_commits (
+                issue_number, sha, short_sha, branch, author, committed_at, subject, files_json, link_kind, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                issue_number,
+                sha,
+                short_sha,
+                branch,
+                author,
+                committed_at,
+                subject,
+                json.dumps(list(files)),
+                link_kind,
+                now,
+            ),
+        )
+        cid = int(cur.lastrowid)
+        cur.execute("UPDATE issues SET updated_at = ? WHERE number = ?;", (now, issue_number))
+        self._log_activity(
+            cur,
+            issue_number,
+            "commit_linked",
+            actor_clean,
+            f"Linked commit {short_sha} ({link_kind}): {subject}",
+            [{"field": "commit", "old": None, "new": short_sha}],
+            created_at=now,
+        )
+        self._record_workspace_event(
+            cur,
+            "commit_linked",
+            issue_number,
+            actor_clean,
+            f"Linked commit {short_sha} to issue #{issue_number}",
+            {"commit_id": cid, "sha": sha, "short_sha": short_sha, "link_kind": link_kind},
+            created_at=now,
+        )
+        row = cur.execute("SELECT * FROM issue_commits WHERE id = ?;", (cid,)).fetchone()
+        return self._row_to_commit(row), True
+
+    def link_commit(
+        self,
+        issue_number: int | str,
+        sha: str,
+        *,
+        branch: str = "",
+        author: str = "",
+        committed_at: str | None = None,
+        subject: str = "",
+        files: Sequence[str] | None = None,
+        link_kind: str = "refs",
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        num = parse_issue_number(issue_number)
+        clean_sha = validate_git_sha(sha)
+        short_sha = clean_sha[:7]
+        clean_kind = validate_enum(link_kind or "refs", VALID_COMMIT_LINK_KINDS, "link_kind")
+        clean_subject = validate_optional_text(subject) or f"Commit {short_sha}"
+        if "\n" in clean_subject or "\r" in clean_subject:
+            clean_subject = clean_subject.splitlines()[0].strip()
+        clean_branch = validate_optional_text(branch) or ""
+        clean_author = validate_optional_text(author) or ""
+        clean_files = [str(f).strip() for f in (files or []) if str(f).strip()]
+        now = utc_now_iso()
+        clean_committed_at = normalize_timestamp_utc(committed_at, "committed_at", default=now)
+        actor_clean = _clean_actor(actor, default=clean_author or "anonymous")
+
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                self._ensure_issue_exists(cur, num)
+                record, _ = self._insert_commit_cur(
+                    cur,
+                    num,
+                    sha=clean_sha,
+                    short_sha=short_sha,
+                    branch=clean_branch,
+                    author=clean_author,
+                    committed_at=clean_committed_at,
+                    subject=clean_subject,
+                    files=clean_files,
+                    link_kind=clean_kind,
+                    actor_clean=actor_clean,
+                    now=now,
+                    raise_on_duplicate=True,
+                )
+                cur.execute("COMMIT;")
+                return record
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+
+    def unlink_commit(
+        self,
+        issue_number: int | str,
+        commit_id_or_sha: int | str,
+        *,
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        num = parse_issue_number(issue_number)
+        actor_clean = _clean_actor(actor)
+        now = utc_now_iso()
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                self._ensure_issue_exists(cur, num)
+                row: sqlite3.Row | None = None
+                if isinstance(commit_id_or_sha, int) and not isinstance(commit_id_or_sha, bool):
+                    row = cur.execute(
+                        "SELECT * FROM issue_commits WHERE id = ? AND issue_number = ?;",
+                        (commit_id_or_sha, num),
+                    ).fetchone()
+                elif isinstance(commit_id_or_sha, str):
+                    cleaned = commit_id_or_sha.strip()
+                    if not cleaned:
+                        raise ValidationError("Commit ID or SHA cannot be empty.")
+                    if cleaned.isascii() and cleaned.isdigit():
+                        row = cur.execute(
+                            "SELECT * FROM issue_commits WHERE id = ? AND issue_number = ?;",
+                            (int(cleaned), num),
+                        ).fetchone()
+                    if row is None:
+                        clean_hex = cleaned.lower()
+                        row = cur.execute(
+                            "SELECT * FROM issue_commits WHERE issue_number = ? AND (sha = ? OR short_sha = ? OR sha LIKE ?);",
+                            (num, clean_hex, clean_hex, f"{clean_hex}%"),
+                        ).fetchone()
+                else:
+                    raise ValidationError("Invalid commit identifier.")
+
+                if row is None:
+                    raise NotFoundError(f"Commit '{commit_id_or_sha}' not found on issue #{num}.")
+
+                cid = int(row["id"])
+                sha_val = row["sha"]
+                short_val = row["short_sha"]
+                cur.execute("DELETE FROM issue_commits WHERE id = ? AND issue_number = ?;", (cid, num))
+                cur.execute("UPDATE issues SET updated_at = ? WHERE number = ?;", (now, num))
+                self._log_activity(
+                    cur,
+                    num,
+                    "commit_unlinked",
+                    actor_clean,
+                    f"Unlinked commit {short_val}",
+                    [{"field": "commit", "old": short_val, "new": None}],
+                    created_at=now,
+                )
+                self._record_workspace_event(
+                    cur,
+                    "commit_unlinked",
+                    num,
+                    actor_clean,
+                    f"Unlinked commit {short_val} from issue #{num}",
+                    {"commit_id": cid, "sha": sha_val},
+                    created_at=now,
+                )
+                cur.execute("COMMIT;")
+                return {"deleted": True, "id": cid, "issue_number": num, "sha": sha_val}
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+
+    def sync_git_commits(
+        self,
+        commits: Sequence[dict[str, Any]],
+        *,
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        actor_clean = _clean_actor(actor)
+        now = utc_now_iso()
+        linked: list[dict[str, Any]] = []
+        skipped_existing = 0
+        missing_issues: list[int] = []
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                for c in commits:
+                    sha = validate_git_sha(c.get("sha"))
+                    short_sha = validate_optional_text(c.get("short_sha")) or sha[:7]
+                    branch = validate_optional_text(c.get("branch")) or ""
+                    author = validate_optional_text(c.get("author")) or ""
+                    subject = validate_optional_text(c.get("subject")) or f"Commit {short_sha}"
+                    committed_at = normalize_timestamp_utc(c.get("committed_at"), "committed_at", default=now)
+                    files = [str(f).strip() for f in (c.get("files") or []) if str(f).strip()]
+                    refs = c.get("refs") or []
+                    for ref in refs:
+                        inum = parse_issue_number(ref["issue_number"])
+                        kind = validate_enum(str(ref.get("link_kind") or "refs"), VALID_COMMIT_LINK_KINDS, "link_kind")
+                        exists_row = cur.execute("SELECT number FROM issues WHERE number = ?;", (inum,)).fetchone()
+                        if exists_row is None:
+                            if inum not in missing_issues:
+                                missing_issues.append(inum)
+                            continue
+                        rec, created = self._insert_commit_cur(
+                            cur,
+                            inum,
+                            sha=sha,
+                            short_sha=short_sha,
+                            branch=branch,
+                            author=author,
+                            committed_at=committed_at,
+                            subject=subject,
+                            files=files,
+                            link_kind=kind,
+                            actor_clean=actor_clean,
+                            now=now,
+                            raise_on_duplicate=False,
+                        )
+                        if created:
+                            linked.append(rec)
+                        else:
+                            skipped_existing += 1
+                if linked:
+                    self._record_workspace_event(
+                        cur,
+                        "git_synced",
+                        None,
+                        actor_clean,
+                        f"Git sync linked {len(linked)} commit reference(s)",
+                        {"linked_count": len(linked)},
+                        created_at=now,
+                    )
+                cur.execute("COMMIT;")
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+        return {
+            "linked_count": len(linked),
+            "skipped_existing": skipped_existing,
+            "missing_issues": missing_issues,
+            "linked": linked,
+        }
+
+    # ------------------------------------------------------------------
+    # Workspace Event Stream Cursor
+    # ------------------------------------------------------------------
+    def get_latest_event_id(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COALESCE(MAX(id), 0) AS mx FROM workspace_events;").fetchone()
+            return int(row["mx"] or 0)
+
+    def list_events_since(self, since_id: int = 0, *, limit: int = 100) -> list[dict[str, Any]]:
+        if isinstance(since_id, bool) or not isinstance(since_id, int) or since_id < 0:
+            raise ValidationError("since_id must be an integer >= 0.")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 1000:
+            raise ValidationError("limit must be an integer between 1 and 1000.")
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM workspace_events WHERE id > ? ORDER BY id ASC LIMIT ?;",
+                (since_id, limit),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                payload = json.loads(r["payload_json"] or "{}")
+            except (TypeError, ValueError):
+                payload = {}
+            out.append(
+                {
+                    "id": int(r["id"]),
+                    "event_type": r["event_type"],
+                    "issue_number": int(r["issue_number"]) if r["issue_number"] is not None else None,
+                    "actor": r["actor"],
+                    "summary": r["summary"],
+                    "payload": payload if isinstance(payload, dict) else {},
+                    "created_at": r["created_at"],
+                }
+            )
+        return out
+
+    # ------------------------------------------------------------------
     # Import Restoration Helpers & Atomic Bundle Import
     # ------------------------------------------------------------------
     @staticmethod
@@ -3204,6 +5021,7 @@ class IssueStore:
         asset_map: dict[str, str],
         comment_bodies: Sequence[tuple[dict[str, Any], str]],
         cloned_from_mapped: int | None = None,
+        parent_number_mapped: int | None = None,
         actor: str | None = None,
     ) -> tuple[int, bool]:
         """Insert a validated imported issue into an active transaction cursor."""
@@ -3219,6 +5037,13 @@ class IssueStore:
         clean_reporter = validate_optional_text(item.get("reporter")) or validate_optional_text(actor)
         clean_milestone = validate_optional_text(item.get("milestone"))
         clean_due_date = validate_iso_date(item.get("due_date"), "due_date")
+        clean_claimed_by = validate_optional_text(item.get("claimed_by"))
+        raw_claimed_at = item.get("claimed_at")
+        clean_claimed_at = (
+            normalize_timestamp_utc(raw_claimed_at, "claimed_at")
+            if raw_claimed_at is not None and str(raw_claimed_at).strip()
+            else None
+        )
         actor_clean = _clean_actor(actor, default=clean_reporter or "anonymous")
 
         raw_archived = item.get("archived", False)
@@ -3233,6 +5058,71 @@ class IssueStore:
             closed_at: str | None = normalize_timestamp_utc(item.get("closed_at"), "closed_at", default=updated_at)
         else:
             closed_at = None
+
+        raw_checklist = item.get("checklist")
+        if raw_checklist is not None and not isinstance(raw_checklist, list):
+            raise ValidationError("Imported issue 'checklist' must be a list.")
+        validated_checklist: list[dict[str, Any]] = []
+        for idx_cl, cl_item in enumerate(raw_checklist or [], start=1):
+            if not isinstance(cl_item, dict):
+                raise ValidationError("Each imported checklist item must be an object.")
+            cl_title = validate_checklist_text(cl_item.get("title"))
+            raw_comp = cl_item.get("completed", False)
+            if not isinstance(raw_comp, bool):
+                raise ValidationError("Imported checklist 'completed' must be a boolean.")
+            raw_pos = cl_item.get("position", idx_cl)
+            pos_val = parse_positive_int(raw_pos, "checklist.position") if raw_pos is not None else idx_cl
+            cl_created = normalize_timestamp_utc(cl_item.get("created_at"), "checklist.created_at", default=created_at)
+            cl_updated = normalize_timestamp_utc(cl_item.get("updated_at"), "checklist.updated_at", default=cl_created)
+            cl_comp_at = (
+                normalize_timestamp_utc(cl_item.get("completed_at"), "checklist.completed_at", default=cl_updated)
+                if raw_comp
+                else None
+            )
+            validated_checklist.append(
+                {
+                    "position": pos_val,
+                    "title": cl_title,
+                    "completed": 1 if raw_comp else 0,
+                    "created_by": validate_optional_text(cl_item.get("created_by")) or actor_clean,
+                    "completed_by": (validate_optional_text(cl_item.get("completed_by")) or actor_clean) if raw_comp else None,
+                    "created_at": cl_created,
+                    "updated_at": cl_updated,
+                    "completed_at": cl_comp_at,
+                }
+            )
+
+        raw_commits = item.get("commits")
+        if raw_commits is not None and not isinstance(raw_commits, list):
+            raise ValidationError("Imported issue 'commits' must be a list.")
+        validated_commits: list[dict[str, Any]] = []
+        for cm_item in raw_commits or []:
+            if not isinstance(cm_item, dict):
+                raise ValidationError("Each imported commit must be an object.")
+            cm_sha = validate_git_sha(cm_item.get("sha"))
+            cm_short = validate_optional_text(cm_item.get("short_sha")) or cm_sha[:7]
+            cm_branch = validate_optional_text(cm_item.get("branch")) or ""
+            cm_author = validate_optional_text(cm_item.get("author")) or ""
+            cm_subject = validate_optional_text(cm_item.get("subject")) or f"Commit {cm_short}"
+            cm_committed_at = normalize_timestamp_utc(cm_item.get("committed_at"), "commit.committed_at", default=created_at)
+            cm_created_at = normalize_timestamp_utc(cm_item.get("created_at"), "commit.created_at", default=cm_committed_at)
+            cm_kind = validate_enum(str(cm_item.get("link_kind") or "refs"), VALID_COMMIT_LINK_KINDS, "link_kind")
+            cm_files = cm_item.get("files")
+            if cm_files is not None and not isinstance(cm_files, list):
+                raise ValidationError("Imported commit 'files' must be a list.")
+            validated_commits.append(
+                {
+                    "sha": cm_sha,
+                    "short_sha": cm_short,
+                    "branch": cm_branch,
+                    "author": cm_author,
+                    "committed_at": cm_committed_at,
+                    "subject": cm_subject,
+                    "files": [str(f).strip() for f in (cm_files or []) if str(f).strip()],
+                    "link_kind": cm_kind,
+                    "created_at": cm_created_at,
+                }
+            )
 
         validated_comments: list[tuple[dict[str, Any], str, str, list[dict[str, Any]]]] = []
         for c_obj, rewritten_body in comment_bodies:
@@ -3263,8 +5153,9 @@ class IssueStore:
             INSERT INTO issues (
                 number, summary, description, description_text, description_images_json,
                 status, priority, issue_type, assignee, reporter, milestone, due_date,
-                archived, cloned_from, created_at, updated_at, closed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                archived, cloned_from, parent_number, claimed_by, claimed_at,
+                created_at, updated_at, closed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """,
             (
                 next_num,
@@ -3281,6 +5172,9 @@ class IssueStore:
                 clean_due_date,
                 archived_flag,
                 cloned_from_mapped,
+                parent_number_mapped,
+                clean_claimed_by,
+                clean_claimed_at,
                 created_at,
                 updated_at,
                 closed_at,
@@ -3288,6 +5182,47 @@ class IssueStore:
         )
         if clean_labels:
             self._set_issue_labels(cur, next_num, clean_labels, created_at)
+
+        for cl in validated_checklist:
+            cur.execute(
+                """
+                INSERT INTO issue_checklists (
+                    issue_number, position, title, completed, created_by, completed_by, created_at, updated_at, completed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    next_num,
+                    cl["position"],
+                    cl["title"],
+                    cl["completed"],
+                    cl["created_by"],
+                    cl["completed_by"],
+                    cl["created_at"],
+                    cl["updated_at"],
+                    cl["completed_at"],
+                ),
+            )
+
+        for cm in validated_commits:
+            cur.execute(
+                """
+                INSERT OR IGNORE INTO issue_commits (
+                    issue_number, sha, short_sha, branch, author, committed_at, subject, files_json, link_kind, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    next_num,
+                    cm["sha"],
+                    cm["short_sha"],
+                    cm["branch"],
+                    cm["author"],
+                    cm["committed_at"],
+                    cm["subject"],
+                    json.dumps(cm["files"]),
+                    cm["link_kind"],
+                    cm["created_at"],
+                ),
+            )
 
         comment_id_map: dict[int, int] = {}
         comment_objs_with_new_id: list[tuple[dict[str, Any], int]] = []
@@ -3604,9 +5539,10 @@ class IssueStore:
         assets: Sequence[dict[str, Any]],
         issues: Sequence[dict[str, Any]],
         rewrite_html: Any,
+        saved_views: Sequence[dict[str, Any]] | None = None,
         actor: str | None = None,
     ) -> dict[str, Any]:
-        """Atomically import labels, assets, issues, cloned_from links, and relationships in one transaction."""
+        """Atomically import labels, assets, issues, hierarchy/cloned_from links, relationships, and saved views."""
         clean_actor = validate_optional_text(actor)
         written_asset_paths: list[Path] = []
         now = utc_now_iso()
@@ -3643,6 +5579,7 @@ class IssueStore:
                 created_numbers: list[int] = []
                 pending_relationships: list[tuple[int, str, int, str | None]] = []
                 pending_cloned_from: list[tuple[int, int]] = []
+                pending_parent_number: list[tuple[int, int]] = []
                 issue_has_activity: dict[int, bool] = {}
 
                 for entry in issues:
@@ -3657,6 +5594,8 @@ class IssueStore:
 
                     old_cf = entry["old_cf"]
                     cloned_from_mapped = old_to_new_number.get(old_cf) if old_cf is not None else None
+                    old_parent = entry.get("old_parent")
+                    parent_mapped = old_to_new_number.get(old_parent) if old_parent is not None else None
 
                     new_num, has_restored_activity = self._restore_imported_issue_cur(
                         cur,
@@ -3665,6 +5604,7 @@ class IssueStore:
                         asset_map=asset_map,
                         comment_bodies=comment_bodies,
                         cloned_from_mapped=cloned_from_mapped,
+                        parent_number_mapped=parent_mapped,
                         actor=clean_actor,
                     )
                     created_numbers.append(new_num)
@@ -3674,6 +5614,8 @@ class IssueStore:
                         old_to_new_number[old_num] = new_num
                     if old_cf is not None and old_cf not in old_to_new_number:
                         pending_cloned_from.append((new_num, old_cf))
+                    if old_parent is not None and old_parent not in old_to_new_number:
+                        pending_parent_number.append((new_num, old_parent))
                     for rt, tgt, rel_created_at in entry["outbound_rels"]:
                         pending_relationships.append((new_num, rt, tgt, rel_created_at))
 
@@ -3683,6 +5625,14 @@ class IssueStore:
                         cur.execute(
                             "UPDATE issues SET cloned_from = ? WHERE number = ?;",
                             (mapped_cf, new_num),
+                        )
+
+                for new_num, old_parent in pending_parent_number:
+                    mapped_parent = old_to_new_number.get(old_parent)
+                    if mapped_parent is not None and mapped_parent != new_num:
+                        cur.execute(
+                            "UPDATE issues SET parent_number = ? WHERE number = ?;",
+                            (mapped_parent, new_num),
                         )
 
                 for src_new, rt, old_tgt, rel_created_at in pending_relationships:
@@ -3698,6 +5648,55 @@ class IssueStore:
                             log_target_activity=not issue_has_activity.get(tgt_new, False),
                             actor=clean_actor,
                         )
+
+                for sv in saved_views or []:
+                    if not isinstance(sv, dict):
+                        raise ValidationError("Each imported saved_view must be an object.")
+                    sv_name = validate_view_name(sv.get("name"))
+                    sv_desc = validate_optional_text(sv.get("description")) or ""
+                    sv_filters = self._normalize_view_filters(sv.get("filters"))
+                    sv_sort_by = validate_sort_by(sv.get("sort_by"))
+                    sv_sort_order = validate_sort_order(sv.get("sort_order"))
+                    sv_mode = validate_enum(sv.get("view_mode") or "table", VALID_VIEW_MODES, "view_mode")
+                    raw_gb = sv.get("group_by")
+                    sv_gb = (
+                        validate_enum(str(raw_gb), VALID_BOARD_GROUP_BY, "group_by")
+                        if raw_gb is not None and str(raw_gb).strip() and str(raw_gb).strip().lower() != "none"
+                        else None
+                    )
+                    sv_created = normalize_timestamp_utc(sv.get("created_at"), "saved_view.created_at", default=now)
+                    sv_updated = normalize_timestamp_utc(sv.get("updated_at"), "saved_view.updated_at", default=sv_created)
+                    sv_by = validate_optional_text(sv.get("created_by")) or _clean_actor(clean_actor)
+                    cur.execute(
+                        """
+                        INSERT OR IGNORE INTO saved_views (
+                            name, description, filters_json, sort_by, sort_order, view_mode, group_by,
+                            created_by, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        """,
+                        (
+                            sv_name,
+                            sv_desc,
+                            json.dumps(sv_filters),
+                            sv_sort_by,
+                            sv_sort_order,
+                            sv_mode,
+                            sv_gb,
+                            sv_by,
+                            sv_created,
+                            sv_updated,
+                        ),
+                    )
+
+                self._record_workspace_event(
+                    cur,
+                    "imported",
+                    None,
+                    _clean_actor(clean_actor),
+                    f"Imported {len(created_numbers)} issue(s)",
+                    {"imported_count": len(created_numbers), "imported_numbers": created_numbers},
+                    created_at=now,
+                )
 
                 imported_issues = [
                     self._build_issue_detail(cur, self._ensure_issue_exists(cur, num))

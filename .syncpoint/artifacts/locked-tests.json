@@ -1,0 +1,29 @@
+{
+  "locked_tests": [
+    "tests/ui_e2e/conftest.py",
+    "tests/ui_e2e/test_attachments_and_regressions_e2e.py",
+    "tests/ui_e2e/test_background_server_ui_e2e.py",
+    "tests/ui_e2e/test_bug_hunt_round2_ui_e2e.py",
+    "tests/ui_e2e/test_bug_hunt_ui_regressions_e2e.py",
+    "tests/ui_e2e/test_new_features_and_parity_e2e.py",
+    "tests/ui_e2e/test_self_discovery_and_init_e2e.py",
+    "tests/ui_e2e/test_spec_matrix_browser_e2e.py",
+    "tests/ui_e2e/test_todo_sync_point_and_parity_e2e.py",
+    "tests/ui_e2e/test_ui_e2e_and_cli_parity.py",
+    "tests/ui_e2e/test_ui_first_twin_store_differential_parity_e2e.py",
+    "tests/unit_and_cli/conftest.py",
+    "tests/unit_and_cli/test_attachments_and_bugfixes.py",
+    "tests/unit_and_cli/test_bug_hunt_regressions.py",
+    "tests/unit_and_cli/test_bug_hunt_round2_regressions.py",
+    "tests/unit_and_cli/test_checklists_views_git_stats_mcp_events.py",
+    "tests/unit_and_cli/test_cli_and_parity.py",
+    "tests/unit_and_cli/test_discovery_complete_onboarding.py",
+    "tests/unit_and_cli/test_domain_richtext_and_storage.py",
+    "tests/unit_and_cli/test_ready_claim_cycles_and_hierarchy.py",
+    "tests/unit_and_cli/test_self_discovery_and_init.py",
+    "tests/unit_and_cli/test_server_lifecycle.py",
+    "tests/unit_and_cli/test_spec_matrix_lifecycle_and_parity.py",
+    "tests/unit_and_cli/test_todo_cli_context_and_handoff.py",
+    "tests/unit_and_cli/test_twin_store_parity_unit.py"
+  ]
+}

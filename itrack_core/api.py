@@ -2,16 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Form, Query, Request, UploadFile
+from fastapi import FastAPI, File, Form, Header, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 
+from itrack_core.analytics import compute_workspace_stats
 from itrack_core.exporter import export_issues, import_issues_json
+from itrack_core.git_tracker import (
+    get_git_hook_status,
+    inspect_git_commit,
+    install_git_hook,
+    remove_git_hook,
+    sync_repo_commits,
+)
+from itrack_core.mcp_server import get_mcp_tools_manifest
 from itrack_core.models import (
     FEATURES_CATALOG,
     ITrackError,
@@ -87,8 +98,20 @@ async def _read_json_dict(request: Request, *, allow_empty: bool = False) -> dic
 def create_app(data_dir: str | Path | None = None) -> FastAPI:
     """Create and configure FastAPI app backed by IssueStore(data_dir)."""
     store = IssueStore(data_dir)
-    app = FastAPI(title="iTrack Issue Tracker", version=VERSION)
+    shutdown_event = asyncio.Event()
+
+    @asynccontextmanager
+    async def _lifespan(app_inst: FastAPI):
+        app_inst.state.shutdown_event = shutdown_event
+        try:
+            yield
+        finally:
+            shutdown_event.set()
+            store.close()
+
+    app = FastAPI(title="iTrack Issue Tracker", version=VERSION, lifespan=_lifespan)
     app.state.store = store
+    app.state.shutdown_event = shutdown_event
 
     @app.exception_handler(ITrackError)
     async def _handle_itrack_error(_: Request, exc: ITrackError) -> JSONResponse:
@@ -173,10 +196,13 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         sort_order: str = Query("asc"),
         include_archived: bool = Query(False),
         archived_only: bool = Query(False),
+        ready_only: bool = Query(False),
+        parent_number: str | None = Query(None),
     ) -> dict[str, Any]:
         eff_per_page = page_size if page_size is not None else per_page
         eff_type = issue_type if issue_type is not None else type
         eff_search = search if search is not None else q
+        eff_parent = parent_number if (parent_number is not None and parent_number.strip() != "") else None
         return store.list_issues(
             page=page,
             per_page=eff_per_page,
@@ -196,6 +222,51 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             sort_order=sort_order,
             include_archived=include_archived,
             archived_only=archived_only,
+            ready_only=ready_only,
+            parent_number=eff_parent,
+        )
+
+    @app.get("/api/issues/ready")
+    async def list_ready_issues_endpoint(
+        page: int = Query(1),
+        per_page: int = Query(10),
+        page_size: int | None = Query(None),
+        limit: int | None = Query(None),
+        issue_type: list[str] | None = Query(None),
+        type: list[str] | None = Query(None),
+        priority: list[str] | None = Query(None),
+        label: list[str] | None = Query(None),
+        assignee: str | None = Query(None),
+        reporter: str | None = Query(None),
+        milestone: str | None = Query(None),
+        search: str | None = Query(None),
+        q: str | None = Query(None),
+    ) -> dict[str, Any]:
+        eff_per_page = limit if limit is not None else (page_size if page_size is not None else per_page)
+        eff_type = issue_type if issue_type is not None else type
+        eff_search = search if search is not None else q
+        return store.list_ready_issues(
+            page=page,
+            per_page=eff_per_page,
+            issue_type=eff_type,
+            priority=priority,
+            labels=label,
+            assignee=assignee,
+            reporter=reporter,
+            milestone=milestone,
+            search=eff_search,
+        )
+
+    @app.post("/api/issues/claim-next")
+    async def claim_next_issue_endpoint(request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request, allow_empty=True)
+        eff_type = payload["issue_type"] if "issue_type" in payload else payload.get("type")
+        return store.claim_next_issue(
+            actor=payload.get("actor"),
+            issue_type=eff_type,
+            priority=payload.get("priority"),
+            labels=payload.get("labels"),
+            milestone=payload.get("milestone"),
         )
 
     @app.post("/api/issues", status_code=201)
@@ -204,6 +275,8 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         raw_status = payload.get("status")
         raw_priority = payload.get("priority")
         raw_type = payload["issue_type"] if "issue_type" in payload else payload.get("type")
+        raw_parent = payload.get("parent_number")
+        eff_parent = None if (raw_parent is None or str(raw_parent).strip() == "") else raw_parent
         return store.create_issue(
             summary=payload.get("summary"),
             description=payload.get("description"),
@@ -216,6 +289,8 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             milestone=payload.get("milestone"),
             due_date=payload.get("due_date"),
             relationships=payload.get("relationships"),
+            parent_number=eff_parent,
+            checklist=payload.get("checklist"),
             actor=payload.get("actor"),
         )
 
@@ -295,6 +370,13 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         elif "reporter" in payload:
             reporter_arg = payload.get("reporter")
 
+        parent_arg: Any = ...
+        if _opt_bool(payload, "clear_parent", False):
+            parent_arg = None
+        elif "parent_number" in payload:
+            raw_parent = payload.get("parent_number")
+            parent_arg = None if (raw_parent is None or str(raw_parent).strip() == "") else raw_parent
+
         issue_type_val = payload["issue_type"] if "issue_type" in payload else payload.get("type")
 
         return store.update_issue(
@@ -308,11 +390,137 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             reporter=reporter_arg,
             milestone=milestone_arg,
             due_date=due_date_arg,
+            parent_number=parent_arg,
             set_labels=payload.get("set_labels"),
             add_labels=payload.get("add_labels"),
             remove_labels=payload.get("remove_labels"),
             actor=payload.get("actor"),
         )
+
+    @app.post("/api/issues/{number}/claim")
+    async def claim_issue_endpoint(number: str, request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request, allow_empty=True)
+        return store.claim_issue(
+            number,
+            actor=payload.get("actor"),
+            force=_opt_bool(payload, "force", False),
+        )
+
+    @app.get("/api/issues/{number}/graph")
+    async def get_issue_graph_endpoint(number: str) -> dict[str, Any]:
+        return store.get_dependency_graph(number)
+
+    @app.get("/api/issues/{number}/checklist")
+    async def list_checklist_endpoint(number: str) -> dict[str, Any]:
+        num = parse_issue_number(number)
+        items = store.list_checklist(num)
+        done = sum(1 for it in items if it.get("completed"))
+        total = len(items)
+        return {
+            "issue_number": num,
+            "checklist": items,
+            "progress": {"done": done, "total": total, "pct": round((done / total) * 100.0, 1) if total else 0.0},
+        }
+
+    @app.post("/api/issues/{number}/checklist", status_code=201)
+    async def add_checklist_endpoint(number: str, request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request)
+        return store.add_checklist_item(
+            number,
+            payload.get("title"),  # type: ignore[arg-type]
+            completed=_opt_bool(payload, "completed", False),
+            position=payload.get("position"),
+            actor=payload.get("actor"),
+        )
+
+    @app.patch("/api/issues/{number}/checklist/{item_id}")
+    async def update_checklist_endpoint(number: str, item_id: str, request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request)
+        completed_arg: bool | None = None
+        if "completed" in payload:
+            if payload["completed"] is None or not isinstance(payload["completed"], bool):
+                raise ValidationError("'completed' must be a boolean.")
+            completed_arg = payload["completed"]
+        return store.update_checklist_item(
+            number,
+            item_id,
+            title=payload.get("title"),
+            completed=completed_arg,
+            position=payload.get("position"),
+            actor=payload.get("actor"),
+        )
+
+    @app.post("/api/issues/{number}/checklist/{item_id}/toggle")
+    async def toggle_checklist_endpoint(number: str, item_id: str, request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request, allow_empty=True)
+        return store.toggle_checklist_item(number, item_id, actor=payload.get("actor"))
+
+    @app.delete("/api/issues/{number}/checklist/{item_id}")
+    async def delete_checklist_endpoint(number: str, item_id: str) -> dict[str, Any]:
+        return store.delete_checklist_item(number, item_id)
+
+    @app.get("/api/issues/{number}/subissues")
+    async def list_subissues_endpoint(number: str) -> dict[str, Any]:
+        return store.list_subissues(number)
+
+    @app.post("/api/issues/{number}/subissues", status_code=201)
+    async def create_subissue_endpoint(number: str, request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request)
+        raw_status = payload.get("status")
+        raw_priority = payload.get("priority")
+        raw_type = payload["issue_type"] if "issue_type" in payload else payload.get("type")
+        return store.create_subissue(
+            number,
+            summary=payload.get("summary"),  # type: ignore[arg-type]
+            description=payload.get("description"),  # type: ignore[arg-type]
+            status="open" if raw_status is None else raw_status,
+            priority="medium" if raw_priority is None else raw_priority,
+            issue_type="task" if raw_type is None else raw_type,
+            labels=payload.get("labels"),
+            assignee=payload.get("assignee"),
+            reporter=payload.get("reporter"),
+            milestone=payload.get("milestone"),
+            due_date=payload.get("due_date"),
+            relationships=payload.get("relationships"),
+            checklist=payload.get("checklist"),
+            actor=payload.get("actor"),
+        )
+
+    @app.get("/api/issues/{number}/commits")
+    async def list_commits_endpoint(number: str) -> dict[str, Any]:
+        num = parse_issue_number(number)
+        return {"issue_number": num, "commits": store.list_commits(num)}
+
+    @app.post("/api/issues/{number}/commits", status_code=201)
+    async def link_commit_endpoint(number: str, request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request)
+        raw_sha = payload.get("sha")
+        if not isinstance(raw_sha, str) or not raw_sha.strip():
+            raise ValidationError("'sha' is required.")
+        repo_path = payload.get("repo_path")
+        inspected: dict[str, Any] | None = None
+        if repo_path is not None:
+            inspected = inspect_git_commit(raw_sha, repo_path=repo_path)
+        else:
+            try:
+                inspected = inspect_git_commit(raw_sha)
+            except ValidationError:
+                inspected = None
+        return store.link_commit(
+            number,
+            inspected["sha"] if inspected else raw_sha,
+            branch=payload.get("branch") if payload.get("branch") is not None else (inspected["branch"] if inspected else ""),
+            author=payload.get("author") if payload.get("author") is not None else (inspected["author"] if inspected else ""),
+            committed_at=payload.get("committed_at") or (inspected["committed_at"] if inspected else None),
+            subject=payload.get("subject") if payload.get("subject") is not None else (inspected["subject"] if inspected else ""),
+            files=payload.get("files") if payload.get("files") is not None else (inspected["files"] if inspected else []),
+            link_kind=payload.get("link_kind") or payload.get("kind") or "refs",
+            actor=payload.get("actor"),
+        )
+
+    @app.delete("/api/issues/{number}/commits/{commit_id}")
+    async def unlink_commit_endpoint(number: str, commit_id: str) -> dict[str, Any]:
+        return store.unlink_commit(number, commit_id)
 
     @app.post("/api/issues/{number}/close")
     async def close_issue_endpoint(number: str, request: Request) -> dict[str, Any]:
@@ -618,5 +826,200 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         parsed = _decode_json_bytes(raw, context="Import JSON")
         actor = parsed.get("actor") if isinstance(parsed, dict) else None
         return import_issues_json(store, parsed, actor=actor)
+
+    @app.get("/api/board")
+    async def board_endpoint(
+        group_by: str | None = Query(None),
+        ready_only: bool = Query(False),
+        status: list[str] | None = Query(None),
+        priority: list[str] | None = Query(None),
+        issue_type: list[str] | None = Query(None),
+        type: list[str] | None = Query(None),
+        label: list[str] | None = Query(None),
+        assignee: str | None = Query(None),
+        reporter: str | None = Query(None),
+        milestone: str | None = Query(None),
+        search: str | None = Query(None),
+        q: str | None = Query(None),
+        include_archived: bool = Query(False),
+        archived_only: bool = Query(False),
+    ) -> dict[str, Any]:
+        return store.get_board_data(
+            group_by=group_by,
+            ready_only=ready_only,
+            status=status,
+            priority=priority,
+            issue_type=issue_type if issue_type is not None else type,
+            labels=label,
+            assignee=assignee,
+            reporter=reporter,
+            milestone=milestone,
+            search=search if search is not None else q,
+            include_archived=include_archived,
+            archived_only=archived_only,
+        )
+
+    @app.get("/api/milestones")
+    async def milestones_endpoint(include_archived: bool = Query(False)) -> dict[str, Any]:
+        milestones = store.list_milestones(include_archived=include_archived)
+        return {"milestones": milestones, "total": len(milestones)}
+
+    @app.get("/api/views")
+    async def list_views_endpoint() -> dict[str, Any]:
+        views = store.list_saved_views()
+        return {"views": views, "total": len(views)}
+
+    @app.post("/api/views", status_code=201)
+    async def create_view_endpoint(request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request)
+        return store.create_saved_view(
+            name=payload.get("name"),  # type: ignore[arg-type]
+            description=payload.get("description") or "",
+            filters=payload.get("filters"),
+            sort_by=payload.get("sort_by") or "number",
+            sort_order=payload.get("sort_order") or "asc",
+            view_mode=payload.get("view_mode") or "table",
+            group_by=payload.get("group_by"),
+            actor=payload.get("actor"),
+        )
+
+    @app.get("/api/views/{view_ref}")
+    async def get_view_endpoint(view_ref: str) -> dict[str, Any]:
+        return store.get_saved_view(view_ref)
+
+    @app.patch("/api/views/{view_ref}")
+    async def update_view_endpoint(view_ref: str, request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request)
+        gb_arg: Any = payload["group_by"] if "group_by" in payload else ...
+        return store.update_saved_view(
+            view_ref,
+            name=payload.get("name"),
+            description=payload.get("description"),
+            filters=payload.get("filters"),
+            sort_by=payload.get("sort_by"),
+            sort_order=payload.get("sort_order"),
+            view_mode=payload.get("view_mode"),
+            group_by=gb_arg,
+            actor=payload.get("actor"),
+        )
+
+    @app.get("/api/views/{view_ref}/run")
+    @app.post("/api/views/{view_ref}/run")
+    async def run_view_endpoint(
+        view_ref: str,
+        page: int = Query(1),
+        per_page: int = Query(10),
+    ) -> dict[str, Any]:
+        return store.run_saved_view(view_ref, page=page, per_page=per_page)
+
+    @app.delete("/api/views/{view_ref}")
+    async def delete_view_endpoint(view_ref: str) -> dict[str, Any]:
+        return store.delete_saved_view(view_ref)
+
+    @app.get("/api/stats")
+    async def stats_endpoint(
+        milestone: str | None = Query(None),
+        include_archived: bool = Query(False),
+    ) -> dict[str, Any]:
+        return compute_workspace_stats(store, milestone=milestone, include_archived=include_archived)
+
+    @app.post("/api/git-sync")
+    async def git_sync_endpoint(request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request, allow_empty=True)
+        limit_raw = payload.get("limit", 100)
+        if isinstance(limit_raw, bool) or not isinstance(limit_raw, int):
+            raise ValidationError("'limit' must be an integer between 1 and 1000.")
+        return sync_repo_commits(
+            store,
+            repo_path=payload.get("repo_path"),
+            since=payload.get("since"),
+            limit=limit_raw,
+            actor=payload.get("actor"),
+        )
+
+    @app.get("/api/git-hook")
+    async def git_hook_status_endpoint(repo_path: str | None = Query(None)) -> dict[str, Any]:
+        return get_git_hook_status(repo_path=repo_path)
+
+    @app.post("/api/git-hook")
+    async def git_hook_action_endpoint(request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request)
+        raw_action = payload.get("action")
+        if not isinstance(raw_action, str):
+            raise ValidationError("'action' must be 'install' or 'remove'.")
+        act = raw_action.strip().lower()
+        repo_path = payload.get("repo_path")
+        if act == "install":
+            itrack_entry = Path(__file__).resolve().parent.parent / "itrack.py"
+            return install_git_hook(
+                repo_path=repo_path,
+                itrack_script=itrack_entry if itrack_entry.is_file() else None,
+                data_dir=store.data_dir,
+            )
+        if act == "remove":
+            return remove_git_hook(repo_path=repo_path)
+        raise ValidationError("'action' must be 'install' or 'remove'.")
+
+    @app.get("/api/mcp/tools")
+    async def mcp_tools_endpoint() -> dict[str, Any]:
+        return get_mcp_tools_manifest()
+
+    @app.get("/api/events")
+    async def sse_events_endpoint(
+        request: Request,
+        since_id: int | None = Query(None),
+        once: bool = Query(False),
+        limit: int | None = Query(None),
+        last_event_id: str | None = Header(None, alias="Last-Event-ID"),
+    ) -> StreamingResponse:
+        if since_id is not None:
+            if since_id < 0:
+                raise ValidationError("'since_id' must be >= 0.")
+            cursor = since_id
+        elif last_event_id is not None and last_event_id.strip().isdigit():
+            cursor = int(last_event_id.strip())
+        else:
+            cursor = store.get_latest_event_id()
+
+        if limit is not None and limit < 1:
+            raise ValidationError("'limit' must be >= 1.")
+
+        async def _event_stream():
+            nonlocal cursor
+            sent_events = 0
+            connected_payload = json.dumps({"latest_event_id": cursor, "version": VERSION})
+            yield f"event: connected\ndata: {connected_payload}\n\n"
+
+            while not shutdown_event.is_set():
+                try:
+                    batch = store.list_events_since(cursor, limit=min(100, limit - sent_events) if limit else 100)
+                except Exception:
+                    break
+                for ev in batch:
+                    cursor = int(ev["id"])
+                    sent_events += 1
+                    data_str = json.dumps(ev)
+                    yield f"id: {cursor}\nevent: {ev['event_type']}\ndata: {data_str}\n\n"
+                    if limit is not None and sent_events >= limit:
+                        return
+                if once:
+                    return
+                if await request.is_disconnected():
+                    return
+                try:
+                    await asyncio.wait_for(shutdown_event.wait(), timeout=0.35)
+                    return
+                except asyncio.TimeoutError:
+                    continue
+
+        return StreamingResponse(
+            _event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     return app

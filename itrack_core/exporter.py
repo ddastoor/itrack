@@ -127,6 +127,8 @@ def export_issues(
                     "updated_to",
                     "search",
                     "archived_only",
+                    "ready_only",
+                    "parent_number",
                 )
             )
         ) or (bool(filter_kwargs) and filter_kwargs.get("include_archived") is False)
@@ -135,6 +137,7 @@ def export_issues(
                 {"name": lbl["name"], "color": lbl["color"]}
                 for lbl in all_labels
             ]
+            exported_views = store.list_saved_views()
         else:
             used_names = {lbl_name for iss in issues for lbl_name in iss.get("labels", [])}
             exported_labels = [
@@ -142,6 +145,7 @@ def export_issues(
                 for lbl in all_labels
                 if lbl["name"] in used_names
             ]
+            exported_views = []
         payload = {
             "version": 1,
             "exported_at": utc_now_iso(),
@@ -149,6 +153,7 @@ def export_issues(
             "issues": issues,
             "assets": assets,
             "labels": exported_labels,
+            "saved_views": exported_views,
         }
         return json.dumps(payload, indent=2)
 
@@ -335,6 +340,7 @@ def import_issues_json(
 
     assets_raw: list[Any] = []
     labels_raw: list[Any] = []
+    saved_views_raw: list[Any] = []
     if isinstance(parsed, list):
         issues_raw = parsed
     elif isinstance(parsed, dict):
@@ -351,6 +357,11 @@ def import_issues_json(
             if not isinstance(raw_labels_val, list):
                 raise ValidationError("Import JSON 'labels' must be a list.")
             labels_raw = raw_labels_val
+        raw_views_val = parsed.get("saved_views")
+        if raw_views_val is not None:
+            if not isinstance(raw_views_val, list):
+                raise ValidationError("Import JSON 'saved_views' must be a list.")
+            saved_views_raw = raw_views_val
     else:
         raise ValidationError("Import JSON must be an object with 'issues' or a list of issues.")
 
@@ -413,6 +424,8 @@ def import_issues_json(
         old_num = _parse_import_pos_int(raw_num, "number") if raw_num is not None else None
         raw_cf = item.get("cloned_from")
         old_cf = _parse_import_pos_int(raw_cf, "cloned_from") if raw_cf is not None else None
+        raw_parent = item.get("parent_number")
+        old_parent = _parse_import_pos_int(raw_parent, "parent_number") if raw_parent is not None else None
 
         raw_rels = item.get("relationships")
         if raw_rels is not None and not isinstance(raw_rels, list):
@@ -443,6 +456,7 @@ def import_issues_json(
                 "comment_entries": comment_entries,
                 "old_num": old_num,
                 "old_cf": old_cf,
+                "old_parent": old_parent,
                 "outbound_rels": outbound_rels,
             }
         )
@@ -452,5 +466,6 @@ def import_issues_json(
         assets=prepared_assets,
         issues=prepared_issues,
         rewrite_html=_rewrite_asset_urls,
+        saved_views=saved_views_raw,
         actor=actor,
     )

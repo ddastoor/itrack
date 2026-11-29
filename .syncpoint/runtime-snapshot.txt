@@ -1,0 +1,165 @@
+================================================================================
+SYNCPOINT WORKSPACE & LINUX RUNTIME SNAPSHOT
+================================================================================
+## 1. HOST & SESSION METADATA
+Local Time : 2026-11-30T00:14:35+05:30
+UTC Time   : 2026-11-29T18:44:35+00:00
+Hostname   : zorin-bedroom
+Kernel     : Linux 7.0.0-44-generic
+User       : dastoor (uid=1000)
+CWD        : /home/dastoor/Projects/itrack
+AGY Conv   : 47f5cc50-efd9-4a73-a8dc-dc6ebc24e676
+AGY Proj   : 83607e42-e2c4-4535-ad49-699d47ccac82
+
+## 2. GIT WORKSPACE STATE
+Repo Root  : /home/dastoor/Projects/itrack
+Branch     : main
+HEAD       : d89afbd7c19182264ed93817620a5ece9285b046
+Upstream   : origin/main
+--- Remotes ---
+origin	https://github.com/ddastoor/itrack.git (fetch)
+origin	https://github.com/ddastoor/itrack.git (push)
+--- Local Branches ---
+* main d89afbd [origin/main] docs(spec): update project specification
+--- main vs origin/main ---
+local main : d89afbd7c19182264ed93817620a5ece9285b046
+origin/main: d89afbd7c19182264ed93817620a5ece9285b046
+Divergence : behind=0 ahead=0
+--- Stashes ---
+<none>
+--- Status (porcelain=v1 -uall) ---
+ M INSTALLATION-INSTRUCTIONS.md
+ M itrack-server.py
+ M itrack.py
+ M itrack_core/__init__.py
+ M itrack_core/api.py
+ M itrack_core/cli.py
+ M itrack_core/discovery.py
+ M itrack_core/exporter.py
+ M itrack_core/models.py
+ M itrack_core/server_ctl.py
+ M itrack_core/storage.py
+ M itrack_core/ui.py
+ M scripts/build_release.py
+?? .syncpoint/artifacts/change-code-plan.md
+?? .syncpoint/artifacts/feature-spec.md
+?? .syncpoint/artifacts/implementation_plan.md
+?? .syncpoint/artifacts/locked-tests.json
+?? .syncpoint/artifacts/orchestrate.py
+?? .syncpoint/runtime-snapshot.txt
+?? itrack_core/analytics.py
+?? itrack_core/git_tracker.py
+?? itrack_core/mcp_server.py
+?? tests/ui_e2e/test_new_features_and_parity_e2e.py
+?? tests/unit_and_cli/test_checklists_views_git_stats_mcp_events.py
+?? tests/unit_and_cli/test_discovery_complete_onboarding.py
+?? tests/unit_and_cli/test_ready_claim_cycles_and_hierarchy.py
+--- Unstaged Diff Stat ---
+ INSTALLATION-INSTRUCTIONS.md |    8 +-
+ itrack-server.py             |   68 +-
+ itrack.py                    |   68 +-
+ itrack_core/__init__.py      |   37 +
+ itrack_core/api.py           |  409 ++++++++-
+ itrack_core/cli.py           |  817 ++++++++++++++++-
+ itrack_core/discovery.py     |  159 +++-
+ itrack_core/exporter.py      |   15 +
+ itrack_core/models.py        |  143 ++-
+ itrack_core/server_ctl.py    |   94 +-
+ itrack_core/storage.py       | 2051 +++++++++++++++++++++++++++++++++++++++++-
+ itrack_core/ui.py            | 1315 ++++++++++++++++++++++++++-
+ scripts/build_release.py     |  105 ++-
+ 13 files changed, 5164 insertions(+), 125 deletions(-)
+--- Staged Diff Stat ---
+
+## 3. SECRET & LARGE-FILE HAZARD SCAN
+No unstaged/untracked secret-named or >10MB files flagged.
+--- Ignored Local Config Files (paths only; contents NOT read) ---
+<none detected within depth 3>
+
+## 4. WORKSPACE RUNTIME & ENVIRONMENT MARKERS
+<none>
+
+## 5. USER PROCESSES REFERENCING WORKSPACE
+[   5012    4725 Ss+        42:45] cwd=/home/dastoor/Projects/itrack cmd=bash --rcfile /dev/fd/63 
+[   6471    5012 Sl         42:25] cwd=/home/dastoor/Projects/itrack cmd=/home/dastoor/Downloads/Antigravity/Antigravity-x64/antigravity 
+[   6518    6471 S          42:25] cwd=/home/dastoor/Projects/itrack cmd=/home/dastoor/Downloads/Antigravity/Antigravity-x64/antigravity --type=zygote --no-zygote-sandbox 
+[   6564    6518 Sl         42:25] cwd=/home/dastoor/Projects/itrack cmd=/home/dastoor/Downloads/Antigravity/Antigravity-x64/antigravity --type=gpu-process --ozone-platform=wayland --render-node-override=/dev/dri/renderD128 --enable-crash-reporter=0e444c53-c5a0-4b04-ad22-664603e0a017,no_chann
+[   6570    6471 Sl         42:25] cwd=/home/dastoor/Projects/itrack cmd=/home/dastoor/Downloads/Antigravity/Antigravity-x64/antigravity --type=utility --utility-sub-type=network.mojom.NetworkService --lang=en-GB --service-sandbox-type=none --render-node-override=/dev/dri/renderD128 --enable-
+[   6604    6471 Sl         42:24] cwd=/home/dastoor/Projects/itrack cmd=/home/dastoor/Downloads/Antigravity/Antigravity-x64/resources/bin/language_server --standalone --override_ide_name antigravity --subclient_type hub --override_ide_version 2.35.0 --override_user_agent_name antigravity --h
+[   6815    6604 Sl         42:20] cwd=/home/dastoor/Projects/itrack cmd=/usr/lib/jvm/java-21-openjdk-amd64/bin/java --enable-native-access=ALL-UNNAMED -classpath /home/dastoor/.maestro/lib/* maestro.cli.AppKt mcp 
+[   6836    6471 Sl         42:20] cwd=/home/dastoor/Projects/itrack cmd=/home/dastoor/Downloads/Antigravity/Antigravity-x64/antigravity --type=utility --utility-sub-type=audio.mojom.AudioService --lang=en-GB --service-sandbox-type=none --render-node-override=/dev/dri/renderD128 --enable-cras
+
+## 6. LISTENING NETWORK SOCKETS (CURRENT MACHINE)
+Netid State  Recv-Q Send-Q                         Local Address:Port  Peer Address:PortProcess                                     
+udp   UNCONN 0      0                             192.168.29.185:52219      0.0.0.0:*    users:(("language_server",pid=6604,fd=206))
+udp   UNCONN 0      0                                  127.0.0.1:44299      0.0.0.0:*    users:(("adb",pid=7084,fd=7))              
+udp   UNCONN 0      0                                    0.0.0.0:53521      0.0.0.0:*    users:(("language_server",pid=6604,fd=204))
+udp   UNCONN 0      0                                    0.0.0.0:21119      0.0.0.0:*    users:(("rustdesk",pid=3299,fd=34))        
+udp   UNCONN 0      0                                    0.0.0.0:5353       0.0.0.0:*    users:(("language_server",pid=6604,fd=191))
+udp   UNCONN 0      0                                    0.0.0.0:5353       0.0.0.0:*    users:(("adb",pid=7084,fd=16))             
+udp   UNCONN 0      0                                    0.0.0.0:5353       0.0.0.0:*                                               
+udp   UNCONN 0      0                                    0.0.0.0:47048      0.0.0.0:*    users:(("language_server",pid=6604,fd=216))
+udp   UNCONN 0      0                                    0.0.0.0:55272      0.0.0.0:*    users:(("rustdesk",pid=3299,fd=35))        
+udp   UNCONN 0      0                                    0.0.0.0:47954      0.0.0.0:*                                               
+udp   UNCONN 0      0                              192.168.122.1:53         0.0.0.0:*                                               
+udp   UNCONN 0      0                                 127.0.0.54:53         0.0.0.0:*                                               
+udp   UNCONN 0      0                              127.0.0.53%lo:53         0.0.0.0:*                                               
+udp   UNCONN 0      0                             0.0.0.0%virbr0:67         0.0.0.0:*                                               
+udp   UNCONN 0      0                                    0.0.0.0:41141      0.0.0.0:*    users:(("language_server",pid=6604,fd=217))
+udp   UNCONN 0      0                                    0.0.0.0:57794      0.0.0.0:*    users:(("language_server",pid=6604,fd=210))
+udp   UNCONN 0      0                                    0.0.0.0:58295      0.0.0.0:*    users:(("language_server",pid=6604,fd=215))
+udp   UNCONN 0      0                              192.168.122.1:50489      0.0.0.0:*    users:(("language_server",pid=6604,fd=212))
+udp   UNCONN 0      0                                          *:36157            *:*    users:(("java",pid=8444,fd=309))           
+udp   UNCONN 0      0                                       [::]:5353          [::]:*    users:(("language_server",pid=6604,fd=193))
+udp   UNCONN 0      0                                       [::]:5353          [::]:*                                               
+udp   UNCONN 0      0                                          *:5353             *:*    users:(("adb",pid=7084,fd=17))             
+udp   UNCONN 0      0                                          *:5353             *:*    users:(("adb",pid=7084,fd=18))             
+udp   UNCONN 0      0                                       [::]:38810         [::]:*                                               
+udp   UNCONN 0      0         [fe80::b722:dc73:2066:823c]%enp3s0:47287         [::]:*    users:(("language_server",pid=6604,fd=211))
+udp   UNCONN 0      0                                       [::]:57319         [::]:*    users:(("language_server",pid=6604,fd=219))
+udp   UNCONN 0      0      [2405:201:c:71a1:a640:a4c8:6726:7bd6]:57551         [::]:*    users:(("language_server",pid=6604,fd=208))
+udp   UNCONN 0      0      [2405:201:c:71a1:a2c6:da68:12a0:25f9]:49691         [::]:*    users:(("language_server",pid=6604,fd=209))
+udp   UNCONN 0      0         [fe80::b722:dc73:2066:823c]%enp3s0:546           [::]:*                                               
+udp   UNCONN 0      0                                       [::]:50216         [::]:*    users:(("language_server",pid=6604,fd=213))
+udp   UNCONN 0      0                                       [::]:43284         [::]:*    users:(("language_server",pid=6604,fd=220))
+udp   UNCONN 0      0                                       [::]:51492         [::]:*    users:(("language_server",pid=6604,fd=218))
+udp   UNCONN 0      0                                       [::]:43329         [::]:*    users:(("language_server",pid=6604,fd=205))
+tcp   LISTEN 0      4096                               127.0.0.1:43925      0.0.0.0:*    users:(("language_server",pid=6604,fd=140))
+tcp   LISTEN 0      511                                127.0.0.1:34471      0.0.0.0:*    users:(("antigravity",pid=6734,fd=59))     
+tcp   LISTEN 0      4096                               127.0.0.1:9277       0.0.0.0:*    users:(("warp-terminal",pid=4713,fd=79))   
+tcp   LISTEN 0      32                             192.168.122.1:53         0.0.0.0:*                                               
+tcp   LISTEN 0      4096                               127.0.0.1:631        0.0.0.0:*                                               
+tcp   LISTEN 0      4096                               127.0.0.1:40981      0.0.0.0:*    users:(("language_server",pid=6604,fd=18)) 
+
+## 7. MULTIPLEXERS, CONTAINERS & USER SYSTEMD SERVICES
+--- systemctl --user running services ---
+  dbus.service                                        loaded active running D-Bus User Message Bus
+  dconf.service                                       loaded active running User preferences database
+  evolution-addressbook-factory.service               loaded active running Evolution address book service
+  evolution-calendar-factory.service                  loaded active running Evolution calendar service
+  evolution-source-registry.service                   loaded active running Evolution source registry
+  filter-chain.service                                loaded active running PipeWire filter chain daemon
+  gcr-ssh-agent.service                               loaded active running GCR ssh-agent wrapper
+  gnome-keyring-daemon.service                        loaded active running GNOME Keyring daemon
+  gnome-remote-desktop.service                        loaded active running GNOME Remote Desktop
+  gnome-session-manager@zorin.service                 loaded active running GNOME Session Manager (session: zorin)
+  gnome-session-monitor.service                       loaded active running Monitor Session leader for GNOME Session
+  gvfs-afc-volume-monitor.service                     loaded active running Virtual filesystem service - Apple File Conduit monitor
+  gvfs-daemon.service                                 loaded active running Virtual filesystem service
+  gvfs-goa-volume-monitor.service                     loaded active running Virtual filesystem service - GNOME Online Accounts monitor
+  gvfs-gphoto2-volume-monitor.service                 loaded active running Virtual filesystem service - digital camera monitor
+  gvfs-metadata.service                               loaded active running Virtual filesystem metadata service
+  gvfs-mtp-volume-monitor.service                     loaded active running Virtual filesystem service - Media Transfer Protocol monitor
+  gvfs-udisks2-volume-monitor.service                 loaded active running Virtual filesystem service - disk device monitor
+  org.freedesktop.IBus.session.GNOME.service          loaded active running IBus Daemon for GNOME
+  org.gnome.SettingsDaemon.A11ySettings.service       loaded active running GNOME accessibility service
+  org.gnome.SettingsDaemon.Color.service              loaded active running GNOME color management service
+  org.gnome.SettingsDaemon.Datetime.service           loaded active running GNOME date & time service
+  org.gnome.SettingsDaemon.Housekeeping.service       loaded active running GNOME maintenance of expirable data service
+  org.gnome.SettingsDaemon.Keyboard.service           loaded active running GNOME keyboard configuration service
+  org.gnome.SettingsDaemon.MediaKeys.service          loaded active running GNOME keyboard shortcuts service
+  org.gnome.SettingsDaemon.Power.service              loaded active running GNOME power management service
+  org.gnome.SettingsDaemon.PrintNotifications.service loaded active running GNOME printer notifications service
+  org.gnome.SettingsDaemon.Rfkill.service             loaded active running GNOME RFKill support service
+  org.gnome.SettingsDaemon.ScreensaverProxy.service   loaded active running GNOME FreeDesktop screensaver service
+  org.gnome.SettingsDaemon.Sharing.service            loaded active running GNOME file sharing service

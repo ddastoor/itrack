@@ -64,9 +64,46 @@ SORT_FIELD_ALIASES: dict[str, str] = {
 VALID_SORT_ORDERS: tuple[str, ...] = ("asc", "desc")
 VALID_EXPORT_FORMATS: tuple[str, ...] = ("json", "csv", "markdown")
 VALID_ATTACHMENT_SCOPES: tuple[str, ...] = ("issue", "comment")
+VALID_VIEW_MODES: tuple[str, ...] = ("table", "board")
+VALID_BOARD_GROUP_BY: tuple[str, ...] = ("priority", "milestone", "assignee")
+VALID_COMMIT_LINK_KINDS: tuple[str, ...] = ("refs", "fixes", "closes")
+VALID_EVENT_TYPES: tuple[str, ...] = (
+    "issue_created",
+    "issue_updated",
+    "issue_closed",
+    "issue_reopened",
+    "issue_claimed",
+    "issue_cloned",
+    "issue_archived",
+    "issue_restored",
+    "issue_deleted",
+    "comment_added",
+    "comment_updated",
+    "comment_deleted",
+    "relationship_added",
+    "relationship_removed",
+    "checklist_added",
+    "checklist_updated",
+    "checklist_deleted",
+    "subissue_created",
+    "commit_linked",
+    "commit_unlinked",
+    "git_synced",
+    "view_created",
+    "view_deleted",
+    "attachment_added",
+    "attachment_removed",
+    "label_created",
+    "label_renamed",
+    "label_deleted",
+    "bulk_updated",
+    "bulk_deleted",
+    "imported",
+)
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 
 class ITrackError(Exception):
@@ -353,34 +390,70 @@ def sanitize_attachment_filename(raw: str | None) -> str:
     return cleaned
 
 
+def validate_view_name(raw: str | None) -> str:
+    """Validate a saved view preset name (single-line, non-empty, <= 100 chars)."""
+    if raw is None or not isinstance(raw, str):
+        raise ValidationError("View name is required and must be a single-line string.")
+    if "\n" in raw or "\r" in raw:
+        raise ValidationError("View name must be single-line (newlines are not allowed).")
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValidationError("View name cannot be empty or whitespace-only.")
+    if len(cleaned) > 100:
+        raise ValidationError("View name cannot exceed 100 characters.")
+    return cleaned
+
+
+def validate_checklist_text(raw: str | None) -> str:
+    """Validate checklist item title (single-line, non-empty)."""
+    if raw is None or not isinstance(raw, str):
+        raise ValidationError("Checklist item text is required and must be a single-line string.")
+    if "\n" in raw or "\r" in raw:
+        raise ValidationError("Checklist item text must be single-line (newlines are not allowed).")
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValidationError("Checklist item text cannot be empty or whitespace-only.")
+    return cleaned
+
+
+def validate_git_sha(raw: str | None) -> str:
+    """Validate and normalize a hexadecimal git commit SHA (7 to 64 hex chars)."""
+    if raw is None or not isinstance(raw, str):
+        raise ValidationError("Commit SHA is required and must be a hexadecimal string.")
+    cleaned = raw.strip()
+    if not _GIT_SHA_RE.match(cleaned):
+        raise ValidationError(f"Invalid git commit SHA '{raw}': expected 7 to 64 hexadecimal characters.")
+    return cleaned.lower()
+
+
 FEATURES_CATALOG: list[dict[str, str]] = [
     {
         "slug": "issue-creation",
         "title": "Auto-Numbered Issue Creation & Mandatory Validation",
-        "description": "Creates sequential #1, #2, ... issues with mandatory one-line summary, mandatory rich-text description, status, priority, type (bug|feature|task|improvement|todo), labels, assignee, reporter, milestone, due date, and initial links.",
-        "ui_location": "Top bar -> + New Issue / + Todo button (create-issue-modal)",
-        "cli_command": "itrack.py create --summary <TEXT> --description <HTML_OR_MD> [--priority ...] [--type ...] | itrack.py todo add ...",
+        "description": "Creates sequential #1, #2, ... issues and sub-issues with mandatory one-line summary, mandatory rich-text description, status, priority, type (bug|feature|task|improvement|todo), labels, assignee, reporter, milestone, due date, parent link, checklist items, and initial links.",
+        "ui_location": "Top bar -> + New Issue / + Todo button (create-issue-modal) & Issue Detail -> Sub-issues",
+        "cli_command": "itrack.py create --summary <TEXT> --description <HTML_OR_MD> [--parent N] [--checklist TEXT] | itrack.py todo add ... | itrack.py subissue add <PARENT> ...",
     },
     {
         "slug": "paginated-listing",
-        "title": "Paginated Issue Listing",
-        "description": "Lists issues with configurable page size, first/prev/next/last page navigation, total count, and total pages, always showing #number and summary plus metadata.",
-        "ui_location": "Issues list table & pagination bar",
-        "cli_command": "itrack.py list [--page N] [--per-page N] [--json]",
+        "title": "Paginated Listing, Ready Queue & Kanban Board",
+        "description": "Lists issues in paginated Table or interactive Kanban Board views (columns & priority/milestone/assignee swimlanes), Saved Views presets, and dependency-aware Ready Queue prioritized by priority + downstream fan-out.",
+        "ui_location": "Issues list table, Saved Views bar, Board tab (nav-board) & Stats tab (nav-stats)",
+        "cli_command": "itrack.py list [--ready] [--parent N] [--page N] [--per-page N] | itrack.py next | itrack.py board [--group-by ...] | itrack.py view list|create|run",
     },
     {
         "slug": "multi-field-filtering",
-        "title": "Multi-Field Filtering",
-        "description": "Filters issues by status, priority, issue type (including todo), labels, assignee, reporter, milestone, created/updated date ranges, and archived state.",
-        "ui_location": "Filter bar above issue list",
-        "cli_command": "itrack.py list|find [--status ...] [--priority ...] [--type ...] [--label ...] [--assignee ...] | itrack.py todo list",
+        "title": "Multi-Field Filtering, Saved Views & Milestones",
+        "description": "Filters issues by ready_only, parent_number, status, priority, issue type (including todo), labels, assignee, reporter, milestone, created/updated date ranges, and archived state, plus milestone rollups and reusable Saved Views.",
+        "ui_location": "Filter bar, Saved Views bar/modal & Stats milestone rollups",
+        "cli_command": "itrack.py list|find [--ready] [--parent N] [--status ...] [--priority ...] [--type ...] [--label ...] | itrack.py todo list | itrack.py milestone list | itrack.py view run <NAME>",
     },
     {
         "slug": "full-text-search",
         "title": "Full-Text Search",
         "description": "Searches across issue number, summary, rich-text description text, image alt text, attachment filenames, and comments while preserving pagination.",
-        "ui_location": "Search bar at top of Issues list",
-        "cli_command": "itrack.py search <QUERY> [--page N] [--per-page N]",
+        "ui_location": "Search bar at top of Issues list & Cmd/Ctrl+K Command Palette",
+        "cli_command": "itrack.py search <QUERY> [--ready] [--page N] [--per-page N]",
     },
     {
         "slug": "multi-field-sorting",
@@ -391,24 +464,24 @@ FEATURES_CATALOG: list[dict[str, str]] = [
     },
     {
         "slug": "issue-detail-and-lookup",
-        "title": "Issue Selection, Direct Lookup & Detail View",
-        "description": "Opens any issue by #number showing full rich-text description, metadata, linked issues, chronological comments, [SYNC-POINT] handoff context, and activity audit log with explicit not-found errors.",
-        "ui_location": "Click any issue row or use Jump to #N in header",
-        "cli_command": "itrack.py show <ISSUE_NUMBER> [--json] | itrack.py context <ISSUE_NUMBER> [--json]",
+        "title": "Issue Selection, Lookup, Sub-Issues & Context",
+        "description": "Opens any issue by #number showing full rich-text description, metadata, parent/sub-issue rollups, acceptance checklists, linked commits, SVG dependency graph, chronological comments, [SYNC-POINT] handoff context, and activity audit log with explicit not-found errors.",
+        "ui_location": "Click any issue row, Jump to #N in header, or navigate via #/issues/<N>",
+        "cli_command": "itrack.py show <ISSUE_NUMBER> [--json] | itrack.py context <ISSUE_NUMBER> [--json] | itrack.py subissue list <N> | itrack.py graph <N>",
     },
     {
         "slug": "edit-and-workflow",
-        "title": "Issue Editing & Workflow Transitions",
-        "description": "Edits summary, rich-text description, metadata, issue type, and labels with validation; transitions status including dedicated close and reopen actions.",
-        "ui_location": "Issue Detail view -> Edit / Status / Type / Close / Reopen controls",
-        "cli_command": "itrack.py edit <N> ... | itrack.py status <N> <STATUS> | itrack.py type <N> <TYPE> | itrack.py close <N> | itrack.py reopen <N>",
+        "title": "Issue Editing, Atomic Claiming, Checklists & Workflow Transitions",
+        "description": "Edits summary, rich-text description, metadata, issue type, parent_number, and labels with validation; atomically claims ready tickets (`claim` / `claim --next`), tracks acceptance checklists (`checklist` / `check`), and transitions status including close and reopen.",
+        "ui_location": "Issue Detail view -> Claim / Edit / Status / Type / Close / Reopen / Checklists controls",
+        "cli_command": "itrack.py edit <N> ... | itrack.py claim [<N>|--next] | itrack.py status <N> <STATUS> | itrack.py type <N> <TYPE> | itrack.py checklist ... | itrack.py check <N> <ID> | itrack.py close|reopen <N>",
     },
     {
         "slug": "relationships",
-        "title": "Issue Relationships",
-        "description": "Links and unlinks issues using blocks, blocked_by, relates_to, and duplicates with bidirectional visibility and conflict detection.",
-        "ui_location": "Issue Detail view -> Relationships section",
-        "cli_command": "itrack.py link add <N> <REL_TYPE> <TARGET> | remove | list",
+        "title": "Cycle-Safe Relationships & Dependency DAG",
+        "description": "Links and unlinks issues using blocks, blocked_by, relates_to, and duplicates with bidirectional visibility, blocking cycle detection, and interactive inline SVG Dependency DAG visualization.",
+        "ui_location": "Issue Detail view -> Relationships & Dependency Graph SVG sections",
+        "cli_command": "itrack.py link add <N> <REL_TYPE> <TARGET> | remove | list | itrack.py graph <N>",
     },
     {
         "slug": "labels-management",
@@ -447,29 +520,29 @@ FEATURES_CATALOG: list[dict[str, str]] = [
     },
     {
         "slug": "activity-audit-log",
-        "title": "Per-Issue Activity Audit Trail",
-        "description": "Automatically records and displays creation, field edits, workflow changes, relationships, and comment lifecycle events.",
-        "ui_location": "Issue Detail view -> Activity History section",
-        "cli_command": "itrack.py history <ISSUE_NUMBER> [--json]",
+        "title": "Per-Issue Activity Audit, Git Commits, Stats & Live SSE Events",
+        "description": "Automatically records activity audit history, links Git commits (Refs/Fixes/Closes #N) with post-commit hook sync, computes lead/cycle-time & actor throughput analytics, and streams workspace events via SSE.",
+        "ui_location": "Issue Detail -> Activity History & Git Commits, Header Live Sync badge, Stats tab (nav-stats)",
+        "cli_command": "itrack.py history <N> | git-sync | git-hook install|status|remove | commit list|link|unlink | events | stats",
     },
     {
         "slug": "export-and-import",
         "title": "Export (JSON/CSV/Markdown) & JSON Import",
-        "description": "Exports all, filtered, or single issues (including portable embedded image assets) to JSON, CSV, or Markdown and imports JSON payloads.",
+        "description": "Exports all, filtered, or single issues (including portable embedded image assets, parent hierarchy, claims, checklists, commits, and saved views) to JSON, CSV, or Markdown and imports JSON payloads.",
         "ui_location": "Top bar -> Export / Import button (export-import-panel)",
         "cli_command": "itrack.py export --format json|csv|markdown | itrack.py import <PATH>",
     },
     {
         "slug": "features-discovery",
-        "title": "Supported Features & Help Discovery",
-        "description": "Lists every supported capability with UI location and matching CLI command alongside issue listing.",
-        "ui_location": "Top bar -> Features / Help button (features-view)",
-        "cli_command": "itrack.py features [--json] | itrack.py help",
+        "title": "Supported Features, Help Discovery & Built-In MCP Server",
+        "description": "Lists every supported capability with UI location and matching CLI command, plus exposes the zero-dependency stdio MCP JSON-RPC 2.0 server and tool manifest.",
+        "ui_location": "Top bar -> Features / Help button (features-view & MCP tools panel)",
+        "cli_command": "itrack.py features [--json] | itrack.py help | itrack.py mcp [--manifest]",
     },
     {
         "slug": "background-server-management",
         "title": "Background Server Lifecycle Management",
-        "description": "Starts, inspects, restarts, and stops the local iTrack HTTP & Web UI server as a detached background daemon with readiness health checks, PID/metadata tracking, and log redirection.",
+        "description": "Starts, inspects, restarts, and stops the local iTrack HTTP & Web UI server as a detached background daemon across Linux, macOS, and Windows with readiness health checks, PID/metadata tracking, and log redirection.",
         "ui_location": "Served locally at http://<host>:<port>/ (managed via CLI)",
         "cli_command": "itrack.py server start|stop|status|restart | itrack.py start|stop | itrack.py ui --background",
     },
