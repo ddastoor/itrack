@@ -7,7 +7,10 @@ import re
 from html.parser import HTMLParser
 from typing import Any
 
-from markdown_it import MarkdownIt
+try:
+    from markdown_it import MarkdownIt
+except ModuleNotFoundError:  # pragma: no cover - stdlib fallback for drop-in CLI bundle
+    MarkdownIt = None  # type: ignore[assignment]
 
 from itrack_core.models import ValidationError
 
@@ -67,7 +70,11 @@ _SAFE_CLASS_RE = re.compile(r"^[A-Za-z0-9 _-]+$")
 _ASSET_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _HTML_HINT_RE = re.compile(r"<\s*/?\s*[a-zA-Z][a-zA-Z0-9-]*\b[^>]*>")
 
-_MD_ENGINE = MarkdownIt("commonmark", {"html": True, "breaks": True}).enable("strikethrough").disable("code")
+_MD_ENGINE = (
+    MarkdownIt("commonmark", {"html": True, "breaks": True}).enable("strikethrough").disable("code")
+    if MarkdownIt is not None
+    else None
+)
 
 
 def _is_safe_link_href(raw_href: str) -> str | None:
@@ -219,13 +226,113 @@ def _looks_like_full_html(raw: str) -> bool:
     return False
 
 
+def _render_inline_markdown_fallback(text: str) -> str:
+    """Convert inline Markdown spans (`code`, images, links, **bold**, *italic*, ~~strike~~)."""
+    placeholders: list[str] = []
+
+    def _stash(fragment: str) -> str:
+        token = f"\x00MD{len(placeholders)}\x00"
+        placeholders.append(fragment)
+        return token
+
+    out = re.sub(
+        r"`([^`\n]+)`",
+        lambda m: _stash(f"<code>{html.escape(m.group(1), quote=False)}</code>"),
+        text,
+    )
+    out = re.sub(
+        r"!\[([^\]]*)\]\(([^)\s]+)\)",
+        lambda m: _stash(
+            f'<img src="{html.escape(m.group(2), quote=True)}" alt="{html.escape(m.group(1), quote=True)}" />'
+        ),
+        out,
+    )
+    out = re.sub(
+        r"\[([^\]]+)\]\(([^)\s]+)\)",
+        lambda m: _stash(f'<a href="{html.escape(m.group(2), quote=True)}">{html.escape(m.group(1), quote=False)}</a>'),
+        out,
+    )
+    out = re.sub(r"\*\*([^\n*]+?)\*\*", r"<strong>\1</strong>", out)
+    out = re.sub(r"~~([^\n~]+?)~~", r"<s>\1</s>", out)
+    out = re.sub(r"(?<!\*)\*([^\n*]+?)\*(?!\*)", r"<em>\1</em>", out)
+    for idx, fragment in enumerate(placeholders):
+        out = out.replace(f"\x00MD{idx}\x00", fragment)
+    return out
+
+
+def _fallback_markdown_to_html(raw: str) -> str:
+    """Stdlib-only Markdown fallback used when markdown-it-py is not installed."""
+    lines = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    blocks: list[str] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped:
+            i += 1
+            continue
+        if stripped.startswith("```"):
+            code_lines: list[str] = []
+            i += 1
+            while i < n and not lines[i].strip().startswith("```"):
+                code_lines.append(lines[i])
+                i += 1
+            if i < n:
+                i += 1
+            blocks.append(f"<pre><code>{html.escape(chr(10).join(code_lines), quote=False)}</code></pre>")
+            continue
+        h_match = re.match(r"^(#{1,6})\s+(.+)$", stripped)
+        if h_match:
+            lvl = len(h_match.group(1))
+            blocks.append(f"<h{lvl}>{_render_inline_markdown_fallback(h_match.group(2).strip())}</h{lvl}>")
+            i += 1
+            continue
+        if stripped.startswith(">"):
+            quote_lines: list[str] = []
+            while i < n and lines[i].strip().startswith(">"):
+                quote_lines.append(re.sub(r"^>\s?", "", lines[i].strip()))
+                i += 1
+            blocks.append(f"<blockquote><p>{'<br />'.join(_render_inline_markdown_fallback(q) for q in quote_lines)}</p></blockquote>")
+            continue
+        if re.match(r"^[-*]\s+", stripped):
+            items: list[str] = []
+            while i < n and re.match(r"^[-*]\s+", lines[i].strip()):
+                items.append(f"<li>{_render_inline_markdown_fallback(re.sub(r'^[-*]\s+', '', lines[i].strip()))}</li>")
+                i += 1
+            blocks.append(f"<ul>{''.join(items)}</ul>")
+            continue
+        if re.match(r"^\d+\.\s+", stripped):
+            items = []
+            while i < n and re.match(r"^\d+\.\s+", lines[i].strip()):
+                items.append(f"<li>{_render_inline_markdown_fallback(re.sub(r'^\d+\.\s+', '', lines[i].strip()))}</li>")
+                i += 1
+            blocks.append(f"<ol>{''.join(items)}</ol>")
+            continue
+        para_lines: list[str] = []
+        while (
+            i < n
+            and lines[i].strip()
+            and not lines[i].strip().startswith(("```", ">", "#"))
+            and not re.match(r"^[-*]\s+", lines[i].strip())
+            and not re.match(r"^\d+\.\s+", lines[i].strip())
+        ):
+            para_lines.append(_render_inline_markdown_fallback(lines[i]))
+            i += 1
+        blocks.append(f"<p>{'<br />'.join(para_lines)}</p>")
+    return "\n".join(blocks)
+
+
 def markdown_or_html_to_safe_html(raw: str) -> str:
     """Convert Markdown (with inline HTML support) or HTML to canonical sanitized HTML."""
     if not raw or not isinstance(raw, str):
         return ""
     if _looks_like_full_html(raw):
         return sanitize_rich_html(raw)
-    rendered = _MD_ENGINE.render(raw)
+    if _MD_ENGINE is not None:
+        rendered = _MD_ENGINE.render(raw)
+    else:
+        rendered = _fallback_markdown_to_html(raw)
     return sanitize_rich_html(rendered)
 
 

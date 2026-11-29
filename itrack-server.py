@@ -6,9 +6,6 @@ from __future__ import annotations
 import argparse
 import sys
 
-import uvicorn
-
-from itrack_core.api import create_app
 from itrack_core.models import ITrackError, VERSION
 from itrack_core.storage import resolve_data_dir
 
@@ -32,6 +29,15 @@ def build_server_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_server_parser()
     args = parser.parse_args(argv)
+    try:
+        import uvicorn
+
+        from itrack_core.api import create_app
+    except ModuleNotFoundError:
+        sys.stderr.write(
+            "Error: Web UI server dependencies are not installed. Run: pip install -r itrack-requirements.txt\n"
+        )
+        return 1
     data_dir = resolve_data_dir(args.data_dir)
     try:
         app = create_app(data_dir)

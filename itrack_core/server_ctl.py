@@ -17,8 +17,13 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+import urllib.error
+import urllib.request
 
-import httpx
+try:
+    import httpx
+except ModuleNotFoundError:  # pragma: no cover - stdlib fallback for drop-in CLI bundle
+    httpx = None  # type: ignore[assignment]
 
 from itrack_core.models import ConflictError, ServerError, ValidationError, utc_now_iso
 from itrack_core.storage import DEFAULT_REPO_ROOT, ensure_itrack_directory, resolve_data_dir
@@ -265,11 +270,18 @@ def _check_health(
     expected_pid: int | None = None,
 ) -> bool:
     try:
-        with httpx.Client(trust_env=False, timeout=timeout) as client:
-            resp = client.get(f"{url}/api/health")
-        if resp.status_code != 200:
-            return False
-        payload = resp.json()
+        if httpx is not None:
+            with httpx.Client(trust_env=False, timeout=timeout) as client:
+                resp = client.get(f"{url}/api/health")
+            if resp.status_code != 200:
+                return False
+            payload = resp.json()
+        else:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(f"{url}/api/health", timeout=timeout) as resp:
+                if getattr(resp, "status", 200) != 200:
+                    return False
+                payload = json.loads(resp.read().decode("utf-8"))
         if not isinstance(payload, dict) or payload.get("status") != "ok":
             return False
         if expected_data_dir is not None and "data_dir" in payload:

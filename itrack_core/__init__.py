@@ -56,7 +56,14 @@ from itrack_core.discovery import (
     render_self_learn_prompt,
 )
 from itrack_core.exporter import export_issues, import_issues_json
-from itrack_core.api import create_app
+try:
+    from itrack_core.api import create_app
+except ModuleNotFoundError:  # pragma: no cover - allow headless stdlib CLI without Web UI deps
+    def create_app(data_dir=None):  # type: ignore[misc]
+        raise ServerError(
+            "Web UI server dependencies are not installed. Run: pip install -r itrack-requirements.txt",
+            code="missing_server_dependencies",
+        )
 from itrack_core.cli import build_parser, run_cli
 from itrack_core.server_ctl import (
     ServerPaths,

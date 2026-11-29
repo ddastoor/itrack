@@ -11,9 +11,6 @@ import webbrowser
 from pathlib import Path
 from typing import Any, NoReturn, Sequence
 
-import uvicorn
-
-from itrack_core.api import create_app
 from itrack_core.discovery import (
     TOP_LEVEL_HELP_TEXT,
     ZERO_ARG_TEXT,
@@ -26,6 +23,7 @@ from itrack_core.exporter import export_issues, import_issues_json
 from itrack_core.models import (
     FEATURES_CATALOG,
     ITrackError,
+    ServerError,
     VERSION,
     ValidationError,
     normalize_label_list,
@@ -711,6 +709,15 @@ def _print_server_result_human(res: dict[str, Any], action: str) -> None:
 
 
 def _run_foreground_server(data_dir_arg: str | None, host: str, port: int, open_browser: bool) -> int:
+    try:
+        import uvicorn
+
+        from itrack_core.api import create_app
+    except ModuleNotFoundError as exc:
+        raise ServerError(
+            "Web UI server dependencies are not installed. Run: pip install -r itrack-requirements.txt",
+            code="missing_server_dependencies",
+        ) from exc
     eff_host = _validate_host(host)
     eff_port = _validate_port(port)
     resolved = resolve_data_dir(data_dir_arg)
