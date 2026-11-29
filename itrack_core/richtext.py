@@ -65,7 +65,7 @@ _BLOCK_TAGS: frozenset[str] = frozenset(
 )
 _CTRL_WS_RE = re.compile(r"[\x00-\x20]+")
 _CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]+")
-_ASSET_PATH_RE = re.compile(r"^/api/assets/[A-Za-z0-9._-]+$")
+_ASSET_PATH_RE = re.compile(r"^/api/assets/([A-Za-z0-9._-]+)$")
 _DATA_IMG_RE = re.compile(
     r"^data:image/(?:png|jpeg|jpg|gif|webp|bmp|svg\+xml);base64,[A-Za-z0-9+/=\s]+$",
     re.IGNORECASE,
@@ -348,7 +348,8 @@ def _fallback_markdown_to_html(raw: str) -> str:
         while (
             i < n
             and lines[i].strip()
-            and not lines[i].strip().startswith(("```", ">", "#"))
+            and not lines[i].strip().startswith(("```", ">"))
+            and not re.match(r"^#{1,6}\s+.+$", lines[i].strip())
             and not re.match(r"^[-*]\s+", lines[i].strip())
             and not re.match(r"^\d+\.\s+", lines[i].strip())
         ):
@@ -388,15 +389,16 @@ class _TextAndImageExtractor(HTMLParser):
         elif tag_l == "img":
             src = attr_map.get("src", "").strip()
             alt = attr_map.get("alt", "")
-            asset_id = attr_map.get("data-asset-id", "").strip() or None
-            m_asset = re.search(r"/api/assets/([A-Za-z0-9._-]+)$", src)
+            m_asset = _ASSET_PATH_RE.match(src)
             if m_asset:
                 kind = "asset"
-                asset_id = m_asset.group(1)
+                asset_id: str | None = m_asset.group(1)
             elif src.lower().startswith("data:image/"):
                 kind = "data_uri"
+                asset_id = None
             else:
                 kind = "url"
+                asset_id = None
             self.images.append(
                 {
                     "src": src,
@@ -463,6 +465,7 @@ class _CliRichRenderer(HTMLParser):
         self._link_href: str | None = None
         self._in_blockquote = False
         self._blockquote_started = False
+        self._bq_after_br = False
 
     def _ensure_blank_line(self) -> None:
         joined = "".join(self.out)
@@ -499,6 +502,7 @@ class _CliRichRenderer(HTMLParser):
             if self._in_blockquote:
                 self.out.append("\n> ")
                 self._blockquote_started = True
+                self._bq_after_br = True
             else:
                 self.out.append("\n")
         elif tag_l == "hr":
@@ -523,6 +527,7 @@ class _CliRichRenderer(HTMLParser):
             self._ensure_blank_line()
             self._in_blockquote = True
             self._blockquote_started = False
+            self._bq_after_br = False
             self.out.append("> ")
         elif tag_l == "ul":
             self._ensure_newline()
@@ -580,6 +585,7 @@ class _CliRichRenderer(HTMLParser):
         elif tag_l == "blockquote":
             self._in_blockquote = False
             self._blockquote_started = False
+            self._bq_after_br = False
             self._ensure_blank_line()
         elif tag_l in ("ul", "ol"):
             if self._list_stack:
@@ -596,6 +602,11 @@ class _CliRichRenderer(HTMLParser):
         if self._in_pre:
             self.out.append(data)
         elif self._in_blockquote:
+            if not data.strip() and "\n" in data:
+                return
+            if self._bq_after_br and data.startswith("\n"):
+                data = data[1:]
+            self._bq_after_br = False
             if data:
                 self._blockquote_started = True
             self.out.append(data.replace("\n", "\n> "))

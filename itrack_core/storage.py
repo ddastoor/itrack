@@ -1188,10 +1188,12 @@ class IssueStore:
         size_bytes = len(content)
         now = utc_now_iso()
         dest = self._assets_dir / asset_id
-        dest.write_bytes(content)
+        written = False
         with self._lock:
             cur = self._begin_immediate()
             try:
+                dest.write_bytes(content)
+                written = True
                 cur.execute(
                     """
                     INSERT INTO assets (asset_id, original_filename, mime_type, size_bytes, sha256, alt, created_at)
@@ -1202,8 +1204,11 @@ class IssueStore:
                 cur.execute("COMMIT;")
             except Exception:
                 cur.execute("ROLLBACK;")
-                if dest.exists():
-                    dest.unlink()
+                if written and dest.exists():
+                    try:
+                        dest.unlink()
+                    except OSError:
+                        pass
                 raise
         return {
             "asset_id": asset_id,
@@ -1729,9 +1734,7 @@ class IssueStore:
                 for w in words:
                     like_pat = f"%{_escape_like(w)}%"
                     w_clean_num = w[1:] if w.startswith("#") else w
-                    is_pure_word = bool(re.fullmatch(r"\w+", w)) or (
-                        w.startswith("#") and w_clean_num.isascii() and w_clean_num.isdigit()
-                    )
+                    is_pure_word = bool(re.fullmatch(r"[^\W_]+", w))
                     att_clause = (
                         "EXISTS (SELECT 1 FROM issue_attachments ia WHERE ia.issue_number = i.number "
                         "AND (ia.filename LIKE ? ESCAPE '\\' OR ia.description LIKE ? ESCAPE '\\')) OR "

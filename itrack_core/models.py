@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-VERSION: str = "1.1.2"
+VERSION: str = "1.1.3"
 MAX_SQLITE_INT: int = (1 << 63) - 1
 
 VALID_STATUSES: tuple[str, ...] = ("open", "in_progress", "blocked", "resolved", "closed")
@@ -199,12 +199,12 @@ def normalize_timestamp_utc(raw: Any, field_name: str = "timestamp", default: st
     iso_candidate = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
     try:
         parsed = dt.datetime.fromisoformat(iso_candidate)
-    except ValueError as exc:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        else:
+            parsed = parsed.astimezone(dt.timezone.utc)
+    except (ValueError, OverflowError) as exc:
         raise ValidationError(f"Invalid {field_name} '{raw}': expected ISO-8601 timestamp.") from exc
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=dt.timezone.utc)
-    else:
-        parsed = parsed.astimezone(dt.timezone.utc)
     return parsed.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
@@ -226,12 +226,12 @@ def normalize_filter_bound(raw: str | None, *, is_upper: bool, field_name: str) 
     iso_candidate = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
     try:
         parsed = dt.datetime.fromisoformat(iso_candidate)
-    except ValueError as exc:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        else:
+            parsed = parsed.astimezone(dt.timezone.utc)
+    except (ValueError, OverflowError) as exc:
         raise ValidationError(f"Invalid {field_name} '{raw}': expected YYYY-MM-DD or ISO-8601 timestamp.") from exc
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=dt.timezone.utc)
-    else:
-        parsed = parsed.astimezone(dt.timezone.utc)
     return parsed.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 

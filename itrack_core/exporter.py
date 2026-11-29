@@ -21,7 +21,7 @@ from itrack_core.models import (
 from itrack_core.richtext import render_rich_html_for_cli
 from itrack_core.storage import IssueStore, _detect_attachment_mime
 
-_ASSET_URL_RE = re.compile(r"/api/assets/([A-Za-z0-9._-]+)")
+_ASSET_URL_RE = re.compile(r"(?<![A-Za-z0-9._:/-])/api/assets/([A-Za-z0-9._-]+)")
 _DATA_ASSET_ATTR_RE = re.compile(r"""data-asset-id=(['"])([A-Za-z0-9._-]+)\1""")
 
 

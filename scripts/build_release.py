@@ -346,7 +346,11 @@ A self-contained, drop-in issue tracker designed for **both AI agents and humans
    ```
 
 ### What's New in v{version}
-- **AI Agent Status Lifecycle Protocol (`--self-learn` & Bootstrap Guide):**
+- **Round 2 Deep Bug-Hunt Hardening Fixes:**
+  - Fixed pure-stdlib fallback Markdown parser infinite loop on non-heading `#` tokens (`#1`, `#tag`, `##`), spurious blank `>` lines in CLI rendering of CommonMark blockquotes, and external `/api/assets/<id>` URL / untrusted `data-asset-id` misattribution across `richtext.py` and `exporter.py`.
+  - Fixed `OverflowError` -> `ValidationError` on extreme timezone offsets in timestamp validators (`models.py`), `save_asset` lock/transaction asset write cleanup and underscore/`#N` search precision (`storage.py`), status-only `PATCH` comments, pre-mutation `actor`/`author` validation, and explicit `null` bulk enum guards (`api.py`).
+  - Rejected explicit empty `--data-dir ""` in `itrack-server.py`, deduplicated `--remove-attachment` IDs, fixed whitespace `--author` fallback and case-insensitive `export --format JSON --json` wrapping (`cli.py`), and fixed open edit-form sync on reloads, incremental attachment removal retry state, comment-delete upload cleanup, create-cancel staged attachment reset, and import file-read race (`ui.py`).
+- **AI Agent Status Lifecycle Protocol (`--self-learn` & Bootstrap Guide, since v1.1.2):**
   - Updated `itrack.py --self-learn`, `--self-learn --json` (`status_lifecycle_first` & `change_first_check_existing` rules), and `INSTALLATION-INSTRUCTIONS.md` so AI agents update the issue tracker status lifecycle first on every new or continuing change (`open` upon initial issue creation -> `in_progress` immediately on starting/resuming work -> continuous progress comments and ticket lifecycle transitions across `open`, `in_progress`, `blocked`, `resolved`, and `closed`).
 - **Reliability & Bug-Hunt Hardening Sweep (since v1.1.1):**
   - Fixed multi-version `.egg` loading order in `itrack.py` and `itrack-server.py` (parsed semver + matching Python minor tag precedence).

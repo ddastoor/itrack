@@ -26,7 +26,7 @@ if not (_APP_DIR / "itrack_core" / "__init__.py").is_file():
             sys.path.insert(0, str(_egg))
 
 try:
-    from itrack_core.models import ITrackError, VERSION
+    from itrack_core.models import ITrackError, VERSION, ValidationError
     from itrack_core.server_ctl import _validate_host, _validate_port
     from itrack_core.storage import resolve_data_dir
 except ImportError as _exc:
@@ -67,6 +67,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
     try:
+        if args.data_dir is not None and not str(args.data_dir).strip():
+            raise ValidationError("--data-dir cannot be empty or whitespace-only.")
         eff_host = _validate_host(args.host)
         eff_port = _validate_port(args.port)
         data_dir = resolve_data_dir(args.data_dir)

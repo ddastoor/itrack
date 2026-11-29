@@ -26,6 +26,7 @@ from itrack_core.models import (
     NotFoundError,
     SYNC_POINT_MARKER,
     ServerError,
+    VALID_EXPORT_FORMATS,
     VALID_ISSUE_TYPES,
     VALID_STATUSES,
     VERSION,
@@ -52,6 +53,16 @@ from itrack_core.server_ctl import (
     stop_server,
 )
 from itrack_core.storage import IssueStore, init_workspace, resolve_data_dir
+
+
+def _parse_unique_attachment_ids(raw_ids: Sequence[str] | None) -> list[int]:
+    """Parse attachment IDs preserving first-seen order without duplicates."""
+    return list(dict.fromkeys(parse_positive_int(x, "attachment_id") for x in (raw_ids or [])))
+
+
+def _resolve_comment_actor(raw_author: str | None, fallback_actor: str | None) -> str | None:
+    """Use non-blank --author override when provided, otherwise fall back to resolved actor."""
+    return (raw_author.strip() if isinstance(raw_author, str) else "") or fallback_actor
 
 
 class _ITrackArgumentParser(argparse.ArgumentParser):
@@ -1345,7 +1356,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     args.description, args.description_file, args.description_stdin, "description"
                 )
                 preloaded_atts = _validate_readable_files(args.attach, label="Attachment")
-                rem_att_ids = [parse_positive_int(x, "attachment_id") for x in (args.remove_attachment or [])]
+                rem_att_ids = _parse_unique_attachment_ids(args.remove_attachment)
                 existing = store.get_issue(args.issue_number)
                 for att_id in rem_att_ids:
                     store.get_attachment(args.issue_number, att_id)
@@ -1620,7 +1631,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 preloaded_atts = _validate_readable_files(args.attach, label="Attachment")
                 store.get_issue(args.issue_number)
                 uploaded_assets = []
-                eff_actor = args.author or actor
+                eff_actor = _resolve_comment_actor(args.author, actor)
                 try:
                     imgs_html = _build_embedded_images_html(
                         store, args.image, args.image_url, args.image_alt, uploaded_asset_ids=uploaded_assets
@@ -1697,10 +1708,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 is_append = handler == "comment_append" or bool(getattr(args, "append", False))
                 raw_body = _read_text_source(args.body, args.body_file, args.stdin, "comment body")
                 preloaded_atts = _validate_readable_files(args.attach, label="Attachment")
-                rem_att_ids = [
-                    parse_positive_int(x, "attachment_id")
-                    for x in (getattr(args, "remove_attachment", None) or [])
-                ]
+                rem_att_ids = _parse_unique_attachment_ids(getattr(args, "remove_attachment", None))
                 has_media_inputs = bool(args.image or args.image_url or preloaded_atts)
                 has_any_change = bool(
                     raw_body is not None
@@ -1725,7 +1733,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                             f"Attachment #{att_id} not found on comment #{existing_cmt['id']} of issue #{existing_cmt['issue_number']}."
                         )
                 uploaded_assets = []
-                eff_actor = args.author or actor
+                eff_actor = _resolve_comment_actor(args.author, actor)
                 try:
                     imgs_html = _build_embedded_images_html(
                         store, args.image, args.image_url, args.image_alt, uploaded_asset_ids=uploaded_assets
@@ -1823,10 +1831,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 target_status = _validate_optional_status(args.status)
                 raw_body = _read_text_source(args.body, args.body_file, args.stdin, "comment body")
                 preloaded_atts = _validate_readable_files(args.attach, label="Attachment")
-                rem_att_ids = [
-                    parse_positive_int(x, "attachment_id")
-                    for x in (args.remove_attachment or [])
-                ]
+                rem_att_ids = _parse_unique_attachment_ids(args.remove_attachment)
                 existing_cmt: dict[str, Any] | None = None
                 if args.comment_id is not None:
                     existing_cmt = store.get_comment(args.issue_number, args.comment_id)
@@ -1851,7 +1856,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                                 f"Attachment #{att_id} not found on comment #{existing_cmt['id']} of issue #{existing_cmt['issue_number']}."
                             )
                 uploaded_assets = []
-                eff_actor = args.author or actor
+                eff_actor = _resolve_comment_actor(args.author, actor)
                 try:
                     imgs_html = _build_embedded_images_html(
                         store, args.image, args.image_url, args.image_alt, uploaded_asset_ids=uploaded_assets
@@ -2029,9 +2034,10 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     filter_kwargs["include_archived"] = True
                 if args.exclude_archived:
                     filter_kwargs["include_archived"] = False
+                fmt_clean = validate_enum(args.fmt, VALID_EXPORT_FORMATS, "format")
                 exported = export_issues(
                     store,
-                    fmt=args.fmt,
+                    fmt=fmt_clean,
                     issue_number=args.issue,
                     filter_kwargs=filter_kwargs,
                 )
@@ -2047,12 +2053,12 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     except OSError as exc:
                         raise ValidationError(f"Failed to write export output to '{out_path}': {exc}") from exc
                     if json_mode:
-                        _print_json({"exported": True, "format": args.fmt, "output": str(out_path)})
+                        _print_json({"exported": True, "format": fmt_clean, "output": str(out_path)})
                     else:
-                        sys.stdout.write(f"Exported ({args.fmt}) to {out_path}\n")
+                        sys.stdout.write(f"Exported ({fmt_clean}) to {out_path}\n")
                 else:
-                    if json_mode and args.fmt != "json":
-                        _print_json({"format": args.fmt, "content": exported})
+                    if json_mode and fmt_clean != "json":
+                        _print_json({"format": fmt_clean, "content": exported})
                     else:
                         sys.stdout.write(exported + ("" if exported.endswith("\n") else "\n"))
                 return 0

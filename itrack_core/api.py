@@ -21,6 +21,7 @@ from itrack_core.models import (
     ValidationError,
     parse_issue_number,
     validate_enum,
+    validate_optional_text,
 )
 from itrack_core.storage import IssueStore
 from itrack_core.ui import render_spa_html
@@ -58,6 +59,17 @@ def _opt_bool(payload: dict[str, Any], key: str, default: bool = False) -> bool:
     if not isinstance(val, bool):
         raise ValidationError(f"'{key}' must be a boolean.")
     return val
+
+
+def _resolve_comment_actors(payload: dict[str, Any], *, author_first: bool = False) -> tuple[str | None, str | None]:
+    """Validate optional author/actor strings before DB writes and resolve effective actor."""
+    clean_author = validate_optional_text(payload.get("author"))
+    clean_actor = validate_optional_text(payload.get("actor"))
+    if author_first:
+        eff_actor = clean_author if clean_author is not None else clean_actor
+    else:
+        eff_actor = clean_actor if clean_actor is not None else clean_author
+    return clean_author, eff_actor
 
 
 async def _read_json_dict(request: Request, *, allow_empty: bool = False) -> dict[str, Any]:
@@ -222,14 +234,15 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         if action == "delete":
             return store.bulk_delete(issue_numbers, actor=actor)
         if action == "update":
+            for req_field in ("status", "priority", "issue_type", "type"):
+                if req_field in payload and payload[req_field] is None:
+                    raise ValidationError(f"'{req_field}' cannot be null.")
             assignee_arg: Any = ...
             if _opt_bool(payload, "unassign", False):
                 assignee_arg = None
             elif "assignee" in payload:
                 assignee_arg = payload.get("assignee")
-            issue_type_val = payload.get("issue_type")
-            if issue_type_val is None and "type" in payload:
-                issue_type_val = payload.get("type")
+            issue_type_val = payload["issue_type"] if "issue_type" in payload else payload.get("type")
             return store.bulk_update(
                 issue_numbers,
                 status=payload.get("status"),
@@ -359,10 +372,11 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         payload = await _read_json_dict(request)
         raw_status = payload.get("status")
         target_status = validate_enum(raw_status, VALID_STATUSES, "status") if raw_status is not None else None
+        clean_author, eff_actor = _resolve_comment_actors(payload)
         store.get_issue(number)
-        cmt = store.add_comment(number, payload.get("body"), author=payload.get("author"))
+        cmt = store.add_comment(number, payload.get("body"), author=clean_author)
         if target_status is not None:
-            store.update_issue(number, status=target_status, actor=payload.get("actor") or payload.get("author"))
+            store.update_issue(number, status=target_status, actor=eff_actor)
         return cmt
 
     @app.post("/api/issues/{number}/comments/sync")
@@ -371,8 +385,8 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         raw_status = payload.get("status")
         target_status = validate_enum(raw_status, VALID_STATUSES, "status") if raw_status is not None else None
         replace_latest = _opt_bool(payload, "replace_latest", False)
+        _, eff_actor = _resolve_comment_actors(payload, author_first=True)
         store.get_issue(number)
-        eff_actor = payload.get("author") if payload.get("author") is not None else payload.get("actor")
         cmt = store.sync_comment(
             number,
             payload.get("body"),
@@ -393,13 +407,20 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         payload = await _read_json_dict(request)
         raw_status = payload.get("status")
         target_status = validate_enum(raw_status, VALID_STATUSES, "status") if raw_status is not None else None
-        eff_actor = payload.get("actor") if payload.get("actor") is not None else payload.get("author")
-        cmt = store.update_comment(
-            number,
-            comment_id,
-            payload.get("body"),
-            actor=eff_actor,
-        )
+        _, eff_actor = _resolve_comment_actors(payload)
+        if "body" in payload:
+            if payload["body"] is None:
+                raise ValidationError("'body' cannot be null.")
+            cmt = store.update_comment(
+                number,
+                comment_id,
+                payload["body"],
+                actor=eff_actor,
+            )
+        else:
+            if target_status is None:
+                raise ValidationError("Provide 'body' or 'status' to update comment.")
+            cmt = store.get_comment(number, comment_id)
         if target_status is not None:
             store.update_issue(number, status=target_status, actor=eff_actor)
         return cmt
@@ -410,7 +431,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         raw_status = payload.get("status")
         target_status = validate_enum(raw_status, VALID_STATUSES, "status") if raw_status is not None else None
         as_sync = _opt_bool(payload, "as_sync_point", False)
-        eff_actor = payload.get("actor") if payload.get("actor") is not None else payload.get("author")
+        _, eff_actor = _resolve_comment_actors(payload)
         cmt = store.append_comment(
             number,
             comment_id,
