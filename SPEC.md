@@ -1,804 +1,715 @@
-# iTrack v2.0.0 — Exhaustive System Architecture & Technical Specification (`SPEC.md`)
+<!-- spec-baseline-commit: 05c20951b2f02e6e5af70a8022d08f523b35044b -->
+# iTrack v1.1.2 — Exhaustive System Architecture & Technical Specification (`SPEC.md`)
 
-> **Document Scope & Ground-Truth Guarantee:** This specification documents the exact, verified "as-is" implementation of **iTrack v2.0.0** (`itrack.py`, `itrack-server.py`, `itrack-requirements.txt`, and `tests/`). Every architectural invariant, file path, line range, JSON schema, SQLite3/FTS5 table and index, iQL grammar production, FastAPI route, CLI subcommand, CLI option flag, embedded Single-Page Application (SPA) view/modal, environment variable, and known limitation has been derived directly from full line-by-line traversal of the source code.
+> **Document Scope & Verification Basis:** This specification documents the exact "as-is" implementation of **iTrack `v1.1.2`** across `itrack.py`, `itrack-server.py`, `itrack_core/` (10 modules), `scripts/build_release.py`, `INSTALLATION-INSTRUCTIONS.md`, `itrack-requirements.txt`, `.agents/rules/auto-commit-push-release.md`, `AGENTS.md`, `tests/unit_and_cli/`, and `tests/ui_e2e/` at baseline commit `05c20951b2f02e6e5af70a8022d08f523b35044b`. All symbols, SQLite tables, API routes, CLI commands, SPA `data-testid` hooks, environment variables, and constraints below were verified directly from source code.
+
+## Table of Contents
+- [1. System Overview & Purpose](#1-system-overview--purpose)
+- [2. Tech Stack, Runtime & Dependencies](#2-tech-stack-runtime--dependencies)
+- [3. Repository Structure & Module Inventory](#3-repository-structure--module-inventory)
+- [4. System Architecture & Execution Lifecycle](#4-system-architecture--execution-lifecycle)
+- [5. Data Architecture, Schemas & State Management](#5-data-architecture-schemas--state-management)
+- [6. Interfaces, APIs, Routes, CLI & UI Surface](#6-interfaces-apis-routes-cli--ui-surface)
+- [7. Core Domain Logic, Algorithms & Workflows](#7-core-domain-logic-algorithms--workflows)
+- [8. Authentication, Authorization & Security Controls](#8-authentication-authorization--security-controls)
+- [9. External Integrations & Third-Party Services](#9-external-integrations--third-party-services)
+- [10. Configuration, Environment Variables & Feature Flags](#10-configuration-environment-variables--feature-flags)
+- [11. Error Handling, Resilience & Observability](#11-error-handling-resilience--observability)
+- [12. Build, Tooling, Testing & CI/CD Pipeline](#12-build-tooling-testing--cicd-pipeline)
+- [13. Known Constraints, Quirk Behaviors & Technical Debt](#13-known-constraints-quirk-behaviors--technical-debt)
 
 ---
 
-## 1. Project Overview & Core Purpose
+## 1. System Overview & Purpose
 
-**iTrack** (`v2.0.0`) is a **Git-rooted, local-first, air-gapped issue tracker, Agile project management suite, and AI-agent collaboration engine** designed to store canonical project state directly inside a target Git repository's working tree (`<target-git-root>/itrack-issues/`) while serving fast, concurrent queries and a rich zero-CDN offline Web UI from a self-healing per-repository background daemon.
+**iTrack** (`VERSION = "1.1.2"`) is a local-first, air-gapped SQLite + FTS5 + local-asset issue tracker designed for dual operation by human developers and autonomous AI coding agents with 100% behavioral parity between its headless CLI (`itrack.py`), FastAPI REST API (`itrack_core/api.py`), and zero-CDN single-document Web UI SPA (`itrack_core/ui.py`).
 
-### 1.1 Core Architectural Laws & Design Goals
-1. **Law 1 — Clean Repository Root:** The iTrack codebase root contains strictly its allowed source, specification, and test entries (`itrack.py`, `itrack-server.py`, `itrack-requirements.txt`, `tests`, `SPEC.md`, `todo.md`, `.env.example`), with zero stray caches (`__pycache__`, `.pytest_cache`, `.coverage`), build metadata, or test workspace directories (`tests/helpers.py`, `L45–54`, `L208–262`).
-2. **Law 2 — Strict Git-Root Execution Boundary:** Both `itrack.py` (`resolve_and_check_git_root`, `L391–427`) and `itrack-server.py` (`check_and_resolve_git_root`, `L395–440`) enforce that the target workspace directory is a valid Git repository root (supporting standard `.git/` directories, Git worktree `.git` files, and symlinks pointing directly to a Git root). Invoking either executable outside a Git repository or inside a Git subdirectory immediately aborts with **exit code `2`** (emitting a `git rev-parse --show-toplevel` directory hint when inside a subdirectory) without creating files or spawning processes.
-3. **Folder-Per-Issue Human-Readable Persistence:** Every issue is stored as an exact, human-readable directory `<target-git-root>/itrack-issues/issues/<Exact Issue Name>/` preserving spaces, punctuation, and Unicode characters verbatim (`itrack-server.py`, `L240–256`, `L2863`). Renaming an issue atomically renames its on-disk folder (`os.replace`, including two-hop case-only renames on case-insensitive filesystems) while preserving its immutable sequential key (`ITR-1`, `ITR-2`, ...) and updating cached link names across peer issues (`itrack-server.py`, `L2930–3004`).
-4. **Dual Issue Addressing Everywhere:** Every CLI command, REST API route (`{issue_ref}`), and Web UI permalink accepts **either** the immutable key (`ITR-1`, `itr-1`, `#ITR-1`) **or** the exact issue folder name with spaces (`"OAuth2 Token Refresh Race Condition"`) (`itrack-server.py`, `L1903–1941`; `itrack.py`, `L133–144`).
-5. **Derived, Self-Healing Hybrid SQLite3 + FTS5 Cache:** Git tracks only deterministic JSON, JSONL, and binary attachment files under `itrack-issues/`, while `itrack-issues/.gitignore` excludes `.runtime/`, `index.sqlite*`, and `*.tmp` (`itrack-server.py`, `L136`). Inside `itrack-issues/.runtime/index.sqlite`, `StorageEngine` maintains a WAL-mode SQLite3 relational and FTS5 full-text index synchronized via SHA-256 disk-state signatures (`_compute_disk_signature`, `L1406–1439`). Any out-of-band `git pull`, manual JSON edit, manual folder rename, or database file deletion/corruption is automatically detected on the next read or write lock acquisition and healed from the canonical on-disk folders (`itrack-server.py`, `L1554–1840`).
-6. **100% Bidirectional CLI <-> REST API <-> Offline Web SPA Parity:**
-   - **CLI (`itrack.py`):** 72 leaf subcommands across 12 command groups and 10 top-level commands, 90 canonical `--*` option flags, Rich TUI output + deterministic `--json` output, strict exit codes `0..5`, auto-spawning per-repo daemon management, and a programmatic zero-drift self-teaching manual (`python itrack.py` with zero arguments).
-   - **Daemon & REST API (`itrack-server.py`):** FastAPI + Uvicorn HTTP server binding `127.0.0.1` (default ephemeral `--port 0`), exposing 67 `/api/v1/*` REST routes plus 4 UI/favicon routes, custom recursive-descent **iQL (iTrack Query Language)** compiler, and `fcntl.flock` multi-process concurrency safety.
-   - **Air-Gapped Single-Page Web UI (`SPA_HTML` in `itrack-server.py`):** Zero-CDN vanilla HTML5/CSS3/JS application with 8 primary navigation views, full-page `#/issues/<ref>` permalinks, 10 modal/drawer surfaces, dual HTML5 + pointer-event Kanban drag-and-drop across 11 workflow states and 5 swimlane modes, XSS-safe Markdown rendering, and 3-way inline image embedding (file picker, drag-and-drop, and clipboard `Ctrl+V` paste).
+### Primary Capabilities & System Boundaries
+- **Zero-Dependency Headless CLI:** `itrack.py` executes workspace initialization, self-discovery, issue CRUD, rich-text comments, binary/image attachments, relationships, labels, bulk updates, FTS5 search, audit history, and JSON/CSV/Markdown portability using Python's standard library alone (`markdown_it` and `httpx` enhance CommonMark parsing and loopback health polling when installed, with stdlib fallbacks when absent).
+- **Optional Local Web UI & REST Daemon:** `itrack-server.py` (or `itrack.py server start` / `ui`) exposes the browser SPA and FastAPI HTTP API over local loopback (`127.0.0.1:8000` by default or ephemeral `--port 0`), managed in background mode via PID/metadata files and POSIX `fcntl` locking.
+- **Self-Discovery Ladder & Autonomous AI Agent Onboarding:** A progressive three-step CLI ladder (`itrack.py` -> `itrack.py --help` -> `itrack.py --options` / `itrack.py --self-learn`, each with `--json` contracts) teaches both humans and agents every command, constraint, sync-point handoff convention, issue status-lifecycle workflow, and iTrack source-immutability rule.
+- **Workspace Ownership Provenance:** Workspaces default to `./itrack-issues` (overrideable via `--data-dir` or `ITRACK_DATA_DIR`) and carry explicit `.itrack-marker.json` and SQLite `itrack_meta` ownership records so non-empty foreign folders are rejected non-destructively (`ConflictError`, exit `1`, HTTP `409`).
+- **Portable Compiled Release Packaging:** `scripts/build_release.py` compiles all 10 `itrack_core/*.py` modules into sourceless `.pyc` bytecode inside `itrack_core-1.1.2-py3.12.egg` within `dist/itrack-v1.1.2.zip`, loaded automatically by `itrack.py` and `itrack-server.py` via `zipimport`.
+
+### Target Runtime Environment
+- **Operating Systems:** POSIX platforms (Linux and macOS, plus WSL2 on Windows). Native Windows (`nt`) is unsupported because `itrack_core/server_ctl.py` imports POSIX-only `fcntl` at module load and uses `signal.SIGKILL` and `start_new_session=True`.
+- **Python Runtime:** CPython `>= 3.10` when running from the source checkout; CPython `3.12.*` specifically when executing the precompiled `itrack_core-1.1.2-py3.12.egg` bundle without source `.py` files (`.pyc` magic-number coupling verified in `scripts/build_release.py` and the entrypoint `.egg` filters).
 
 ---
 
-## 2. Tech Stack, Versions & Runtime Requirements
+## 2. Tech Stack, Runtime & Dependencies
 
-### 2.1 Language & Operating System Requirements
-- **Python:** Python `>= 3.10` required (`from __future__ import annotations` + `X | Y` union syntax in `itrack.py` and `tests/`); verified on **Python `3.12.16`** (CPython, Linux `ubuntu 24.04`). On Python `>= 3.12`, `tests/run_all.py` (`L106`) automatically enables `core = sysmon` (`sys.monitoring`) in `.coveragerc` for low-overhead subprocess coverage collection.
-- **POSIX System Dependencies:**
-  - `fcntl.flock` (POSIX advisory file locking) is used in `itrack.py` (`L8`, `L355`, `L545`, `L1089`), `itrack-server.py` (`L12`, `L505`, `L561`, `L1331`), and `tests/helpers.py` (`L6`, `L615`, `L630`). Works natively on **Linux** and **macOS**; **Windows is not supported** without WSL2 because `fcntl` is POSIX-only.
-  - `git` CLI (`>= 2.25`) on `PATH` for Git-root/subdirectory resolution (`git rev-parse --show-toplevel`), default user detection (`git config user.name`), and test worktree creation (`git worktree add`).
-  - SQLite3 with **FTS5** extension compiled into Python's standard-library `sqlite3` module (standard in official Python builds on Linux and macOS).
-  - Headless Chromium binary installed via `python -m playwright install chromium` (required only for Playwright UI test suites `test_07` and `test_08`).
+### 2.1 Core Standard-Library Capabilities (Headless CLI Mode)
+All headless CLI commands in `itrack.py` run with zero third-party packages using CPython standard-library modules:
+- `sqlite3` (with `ENABLE_FTS5` compiled in) for ACID relational persistence and FTS5 prefix full-text indexing.
+- `argparse` (custom `_ITrackArgumentParser` with `allow_abbrev=False`), `sys`, `os`, `pathlib`, `json`, `csv`, `re`, `base64`, `hashlib`, `uuid`, `datetime` for CLI parsing, JSON envelopes, CSV/Markdown export, and deterministic timestamps.
+- `html`, `html.parser` (`HTMLParser`) for strict allowlist HTML/XSS sanitization and ANSI-free terminal rich-text rendering.
+- `fcntl`, `signal`, `socket`, `subprocess`, `tempfile`, `threading`, `urllib.request`, `webbrowser` for POSIX locking, ephemeral socket probing, detached server orchestration, and proxy-bypassed `/api/health` checks.
+- `zipimport`, `zipfile`, `importlib.util`, `marshal` for sourceless `.egg` execution and deterministic release bundle creation.
 
-### 2.2 Python Package Dependencies (`itrack-requirements.txt`, `L1–9`)
-| Package | Declared Constraint (`itrack-requirements.txt`) | Verified Cloud Venv Version | Role in System |
+### 2.2 Optional Server & Rich-Text Dependencies (`itrack-requirements.txt`)
+| Package | Declared Constraint (`itrack-requirements.txt`) | Verified `.venvs/itrack` Version | Concrete Role & Absent-Dependency Behavior |
 |---|---|---|---|
-| `fastapi` | `>=0.110.0` | `0.165.0` (Starlette `1.10.0`) | HTTP routing, `Request` form/JSON handling, `FileResponse`, `CORSMiddleware`, and `lifespan` management in `itrack-server.py`. |
-| `uvicorn` | `>=0.29.0` | `0.54.0` | ASGI HTTP server executing `itrack-server.py` against a pre-bound `AF_INET` socket (`server.run(sockets=[sock])`). |
-| `pydantic` | `>=2.6.0` | `2.14.4` | Transitive/declared FastAPI dependency (note: `itrack-server.py` performs explicit dict/query validation rather than defining `BaseModel` subclasses). |
-| `python-multipart` | `>=0.0.9` | `0.0.34` | Required by FastAPI/Starlette `await request.form()` for multipart file uploads (`/embeds`, `/attachments`, `/comments`). |
-| `httpx` | `>=0.27.0` | `0.28.1` | Synchronous HTTP client in `itrack.py` (`ITrackClient`, `probe_daemon`, `stop_daemon`, `cmd_ui`) and `tests/helpers.py`, always configured with `trust_env=False`. |
-| `rich` | `>=13.7.0` | `15.0.0` | Terminal tables (`Table`), bordered panels (`Panel`), hierarchy trees (`Tree`), and progress bars in `itrack.py`. |
-| `pytest` | `>=8.0.0` | `9.2.0` | Test execution framework across `tests/test_01_*.py` through `tests/test_09_*.py`. |
-| `coverage` | `>=7.4.0` | `7.17.5` | Multi-process line coverage measurement (`coverage.process_startup()` via `/tmp` `sitecustomize.py`) in `tests/run_all.py`. |
-| `playwright` | `>=1.42.0` | `1.65.2` | Synchronous headless Chromium browser automation (`playwright.sync_api`) in `tests/conftest.py`, `test_07`, and `test_08`. |
+| `fastapi` | `>=0.110.0` | `0.165.0` (`starlette` `1.10.0`) | HTTP routing (`FastAPI`, `Request`, `Query`, `Form`, `File`, `UploadFile`, `HTMLResponse`, `JSONResponse`, `Response`, `FileResponse`), `RequestValidationError` & `ITrackError` exception handlers in `itrack_core/api.py`. When absent, `itrack_core/__init__.py` provides a fallback `create_app()` raising `ServerError(message, code="missing_server_dependencies")`. |
+| `uvicorn` | `>=0.29.0` | `0.54.0` | ASGI server invoked via `uvicorn.run(app, host=eff_host, port=eff_port, log_level="info")` in `itrack-server.py` and `itrack_core/cli.py`. Required only for HTTP server mode. |
+| `pydantic` | `>=2.6.0` | `2.14.4` (`pydantic_core` `2.50.5`) | Required FastAPI core dependency installed with `itrack-requirements.txt` (`itrack_core/api.py` performs explicit dict/query decoding rather than defining custom `BaseModel` schemas). |
+| `python-multipart` | `>=0.0.9` | `0.0.34` | Required by Starlette/FastAPI `await request.form()` / `UploadFile` for `POST /api/assets` and `POST /api/issues/{number}/attachments`; explicitly checked at startup by `import multipart` in `itrack-server.py` and `itrack_core/cli.py`. |
+| `httpx` | `>=0.27.0` | `0.28.1` | Used by `itrack_core/server_ctl.py` (`httpx.Client(trust_env=False, timeout=timeout)`) when installed and by FastAPI `TestClient` in tests. When absent in stdlib mode, `server_ctl.py` falls back seamlessly to `urllib.request.build_opener(urllib.request.ProxyHandler({}))`. |
+| `markdown-it-py` | `>=3.0.0` | `4.3.0` (`mdurl` `0.1.2`) | Powers `MarkdownIt("commonmark", {"html": True, "breaks": True})` with `strikethrough` enabled and `code`/`reference` rules disabled in `itrack_core/richtext.py`. When absent, `richtext.py` falls back to its pure-stdlib line/inline parser `_fallback_markdown_to_html()`. |
+
+### 2.3 Verification, Packaging & Tooling Dependencies (`.venvs/itrack`)
+- `pytest` (`9.2.0`), `anyio` (`4.16.0`), `hypothesis` (`6.170.17`), `pluggy` (`1.7.0`): Test execution framework running `tests/unit_and_cli/` and `tests/ui_e2e/`.
+- `playwright` (`1.65.2`, `greenlet` `3.5.6`): Headless Chromium browser automation (`playwright.sync_api`) for `tests/ui_e2e/`.
+- `coverage` (`7.17.5`), `bandit` (`1.9.4`), `rich` (`15.0.0`), `PyYAML` (`6.0.4`), `opentelemetry-api` (`1.45.2`): Installed inside `.venvs/itrack` (note: `coverage` and `rich` are used only by retained legacy `tests/run_all.py` and legacy `tests/test_01..test_09`, not imported anywhere by `itrack_core/`).
+- `gh` (GitHub CLI): Used exclusively by `scripts/build_release.py --publish --repo ddastoor/itrack` to create or update GitHub Releases and upload `dist/itrack-v<version>.zip`.
 
 ---
 
-## 3. Annotated Repository Map
+## 3. Repository Structure & Module Inventory
 
-### 3.1 Codebase Repository Layout (`itrack/`)
-Per **Clean-Root Law** (`EXPECTED_ROOT_ENTRIES` in `tests/helpers.py`), the repository root contains strictly the following 7 top-level entries (excluding `.git/`):
-
+### 3.1 Complete Tracked Repository Tree (52 Tracked Files)
 ```text
 itrack/
-├── .env.example                                                     # Documented environment variables template (no secrets required)
-├── SPEC.md                                                          # This exhaustive technical specification & verification baseline
-├── todo.md                                                          # Prioritized engineering roadmap & backlog
-├── itrack.py                                                        # (3,632 lines) Git-rooted CLI, Rich TUI, auto-daemon spawner & zero-arg manual
-├── itrack-server.py                                                 # (8,767 lines) FastAPI daemon, StorageEngine, SQLite/FTS5, iQL & offline SPA
-├── itrack-requirements.txt                                          # (9 lines) Runtime and verification Python dependencies
-└── tests/                                                           # (12 files, 15,185 lines, 88 pytest test functions)
-    ├── conftest.py                                                  # (252 lines) Pytest fixtures: git_repo, workspace, live_ui (Playwright)
-    ├── helpers.py                                                   # (1,664 lines) Clean-Root guard, /proc daemon reaper, asset builders, surface audit
-    ├── run_all.py                                                   # (879 lines) 3-stage parallel test runner, subprocess coverage & 100% surface gate
-    ├── test_01_guardrails_config_server_and_manual.py               # (1,887 lines, 17 tests) Laws 1 & 2, init, config, daemon lifecycle, manual
-    ├── test_02_issue_crud_every_field_set_edit_and_clear.py         # (1,303 lines, 14 tests) Exhaustive issue create/show/edit/clear/clone/archive/delete
-    ├── test_03_folder_renames_with_spaces.py                        # (756 lines, 5 tests) Atomic folder renames with spaces, Unicode, case-only & cycles
-    ├── test_04_rich_comments_embeds_and_attachments_matrix.py       # (1,204 lines, 9 tests) Comments, embeds, attachments, cross-links & tombstones
-    ├── test_05_hierarchy_links_search_pagination_and_agile.py       # (2,539 lines, 27 tests) Links, tree, 80-issue iQL/FTS5/sort/page, board, Agile, stats
-    ├── test_06_real_world_human_and_agent_workflows.py              # (1,025 lines, 3 tests) End-to-end SEV1 incident, multi-epic sprint & security purge
-    ├── test_07_playwright_full_web_ui_every_feature.py              # (1,511 lines, 5 tests) Headless Chromium E2E across all 8 views & 10 modals
-    ├── test_08_bidirectional_cli_ui_parity_and_100pct_gate.py       # (1,457 lines, 3 tests) UI<->CLI round-trips + cumulative 100% surface gate
-    └── test_09_concurrent_agent_stress_and_self_healing.py          # (708 lines, 5 tests) Multi-process stampede, swarm creates, rename under fire & self-heal
+├── .agents/
+│   └── rules/
+│       └── auto-commit-push-release.md   # (30 lines) Always-on workspace rule automating test/bump/release
+├── .env.example                          # (102 lines) Retained v2.0.0 env template (partially stale vs v1.1.2)
+├── AGENTS.md                             # (41 lines) Repository-root rule automating v1.1.x verification & releases
+├── INSTALLATION-INSTRUCTIONS.md          # (158 lines) Agent & human 5-step bootstrap guide bundled in release zip
+├── SPEC.md                               # Exhaustive "as-is" system specification (this document)
+├── itrack-requirements.txt               # (6 lines) Optional Web UI & Markdown runtime dependencies
+├── itrack-server.py                      # (82 lines) HTTP server entrypoint with .egg loader & Uvicorn launch
+├── itrack.py                             # (42 lines) Headless CLI entrypoint with .egg loader -> run_cli()
+├── todo.md                               # (298 lines) Retained pre-refactor v2.0.0 engineering backlog
+├── itrack_core/                          # (10 modules, 11,059 lines total; compiled into sourceless .egg)
+│   ├── __init__.py                       # (138 lines) Public package facade exporting 59 symbols in __all__
+│   ├── models.py                         # (497 lines) Version, canonical enums, exceptions, validators & 20 features
+│   ├── richtext.py                       # (615 lines) CommonMark/stdlib renderer, XSS sanitizer & CLI formatter
+│   ├── storage.py                        # (3,712 lines) Provenance guard, SQLite/FTS5 engine, assets & sync points
+│   ├── exporter.py                       # (456 lines) Portable JSON/CSV/Markdown exporter & atomic JSON importer
+│   ├── server_ctl.py                     # (787 lines) Detached daemon lifecycle manager, fcntl locking & health checks
+│   ├── discovery.py                      # (808 lines) Discovery ladder texts, --options manual & --self-learn prompt
+│   ├── cli.py                            # (2,115 lines) argparse subcommands, validation guards & stdout/JSON formatting
+│   ├── api.py                            # (601 lines) FastAPI app factory, error mappers & REST endpoints
+│   └── ui.py                             # (3,387 lines) Zero-CDN single-document HTML/CSS/JS SPA & WYSIWYG editor
+├── scripts/
+│   └── build_release.py                  # (440 lines) Deterministic .egg compiler, verifier & gh release publisher
+└── tests/
+    ├── parity_helpers.py                 # (1,067 lines) Active shared twin-store canonicalizer & UI-CLI parity harness
+    ├── unit_and_cli/                     # Active unit, storage, REST API & CLI test suite (120 tests)
+    │   ├── conftest.py                   # (158 lines) Active CLIRunner, IssueStore & TestClient fixtures
+    │   ├── test_attachments_and_bugfixes.py          # (418 lines, 7 tests)
+    │   ├── test_bug_hunt_regressions.py              # (494 lines, 14 tests)
+    │   ├── test_cli_and_parity.py                    # (537 lines, 7 tests)
+    │   ├── test_domain_richtext_and_storage.py       # (849 lines, 51 tests)
+    │   ├── test_self_discovery_and_init.py           # (1,111 lines, 9 tests)
+    │   ├── test_server_lifecycle.py                  # (1,000 lines, 11 tests)
+    │   ├── test_spec_matrix_lifecycle_and_parity.py  # (1,003 lines, 9 tests)
+    │   ├── test_todo_cli_context_and_handoff.py      # (548 lines, 4 tests)
+    │   └── test_twin_store_parity_unit.py            # (265 lines, 8 tests)
+    ├── ui_e2e/                           # Active Playwright Chromium UI E2E suite (25 tests)
+    │   ├── conftest.py                   # (190 lines) Ephemeral server subprocess + headless Chromium fixture
+    │   ├── test_attachments_and_regressions_e2e.py   # (194 lines, 2 tests)
+    │   ├── test_background_server_ui_e2e.py          # (211 lines, 2 tests)
+    │   ├── test_bug_hunt_ui_regressions_e2e.py       # (124 lines, 1 test)
+    │   ├── test_self_discovery_and_init_e2e.py       # (212 lines, 1 test)
+    │   ├── test_spec_matrix_browser_e2e.py           # (633 lines, 5 tests)
+    │   ├── test_todo_sync_point_and_parity_e2e.py    # (372 lines, 3 tests)
+    │   ├── test_ui_e2e_and_cli_parity.py             # (728 lines, 6 tests)
+    │   └── test_ui_first_twin_store_differential_parity_e2e.py  # (1,294 lines, 5 tests)
+    ├── conftest.py                       # (252 lines) Legacy pre-adc7222 v2.0.0 pytest fixtures
+    ├── helpers.py                        # (1,767 lines) Legacy pre-adc7222 v2.0.0 helper harness
+    ├── run_all.py                        # (875 lines) Legacy pre-adc7222 v2.0.0 coverage orchestrator
+    ├── test_01_guardrails_config_server_and_manual.py           # (1,886 lines, 17 legacy tests)
+    ├── test_02_issue_crud_every_field_set_edit_and_clear.py     # (1,303 lines, 14 legacy tests)
+    ├── test_03_folder_renames_with_spaces.py                    # (756 lines, 5 legacy tests)
+    ├── test_04_rich_comments_embeds_and_attachments_matrix.py   # (1,204 lines, 9 legacy tests)
+    ├── test_05_hierarchy_links_search_pagination_and_agile.py   # (2,539 lines, 27 legacy tests)
+    ├── test_06_real_world_human_and_agent_workflows.py          # (1,025 lines, 3 legacy tests)
+    ├── test_07_playwright_full_web_ui_every_feature.py          # (1,511 lines, 5 legacy tests)
+    ├── test_08_bidirectional_cli_ui_parity_and_100pct_gate.py   # (1,457 lines, 3 legacy tests)
+    └── test_09_concurrent_agent_stress_and_self_healing.py      # (708 lines, 5 legacy tests)
 ```
+*(Local non-tracked workspace artifacts excluded via `.git/info/exclude`: `dist/`, `.workflow/`, and `__pycache__/`.)*
 
-### 3.2 Target Workspace On-Disk Layout (`<target-git-root>/itrack-issues/`)
-When `python itrack.py init` (or `python itrack-server.py --init`) runs inside any target Git repository root, it creates and manages the following structure:
+### 3.2 Module-by-Module Responsibility Inventory (Core & Tooling)
+| Path | Lines | Exact Responsibility |
+|---|---|---|
+| `itrack.py` | 42 | Thin CLI launcher: locates compatible `itrack_core*.egg` when `itrack_core/__init__.py` is absent, invokes `itrack_core.cli.run_cli()`. |
+| `itrack-server.py` | 82 | Thin Web UI/API server launcher: loads `.egg` if unbundled, checks `multipart`/`uvicorn`/`fastapi`, validates `--host`/`--port`/`--data-dir`, creates FastAPI app via `create_app`, runs `uvicorn.run`. |
+| `itrack_core/__init__.py` | 138 | Package facade re-exporting all 59 public symbols with stdlib-safe `create_app` fallback when FastAPI is uninstalled. |
+| `itrack_core/models.py` | 497 | Single source of truth for `VERSION = "1.1.2"`, `MAX_SQLITE_INT`, canonical enums, sort ranks, `ITrackError` hierarchy, 15 input validators/normalizers, and `FEATURES_CATALOG` (20 entries). |
+| `itrack_core/richtext.py` | 615 | `_MD_ENGINE` (`markdown-it-py` CommonMark with `reference` & `code` disabled) + stdlib fallback, allowlist `_SanitizingHTMLParser`, `_TextAndImageExtractor`, `validate_mandatory_rich_text`, and `_CliRichRenderer`. |
+| `itrack_core/storage.py` | 3,712 | `resolve_data_dir`, `.itrack-marker.json` & SQLite `itrack_meta` provenance verification/initialization, 11-table SQLite WAL + FTS5 schema & auto-migration, `assets/` blob store with orphan cleanup, and transactional `IssueStore`. |
+| `itrack_core/exporter.py` | 456 | Filtered/single/full `export_issues` (`json` with base64 portable assets, 23-column `csv`, `markdown`) and single-transaction `import_issues_json` with URL rewriting and two-pass `cloned_from` remapping. |
+| `itrack_core/server_ctl.py` | 787 | POSIX `fcntl` locking (`server.lock`), host/IPv6/port/timeout validators, `/api/health` readiness/PID verification, `start_server`, `stop_server` (`SIGTERM` -> `SIGKILL`), `get_server_status`, and `restart_server`. |
+| `itrack_core/discovery.py` | 808 | `ZERO_ARG_TEXT`, `TOP_LEVEL_HELP_TEXT`, structured `--options` payload & manual renderer, and `--self-learn` AI agent operating prompt (including status-lifecycle rules, `[SYNC-POINT]` protocol, and strict source-immutability mandate). |
+| `itrack_core/cli.py` | 2,115 | `_ITrackArgumentParser` (`allow_abbrev=False`), position-independent global flags, leading `--help` rewriter, mutual-exclusion checks, subcommands across issues/todos/comments/attachments/links/labels/bulk/history/export/import/server, orphan-asset rollback, and human/JSON renderers. |
+| `itrack_core/api.py` | 601 | FastAPI `create_app`, UTF-8/lone-surrogate JSON decoder (`_decode_json_bytes`), `ITrackError`/`RequestValidationError` exception mappers, and 33 REST route bindings mirroring `IssueStore` + `exporter`. |
+| `itrack_core/ui.py` | 3,387 | Air-gapped `_SPA_HTML` (`render_spa_html()`): inline styles, header/list/detail/modals HTML with `data-testid` hooks, async race guards, custom WYSIWYG `createRichEditor`, client-side XSS sanitization, and `uploadedAssetIds` orphan cleanup. |
+| `scripts/build_release.py` | 440 | Builds deterministic `itrack_core-<version>-py<major>.<minor>.egg` (sourceless `.pyc`), packages 5-entry `dist/itrack-v<version>.zip`, runs E2E zip verification (`zipimport`, stdlib Python `3.12`, HTTP API probe), and publishes via `gh release`. |
+| `INSTALLATION-INSTRUCTIONS.md` | 158 | Self-contained 5-step agent & human setup guide shipped inside `itrack-v1.1.2.zip`. |
+| `AGENTS.md` & `.agents/rules/auto-commit-push-release.md` | 41 / 30 | Repository-local Antigravity agent rules automating test verification, version bump, `.egg` bundle verification, commit, tag, push, and `gh` release publishing after edits in `/home/dastoor/Projects/itrack`. |
 
+### 3.3 Target Runtime Workspace On-Disk Layout (`<data_dir>/`, Default `./itrack-issues/`)
 ```text
-<target-git-root>/
-├── .git/                                          # Directory (standard clone) or file (git worktree)
-└── itrack-issues/
-    ├── .gitignore                                 # Ignores: .runtime/, index.sqlite*, *.tmp
-    ├── config.json                                # Project settings, defaults, WIP limits & next_*_seq counters
-    ├── tags.json                                  # {"tags": [...]} colored tag definitions
-    ├── sprints.json                               # {"sprints": [...]} Agile sprint definitions
-    ├── milestones.json                            # {"milestones": [...]} release milestone definitions
-    ├── views.json                                 # {"views": [...]} named Saved Views (iQL + tab + sort + swimlane)
-    ├── .runtime/                                  # Git-ignored local daemon & derived index state
-    │   ├── storage.lock                           # fcntl.flock file for StorageEngine (LOCK_SH / LOCK_EX)
-    │   ├── daemon-spawn.lock                      # fcntl.flock file serializing concurrent CLI cold-starts
-    │   ├── daemon.json                            # Active server {pid, host, port, base_url, repo_root, started_at, version}
-    │   ├── daemon.log                             # Captured stdout/stderr from background-spawned itrack-server.py
-    │   ├── index.sqlite                           # Derived SQLite3 + FTS5 relational/full-text index (WAL mode)
-    │   ├── index.sqlite-wal                       # SQLite Write-Ahead Log file
-    │   └── index.sqlite-shm                       # SQLite shared-memory WAL index
-    └── issues/
-        └── <Exact Issue Name>/                    # 1..180 chars; preserves spaces, symbols & Unicode verbatim
-            ├── issue.json                         # Canonical 30-field issue state document
-            ├── history.jsonl                      # Append-only chronological diff audit log (HST-1, HST-2, ...)
-            ├── attachments/                       # Whole-issue files (scope="issue") & description embeds (scope="description_embed")
-            │   └── ATT-<seq>_<safe_suffix>
-            └── comments/
-                └── CMT-<seq>/
-                    ├── comment.json               # Comment body, author, embeds, attachments, linked_attachment_ids, edit_history
-                    └── files/                     # Comment inline embeds (scope="comment_embed") & files (scope="comment")
-                        └── ATT-<seq>_<safe_suffix>
+<data_dir>/                              # Resolved via --data-dir -> $ITRACK_DATA_DIR -> ./itrack-issues
+├── .itrack-marker.json                  # Ownership marker (app="itrack", marker="itrack-data-dir", schema_version=1)
+├── itrack.db                            # Canonical SQLite database (WAL mode, foreign_keys=ON)
+├── itrack.db-wal                        # SQLite WAL log file (when open/active)
+├── itrack.db-shm                        # SQLite WAL shared-memory index (when open/active)
+├── assets/                              # Binary attachments & embedded image files
+│   └── <uuid4_hex><safe_ext>            # Content blobs referenced by assets.asset_id
+├── server.pid                           # Background daemon PID (present only while server running)
+├── server.json                          # Runtime metadata (pid, host, port, url, data_dir, command, started_at)
+├── server.log                           # Combined stdout/stderr output from detached itrack-server.py
+└── server.lock                          # POSIX fcntl.flock file serializing start/stop/restart calls
 ```
 
 ---
 
-## 4. System Architecture & Execution Flows
+## 4. System Architecture & Execution Lifecycle
 
-### 4.1 Component Architecture Diagram
+### 4.1 Entrypoint `.egg` Bootstrap & Import Resolution (`itrack.py:10-42`, `itrack-server.py:11-37`)
+Both `itrack.py` and `itrack-server.py` execute identical bootstrap code before importing `itrack_core`:
+1. Resolve `_APP_DIR = Path(__file__).resolve().parent` and prepend it to `sys.path` if missing.
+2. Check whether `(_APP_DIR / "itrack_core" / "__init__.py").is_file()`:
+   - **Source checkout mode (`True`):** Skips `.egg` discovery and imports `itrack_core` directly from source `.py` files.
+   - **Compiled bundle mode (`False`):** Computes `_PY_TAG = f"-py{sys.version_info.major}.{sys.version_info.minor}.egg"` (`"-py3.12.egg"` on Python 3.12) and scans `_APP_DIR.glob("itrack_core*.egg")`.
+     - `_egg_sort_key(p: Path)` returns `(py_match, ver_tuple, p.name)` where `py_match = 1` if `p.name.endswith(_PY_TAG)`, `0` if `"-py" not in p.name`, and `-1` otherwise; `ver_tuple` parses `itrack_core-(\d+(?:\.\d+)*)` into integers.
+     - Filters `[e for e in _APP_DIR.glob("itrack_core*.egg") if _egg_sort_key(e)[0] >= 0]`, iterates `sorted(_valid_eggs, key=_egg_sort_key)` **ascending**, and calls `sys.path.insert(0, str(_egg))` for each so the highest `(py_match, ver_tuple, name)` occupies `sys.path[0]`.
+3. Wraps core imports in `try` / `except ImportError`: on mismatching Python version or missing `.egg`, writes diagnostic error to `sys.stderr` and exits `1`.
+
+### 4.2 High-Level Component Topology
 ```mermaid
-graph TD
-    subgraph Clients["Operators & Automation Clients"]
-        HumanCLI["Developer Terminal (Rich TUI)"]
+flowchart TD
+    subgraph Clients["Callers and Operators"]
         AgentCLI["AI Coding Agent (--json CLI)"]
-        Browser["Offline Web Browser (Zero-CDN SPA)"]
+        HumanCLI["Human Operator (CLI Terminal)"]
+        Browser["Web Browser (Zero-CDN SPA)"]
     end
 
-    subgraph CLIProcess["itrack.py (Stateless CLI & Daemon Manager)"]
-        FlagExtract["extract_global_flags_and_surface()"]
-        GitCheckCLI["resolve_and_check_git_root() [Exit 2]"]
-        InitCheckCLI["ensure_workspace_initialized() [Exit 3]"]
-        EnsureDaemon["ensure_daemon() + daemon-spawn.lock"]
-        HTTPClient["ITrackClient (httpx, trust_env=False)"]
-        RichRender["Rich Renderers / emit_json() / Zero-Arg Manual"]
+    subgraph CLILayer["itrack.py and itrack_core.cli"]
+        EggLoaderCLI["Egg Bootstrap (itrack.py)"]
+        PreParse["Zero-Arg / Help Rewriter / --json Hint"]
+        Parser["_ITrackArgumentParser (allow_abbrev=False)"]
+        Handlers["CLI Command Handlers and Rollback Guards"]
     end
 
-    subgraph DaemonProcess["itrack-server.py (Per-Repo FastAPI + Uvicorn Daemon)"]
-        PreBoundSock["Pre-Bound AF_INET Socket (127.0.0.1:ephemeral)"]
-        FastAPIApp["FastAPI Router (67 /api/v1/* + 4 UI/Favicon Routes)"]
-        TelemetryMW["surface_telemetry_middleware ($ITRACK_SURFACE_LOG)"]
-        IQL["iQL Engine (IQLLexer -> IQLParser -> IQLCompiler)"]
-        Storage["StorageEngine (RLock + fcntl.flock storage.lock)"]
+    subgraph ServerLayer["itrack-server.py and Server Control"]
+        EggLoaderSrv["Egg Bootstrap (itrack-server.py)"]
+        ServerCtl["server_ctl (fcntl lock, health poll, SIGTERM/SIGKILL)"]
+        FastAPI["itrack_core.api (create_app, 33 routes)"]
+        SPA["itrack_core.ui (_SPA_HTML)"]
     end
 
-    subgraph DiskState["<target-git-root>/itrack-issues/"]
-        CanonicalJSON["Git-Tracked JSON / JSONL / Binary Attachments"]
-        RuntimeDir[".runtime/ (daemon.json, storage.lock, index.sqlite + FTS5)"]
+    subgraph CoreEngine["Core Domain and Storage Engine"]
+        Models["itrack_core.models (Enums, Validators, Errors)"]
+        RichText["itrack_core.richtext (MarkdownIt / Stdlib + Sanitizer)"]
+        Exporter["itrack_core.exporter (JSON / CSV / MD + Bundle Import)"]
+        Store["IssueStore (RLock + BEGIN IMMEDIATE Transactions)"]
     end
 
-    HumanCLI --> FlagExtract
-    AgentCLI --> FlagExtract
-    FlagExtract --> GitCheckCLI
-    GitCheckCLI --> InitCheckCLI
-    InitCheckCLI --> EnsureDaemon
-    EnsureDaemon -->|"Spawns if absent / dead"| PreBoundSock
-    EnsureDaemon --> HTTPClient
-    HTTPClient -->|"HTTP Loopback"| FastAPIApp
-    Browser -->|"GET / & /api/v1/* Fetch"| FastAPIApp
-    FastAPIApp --> TelemetryMW
-    TelemetryMW --> Storage
-    Storage --> IQL
-    Storage <-->|"Atomic tmp + os.replace"| CanonicalJSON
-    Storage <-->|"SHA-256 disk_sig check & FTS5 sync"| RuntimeDir
+    subgraph Disk["Workspace Directory (./itrack-issues or --data-dir)"]
+        Marker[".itrack-marker.json (Provenance)"]
+        DB["itrack.db (SQLite WAL + FTS5)"]
+        Assets["assets/ (UUID Binary Blobs)"]
+        Runtime["server.pid / server.json / server.log / server.lock"]
+    end
+
+    AgentCLI --> EggLoaderCLI
+    HumanCLI --> EggLoaderCLI
+    EggLoaderCLI --> PreParse
+    PreParse --> Parser
+    Parser --> Handlers
+    Handlers --> Store
+    Handlers --> Exporter
+    Handlers --> ServerCtl
+    Browser -->|"HTTP Loopback (127.0.0.1)"| FastAPI
+    FastAPI --> SPA
+    FastAPI --> Store
+    FastAPI --> Exporter
+    ServerCtl -->|"Spawns / Probes /api/health"| EggLoaderSrv
+    EggLoaderSrv --> FastAPI
+    ServerCtl --> Runtime
+    Store --> Models
+    Store --> RichText
+    Exporter --> RichText
+    Exporter --> Store
+    Store <--> DB
+    Store <--> Marker
+    Store <--> Assets
 ```
 
-### 4.2 Cold-Start Auto-Daemon Spawn, Mutation & Self-Healing Sequence
+### 4.3 Startup, Concurrency & Execution Sequences
+- **CLI Direct Execution:** Every data-mutating or query CLI subcommand resolves `data_dir` via `resolve_data_dir`, opens `IssueStore(data_dir)` directly against SQLite WAL (which calls `ensure_itrack_directory` -> `verify_itrack_directory`), executes its operation inside a single `BEGIN IMMEDIATE` through `COMMIT` transaction, closes the store in a `finally` block, and prints JSON or plain text. No HTTP daemon is needed for CLI commands.
+- **HTTP Server Startup & Concurrency:**
+  - `create_app(data_dir)` instantiates `IssueStore(data_dir)` synchronously at startup, failing immediately with `ConflictError` (`conflict_error` / `foreign_directory` / `invalid_provenance`) if the target directory fails provenance checks.
+  - Multi-thread synchronization uses per-workspace `threading.RLock` (`_WORKSPACE_LOCKS`) inside each process; multi-process synchronization uses SQLite `WAL` + `PRAGMA busy_timeout=10000` + `BEGIN IMMEDIATE` (SQLite write serialization); detached daemon lifecycle (`start`, `stop`, `restart`) is serialized by exclusive `fcntl.flock(LOCK_EX)` on `<data_dir>/server.lock`.
+  - In the Web UI, stale async fetches are discarded via monotonically incrementing `state.listReqSeq` and `state.detailReqSeq` counters.
+
 ```mermaid
 sequenceDiagram
-    participant Agent as "CLI Caller (itrack.py)"
-    participant SpawnLock as ".runtime/daemon-spawn.lock"
+    participant Caller as "Agent or User"
+    participant CLI as "itrack.py (server_ctl)"
+    participant Lock as "server.lock (fcntl.flock)"
     participant Daemon as "itrack-server.py (FastAPI)"
-    participant StoreLock as ".runtime/storage.lock"
-    participant Disk as "itrack-issues/ (JSON + Attachments)"
-    participant SQLite as ".runtime/index.sqlite (WAL + FTS5)"
+    participant Store as "IssueStore (RLock + SQLite WAL)"
 
-    Agent->>Agent: "1. Parse global --json/--root & verify .git at root (Exit 2 on fail)"
-    Agent->>Agent: "2. Verify config.json exists (Exit 3 on fail, except init)"
-    Agent->>Daemon: "3. probe_daemon(): read daemon.json, kill(pid,0), GET /api/v1/health"
-    alt "Daemon not running or stale PID"
-        Agent->>SpawnLock: "4a. fcntl.flock(LOCK_EX) — serialize concurrent cold-starts"
-        Agent->>Daemon: "4b. Re-probe inside lock; if still down, Popen(itrack-server.py --port 0)"
-        Daemon->>StoreLock: "4c. StorageEngine.__init__ -> write_lock() (LOCK_EX)"
-        Daemon->>Disk: "4d. Compute SHA-256 _compute_disk_signature()"
-        Daemon->>SQLite: "4e. Build/heal schema & index all issues/comments/links/FTS5"
-        Daemon->>Disk: "4f. Lifespan writes .runtime/daemon.json atomically"
-        Agent->>Daemon: "4g. Poll /api/v1/health every 40ms (up to 12.0s) until HTTP 200"
-        Agent->>SpawnLock: "4h. fcntl.flock(LOCK_UN)"
+    Caller->>CLI: "itrack.py server start --host 127.0.0.1 --port 0 --json"
+    CLI->>Store: "ensure_itrack_directory(data_dir)"
+    alt "Non-empty dir without valid .itrack-marker.json or legacy DB"
+        Store-->>Caller: "Exit 1 (ConflictError: foreign_directory) before server.lock"
     end
-    Agent->>Daemon: "5. HTTP Request (e.g. POST /api/v1/issues)"
-    Daemon->>StoreLock: "6. Acquire RLock + fcntl.flock(LOCK_EX)"
-    Daemon->>SQLite: "7. Verify PRAGMA quick_check(1), issues_fts & meta.disk_sig"
-    alt "Out-of-band git pull or SQLite corruption detected"
-        Daemon->>SQLite: "7a. Auto-wipe if corrupt & _rebuild_index_unlocked() + resync next_*_seq"
+    CLI->>Lock: "flock(LOCK_EX)"
+    CLI->>Daemon: "Allocate ephemeral free port and Popen detached child"
+    Daemon->>Store: "create_app(data_dir) -> verify provenance and migrate FTS5"
+    loop "Poll until timeout (default 15.0s, 50ms interval)"
+        CLI->>Daemon: "GET /api/health (proxies bypassed)"
+        Daemon-->>CLI: "200 OK (status=ok, data_dir, pid)"
     end
-    Daemon->>Disk: "8. Write issue.json, history.jsonl & config.json via .tmp + os.replace()"
-    Daemon->>SQLite: "9. Update issues, issue_tags, issue_components, issue_links, issues_fts & disk_sig"
-    Daemon->>StoreLock: "10. Commit SQLite & release LOCK_EX"
-    Daemon-->>Agent: "11. Return enriched JSON (HTTP 201)"
-    Agent-->>Agent: "12. Render Rich Panel/Table or emit_json() and exit 0"
+    CLI->>CLI: "Atomic write server.pid and server.json"
+    CLI->>Lock: "flock(LOCK_UN)"
+    CLI-->>Caller: "JSON result with url, pid, data_dir, log_file"
 ```
 
-### 4.3 Execution Flow Details
-1. **Zero-Arg & Early-Exit Flow (`itrack.py`, `L3574–3600`):**
-   - `extract_global_flags_and_surface(argv, parser)` (`L253–343`) scans raw `sys.argv[1:]` before `argparse.parse_args()`, extracting `--json` and `--root` from **any** position prior to `--` while recording the canonical subcommand path and `--*` flags to `$ITRACK_SURFACE_LOG` (`record_cli_surface`, `L346–362`).
-   - `-V` / `--version` prints `itrack 2.0.0` (or `{"name": "itrack", "version": "2.0.0"}` in `--json` mode) and exits `0` **without** requiring a Git root.
-   - `-h` / `--help` delegates directly to `argparse` help output and exits `0` **without** requiring a Git root.
-   - Invoking `python itrack.py` with **zero subcommands** validates Law 2 Git-root (`resolve_and_check_git_root`), then prints the complete programmatic Markdown manual (`render_zero_arg_manual`, `L3561–3566`) or structured JSON catalog (`--json`) and exits `0` **without** requiring `itrack init` or spawning a daemon.
-2. **Cold-Start Stampede Protection (`itrack.py`, `L527–608`):**
-   - When 15+ concurrent agent processes invoke `itrack.py` simultaneously against a cold workspace, all processes contend on `fcntl.flock(LOCK_EX)` over `itrack-issues/.runtime/daemon-spawn.lock`.
-   - The first process spawns `itrack-server.py --root <repo> --host 127.0.0.1 --port <port>` (`start_new_session=True`, stdout/stderr redirected to `.runtime/daemon.log`) and polls `probe_daemon()` every `40ms` up to `12.0s`.
-   - Subsequent processes acquire `daemon-spawn.lock`, immediately see the live daemon via `probe_daemon()`, and reuse it without spawning duplicate servers.
-
 ---
 
-## 5. Module-by-Module Functional Breakdown
+## 5. Data Architecture, Schemas & State Management
 
-### 5.1 `itrack.py` (`3,632` lines, `159,547` bytes) — CLI Client, Rich TUI & Daemon Manager
-- **Constants, Styles & Error Model (`L31–232`):**
-  - Canonical enum lists (`L33–60`), `EXIT_CODE_DOCS` (`L61–68`), Rich color maps (`STATE_STYLES`, `PRIORITY_STYLES`, `SEVERITY_STYLES`, `L70–99`), `CLIError(message, error_code, exit_code)` (`L107–114`), `http_status_to_exit_code` (`L121–130`), `normalize_ref_str` & `encode_ref` (`L133–144`), `parse_issue_refs` (`L167–181`, smartly distinguishes comma-separated keys `ITR-1,ITR-2` from an actual on-disk issue folder whose name contains a comma!), `default_actor` (`L184–204`), `handle_cli_error` (`L212–222`), and `require_yes` (`L225–231`).
-- **Position-Independent Flag Extractor & CLI Surface Telemetry (`L239–362`):**
-  - `extract_global_flags_and_surface` (`L253–343`) walks the subparser tree to extract `--json` and `--root` regardless of whether the caller writes `itrack.py --json issue list` or `itrack.py issue list --json`, and `record_cli_surface` (`L346–362`) appends `{"kind": "cli_exec", "command": ..., "flags": ...}` to `$ITRACK_SURFACE_LOG`.
-- **Pre-Flight Guards (`L370–439`):**
-  - `detect_git_toplevel_hint` (`L370–388`), `resolve_and_check_git_root` (`L391–427`, exit `2`), and `ensure_workspace_initialized` (`L430–439`, exit `3`).
-- **Daemon Lifecycle & HTTP Client (`L447–780`):**
-  - `probe_daemon` (`L486–506`, checks `daemon.json`, `os.kill(pid, 0)`, and `GET /api/v1/health` with `2.0s` timeout and exact `repo_root` match), `locate_server_script` (`L509–513`), `spawn_daemon` (`L527–608`), `ensure_daemon` (`L610–616`), `stop_daemon` (`L619–666`, posts `/api/v1/shutdown`, polls `3.5s`, escalates to `SIGTERM` + `2.0s` poll, unlinks `daemon.json`), `ITrackClient` (`L669–754`, `timeout=30.0`, `trust_env=False`), `validate_upload_paths` & `open_multipart_files` (`L757–780`).
-- **Rich TUI Renderers (`L788–1036`):**
-  - `make_bar` & `render_time_bar` (`L806–820`), `render_issues_table` (`L823–862`), `render_comment_panel` (`L865–911`, including `[deleted attachment: ATT-X (filename)]` strike-through rendering for tombstoned attachments), and `render_issue_detail` (`L914–1036`).
-- **Command Handlers (`L1044–2918`):**
-  - Workspace & System: `cmd_init` (`L1063–1174`), `cmd_status` (`L1177–1199`), `cmd_reindex` (`L1202–1212`), `_parse_config_value` & `cmd_config` (`L1215–1252`), `cmd_server` (`L1255–1313`), `cmd_ui` (`L1316–1392`), `cmd_stats` (`L1395–1444`), `_populate_rich_tree` & `cmd_tree` (`L1447–1479`), `cmd_search` (`L1482–1499`), `cmd_board` (`L1502–1557`), `cmd_history` (`L1560–1587`).
-  - Entity Groups: `_read_markdown_source` (`L1595–1626`, mutually exclusive text / file / stdin reader), `_parse_key_val_pairs` (`L1629–1650`), `cmd_issue` (`L1653–2082`), `cmd_comment` (`L2085–2220`), `cmd_attach` (`L2223–2312`), `cmd_link` (`L2315–2365`), `cmd_tag` (`L2368–2422`), `cmd_sprint` (`L2425–2567`), `cmd_milestone` (`L2570–2668`), `cmd_view` (`L2671–2770`), `cmd_worklog` (`L2773–2834`), `cmd_bulk` (`L2837–2918`).
-- **Parser, Programmatic Manual & Entrypoint (`L2926–3632`):**
-  - `CLIArgumentParser` (`L2926–2930`, overrides `error()` to raise `CLIError(..., exit_code=1)` instead of `argparse`'s default exit `2`, preserving exit `2` strictly for Law 2 Git-root failures), `build_parser` (`L2933–3394`), `collect_parser_catalog` (`L3402–3443`), `generate_manual_markdown` (`L3446–3527`), `build_manual_payload` & `render_zero_arg_manual` (`L3530–3566`), and `main` (`L3574–3628`).
-
-### 5.2 `itrack-server.py` (`8,767` lines, `411,736` bytes) — Daemon, StorageEngine, iQL & Offline SPA
-- **Section 1: Canonical Enums, Ranks & Constants (`L38–143`):**
-  - `CATEGORIES`, `STATES`, `PRIORITIES`/`PRIORITY_RANKS`, `SEVERITIES`/`SEVERITY_RANKS`, `RESOLUTIONS`, `LINK_TYPES`/`INVERSE_LINK_TYPES`, `PRESET_TABS`, `SWIMLANES`, `TERMINAL_STATES`, `GITIGNORE_CONTENT`, `IMAGE_EXTENSIONS` (8 extensions), `TEXT_PREVIEW_EXTENSIONS` (27 extensions).
-- **Section 2: Normalization, Validation & Pre-Flight Helpers (`L146–569`):**
-  - Enum normalizers (`L162–237`), `validate_issue_name` (`L240–256`), `validate_calendar_date` (`L259–271`), `validate_story_points` (`L274–283`), `validate_estimate_minutes` (`L286–302`), `parse_duration_minutes` (`L304–331`), `sanitize_filename` (`L334–345`), `is_image_file` & `is_text_previewable` (`L348–365`), `detect_default_user` (`L368–383`), `resolve_raw_root_arg` & `check_and_resolve_git_root` (`L386–440`), `default_config_dict` (`L443–474`), `_atomic_write_bytes` & `_atomic_write_json_standalone` (`L477–488`), `init_workspace_on_disk` (`L491–549`), and `record_surface_event` (`L552–568`).
-- **Section 3: Recursive-Descent iQL Engine (`L571–1272`):**
-  - `IQLError` (`L575–580`), `Token` (`L582–590`), `IQL_KEYWORDS` (`L592–594`), `FIELD_ALIASES` (`L596–651`), `ORDER_SQL_MAP` (`L653–673`), `IQLLexer` (`L676–750`), `resolve_iql_date` (`L753–788`), `build_fts_match_expr` (`L790–810`), `IQLParser` (`L813–990`), `parse_iql` (`L992–994`), and `IQLCompiler` (`L997–1271`).
-- **Section 4: `StorageEngine` (`L1274–4825`):**
-  - Locking & SQLite/FTS5 self-healing (`L1278–1900`), dual addressing & computed issue/comment enrichment (`L1903–2072`), config/status/stats/tree (`L2077–2369`), internal tag/sprint/milestone/view/collision/cycle/AC helpers (`L2375–2506`), filtered/paginated `query_issues` & `get_board` (`L2511–2793`), issue CRUD/rename/clone/archive/delete/history/context (`L2799–3483`), description embeds, unified attachments & rich comments (`L3490–3989`), bidirectional links, worklogs & bulk update/delete (`L3994–4272`), and tags/sprints/milestones/saved views CRUD (`L4278–4825`).
-- **Section 5: FastAPI Application Factory & Routes (`L4827–5466`):**
-  - Multipart/JSON request helpers (`L4831–4882`) and `create_app` (`L4885–5465`) registering `lifespan`, `CORSMiddleware`, `surface_telemetry_middleware`, 4 UI/favicon routes, and all 67 `/api/v1/*` routes.
-- **Section 6: Embedded Air-Gapped Offline Web UI (`SPA_HTML`, `L5468–8666`):**
-  - Complete single-file HTML5, dark/light CSS variables, layout, 8 views + permalink view, 10 modal/drawer surfaces, XSS-safe Markdown engine, Kanban drag-and-drop, 3-method image embedding, hash router, keyboard shortcuts, and `window.__itrackTelemetry`.
-- **Section 7: CLI Entrypoint & Pre-Bound Socket (`L8669–8767`):**
-  - `build_arg_parser` (`L8673–8715`) and `main` (`L8718–8764`).
-
-### 5.3 `tests/` Verification Harness (`12` files, `15,185` lines, `88` tests)
-- **`tests/conftest.py` (`252` lines):**
-  - `LiveUISession` dataclass (`L30–59`), `_is_allowed_local_url` (`L61–67`, restricts browser requests strictly to `127.0.0.1`, `localhost`, `::1`, `data:`, `blob:`, `about:`), `_is_expected_api_4xx_resource_notice` (`L70–84`), and three pytest fixtures: `git_repo` (`L87–95`), `workspace` (`L98–107`), and `live_ui` (`L110–252`, launches headless Chromium at `1440x900` with clipboard permissions, injects `beforeunload` `sessionStorage` telemetry accumulator across `page.reload()`, fails teardown on any JS console error, uncaught `pageerror`, HTTP `5xx`, non-aborted request failure, or external CDN network call, and harvests browser telemetry into `$ITRACK_SURFACE_LOG`).
-- **`tests/helpers.py` (`1,664` lines):**
-  - Canonical contract constants & `assert_clean_repo_root` (`L39–262`).
-  - Git & `/proc` process management (`L269–599`): `init_git_repo`, `create_git_worktree`, `_is_pid_running` (filters zombie `Z` processes via `/proc/<pid>/stat`), `find_itrack_daemons`, `find_headless_browsers`, `_terminate_pid_gracefully` (`SIGTERM` -> `SIGKILL`), `cleanup_repo_daemon`, `reap_all_test_daemons`.
-  - Surface telemetry I/O (`L606–707`): `record_surface_event`, `read_surface_events`, `harvest_browser_telemetry`.
-  - CLI subprocess wrapper & workspace harness (`L715–969`): `CLIResult`, `run_itrack_cli` (`python -B`, records early-exit `-h`/`-V`/`--json`/`--root` hints), `ITrackWorkspace`.
-  - Standards-compliant binary/text asset generators (`L976–1300`): `sha256_file`, `make_png` (valid zlib IHDR/IDAT/IEND RGB PNG), `make_svg`, `make_jpg` (valid Baseline DCT SOF0 JFIF JPEG with Huffman tables), `make_webp` (valid RIFF VP8L lossless WebP), `make_pdf` (valid `%PDF-1.4` with exact `xref` offsets), `make_zip` (deterministic timestamps), `make_json_file`, `make_text_file`, `make_zero_byte_file`, `make_random_binary`.
-  - Dynamic AST/app/SPA surface introspectors (`L1307–1664`): `load_module_from_path`, `introspect_cli_surface`, `introspect_api_routes`, `normalize_route_shape`, `_extract_js_api_paths`, `introspect_spa_surface`, `compute_surface_audit`.
-- **`tests/run_all.py` (`879` lines):**
-  - Orchestrates `--all` in a **3-Stage Pipeline** (`_partition_all_stages`, `L358–369`):
-    - **Stage 1 (Parallel `ThreadPoolExecutor`, `STAGE1_MAX_WORKERS = 4`):** `test_01`, `test_02`, `test_04`, `test_05`, `test_06`, `test_03`, `test_07` (ordered by `_STAGE1_LAUNCH_PRIORITY`, `L335–343`).
-    - **Stage 2 (Isolated Solo Process):** `test_09_concurrent_agent_stress_and_self_healing.py` (spawns up to 24 concurrent worker processes without competing with Stage 1).
-    - **Stage 3 (Final Gate Process):** `test_08_bidirectional_cli_ui_parity_and_100pct_gate.py` (verifies UI<->CLI parity and cumulative surface coverage after Stages 1 & 2 have populated `/tmp/itrack_coverage/surface_events.jsonl`).
-  - Injects `/tmp/itrack_coverage/sitecustomize.py` (`coverage.process_startup()`) via `PYTHONPATH` + `COVERAGE_PROCESS_START` so every CLI subprocess and background `itrack-server.py` daemon writes parallel `.coverage.*` shards, gracefully reaps daemons (`SHARD_FLUSH_WAIT_SEC = 0.5`), combines shards, enforces **`>= 95.0%` Python line coverage** on `itrack.py`, `itrack-server.py`, and combined total, enforces **100% surface coverage** across all 5 surface dimensions + 0 orphan SPA endpoints, and verifies Clean-Root + zero leaked processes.
-- **All 9 Test Suites (`88` total `test_*` functions):**
-  1. `tests/test_01_guardrails_config_server_and_manual.py` (`1,887` lines, **17 tests**): `test_law1_clean_repository_root_and_requirements_footprint`, `test_law2_outside_git_root_exits_2_cli_and_server`, `test_law2_git_subdirectory_hint_and_root_overrides_and_version`, `test_spaces_and_unicode_in_repo_path`, `test_git_worktree_dot_git_file_support`, `test_symlink_to_git_root_support`, `test_exit_code_3_before_init_creates_nothing_and_spawns_no_daemon`, `test_init_layout_idempotency_and_prefix_title_validation`, `test_status_and_reindex_including_deleted_sqlite_rebuild`, `test_config_show_set_all_keys_and_reject_invalid_values`, `test_server_lifecycle_custom_ports_and_stale_dead_pid_recovery`, `test_ui_no_browser_custom_port_and_foreground_sigint`, `test_zero_arg_manual_completeness_and_all_help_subcommands`, `test_manual_executable_quickstart_runs_end_to_end_zero_drift`, `test_server_direct_init_idempotency_and_preinit_exit3`, `test_cli_inprocess_unit_branches_daemon_spawner_stop_and_renderers`, `test_cli_end_to_end_remaining_branches_show_badges_and_human_outputs`.
-  2. `tests/test_02_issue_crud_every_field_set_edit_and_clear.py` (`1,303` lines, **14 tests**): `test_02_exhaustive_categories_create_and_edit`, `test_02_exhaustive_workflow_states_hyphenated_and_spaced`, `test_02_exhaustive_priorities_severities_and_resolutions`, `test_02_description_sources_embeds_and_clear`, `test_02_acceptance_criteria_create_mutate_and_clear`, `test_02_people_tags_and_components_lifecycle`, `test_02_custom_fields_set_edit_unset_and_clear`, `test_02_parent_sprint_milestone_points_estimate_and_due_overdue_lifecycle`, `test_02_invalid_dates_numbers_and_enums_rejected`, `test_02_illegal_names_duplicates_conflicting_flags_and_not_found`, `test_02_dual_addressing_across_all_issue_commands`, `test_02_issue_clone_archive_unarchive_and_context_pack`, `test_02_issue_delete_confirmation_and_cascading_cleanup`, `test_02_human_rich_output_parity_and_git_status_porcelain_cleanliness`.
-  3. `tests/test_03_folder_renames_with_spaces.py` (`756` lines, **5 tests**): `test_01_heavily_populated_issue_rename_preserves_all_state_files_links_fts_and_history`, `test_02_rename_via_issue_edit_standalone_and_combined_with_metadata_and_key_rename`, `test_03_chained_cyclic_renames_alpha_to_beta_to_gamma_to_alpha`, `test_04_case_only_renames_and_noop_same_name_rename`, `test_05_collision_rollback_and_invalid_or_missing_rename_rejection`.
-  4. `tests/test_04_rich_comments_embeds_and_attachments_matrix.py` (`1,204` lines, **9 tests**): `test_01_comment_add_and_edit_input_modes_rich_markdown_xss_and_dual_addressing`, `test_02_comment_validation_exit_codes_and_spa_api_xss_safety`, `test_03_description_inline_embeds_png_svg_jpg_webp_and_single_embed_deletion`, `test_04_comment_inline_embeds_png_svg_jpg_webp_and_dual_deletion_commands`, `test_05_comment_scoped_non_image_attachments_matrix_and_selective_deletion`, `test_06_whole_issue_attachments_full_lifecycle_scopes_info_preview_and_delete`, `test_07_cross_linking_issue_attachments_zero_duplication_unlink_and_deleted_tombstones`, `test_09_rich_tui_deleted_linked_attachment_tombstone_text_preserved`, `test_08_full_comment_edit_history_fts5_purge_and_comment_delete_isolation`.
-  5. `tests/test_05_hierarchy_links_search_pagination_and_agile.py` (`2,539` lines, **27 tests**): `test_links_all_six_types_bidirectional_disk_sync_and_dual_addressing`, `test_links_and_hierarchy_exit_5_conflicts_and_cycles`, `test_tree_json_hierarchy`, `test_tree_human_renders_hierarchy_nodes`, `test_scale_80_preset_tabs_exact_membership`, `test_scale_80_issue_list_all_filter_flags`, `test_scale_80_issue_list_all_13_sort_fields_asc_and_desc`, `test_scale_80_pagination_boundaries_and_invalid_pages`, `test_scale_80_search_all_16_iql_operators_custom_fields_and_fts5`, `test_fts5_immediate_scrub_on_attachment_comment_and_issue_delete`, `test_board_all_swimlanes_filters_and_wip_limit_warnings`, `test_tags_lifecycle_rename_propagation_and_delete_scrub`, `test_sprint_lifecycle_and_incomplete_rollover_to_sprint_and_backlog`, `test_milestone_lifecycle_and_delete_issue_scrub`, `test_saved_views_crud_and_paginated_run`, `test_worklogs_duration_math_progress_and_delete`, `test_history_chronological_audit_trail_and_field_diffs`, `test_bulk_update_fields_by_issues_and_query_and_bulk_delete`, `test_bulk_update_archive_and_unarchive`, `test_stats_json_and_rich_tables`, `test_stats_human_summary_open_inprogress_completed_counts`, `test_server_validators_parsers_and_git_root_branches`, `test_iql_lexer_parser_compiler_date_macros_empty_and_negative_branches`, `test_reindex_self_heal_corrupt_sqlite_and_sequence_resync`, `test_api_issues_filters_tree_and_config_exhaustive`, `test_api_issue_patch_mutations_context_and_unified_attachment_deletes`, `test_api_agile_and_saved_views_validation_and_edge_branches`.
-  6. `tests/test_06_real_world_human_and_agent_workflows.py` (`1,025` lines, **3 tests**): `test_workflow_a_sev1_production_bug_triage_agent_rca_embed_swap_qa_reopen_and_archive`, `test_workflow_b_multi_epic_sprint_planning_blockers_saved_views_and_rollover`, `test_workflow_c_security_incident_sensitive_purge_clones_rename_and_agent_context_pack`.
-  7. `tests/test_07_playwright_full_web_ui_every_feature.py` (`1,511` lines, **5 tests**): `test_01_app_shell_navigation_theme_shortcuts_and_permalink_routing`, `test_02_create_modal_and_issue_detail_every_field_clear_rename_lifecycle`, `test_03_rich_comments_three_embed_methods_clipboard_paste_and_attachments`, `test_04_issues_list_tabs_filters_iql_search_sorting_pagination_and_bulk_ops`, `test_05_kanban_hierarchy_tags_sprints_milestones_views_worklogs_history_analytics_settings`.
-  8. `tests/test_08_bidirectional_cli_ui_parity_and_100pct_gate.py` (`1,457` lines, **3 tests**): `test_01_ui_to_cli_round_trip`, `test_02_cli_to_ui_round_trip`, `test_03_automated_100pct_surface_and_endpoint_parity_gate`.
-  9. `tests/test_09_concurrent_agent_stress_and_self_healing.py` (`708` lines, **5 tests**): `test_01_fifteen_process_cold_start_daemon_stampede`, `test_02_twenty_four_process_parallel_issue_creation_swarm`, `test_03_twenty_worker_single_issue_rich_comment_embed_and_worklog_blitz`, `test_04_concurrent_folder_rename_with_spaces_under_heavy_cli_and_http_fire`, `test_05_out_of_band_git_pull_corrupt_sqlite_and_stale_pid_self_healing`.
-
----
-
-## 6. Data Models, Schemas & Persistence
-
-### 6.1 Canonical Enumerations & File Type Registries (`itrack-server.py`, `L42–143`)
-- **`CATEGORIES` (13):** `epic`, `story`, `task`, `subtask`, `bug`, `feature`, `improvement`, `refactor`, `spike`, `incident`, `security`, `chore`, `docs`.
-- **`STATES` (12):** `triage`, `backlog`, `todo`, `ready`, `in-progress`, `in-review`, `in-qa`, `on-hold`, `blocked`, `done`, `cancelled` (input alias `canceled` normalizes to `cancelled`), `archived`.
-  - **`TERMINAL_STATES` (3):** `done`, `cancelled`, `archived`.
-- **`PRIORITIES` (5) & `PRIORITY_RANKS`:** `critical` (`5`), `high` (`4`), `medium` (`3`), `low` (`2`), `trivial` (`1`).
-- **`SEVERITIES` (5) & `SEVERITY_RANKS`:** `sev1` (`5`), `sev2` (`4`), `sev3` (`3`), `sev4` (`2`), `sev5` (`1`).
-- **`RESOLUTIONS` (6 + `null`):** `fixed`, `wont-fix` (input alias `wontfix`), `duplicate`, `cannot-reproduce`, `by-design`, `obsolete` (inputs `""`, `"none"`, `"null"`, `"unset"`, `"clear"` clear to `null`).
-- **`LINK_TYPES` (6 outbound) & `INVERSE_LINK_TYPES` (8 total):**
-  - `blocks` <-> `blocked-by`
-  - `blocked-by` <-> `blocks`
-  - `relates-to` <-> `relates-to`
-  - `duplicates` -> `duplicated-by` (reverse: `duplicated-by` -> `duplicates`)
-  - `parent-of` -> `child-of` (reverse: `child-of` -> `parent-of`; adding `parent-of` also sets `target_issue["parent"] = source_key`, and removing either clears `parent`)
-  - `clones` -> `cloned-from` (reverse: `cloned-from` -> `clones`)
-- **`PRESET_TABS` (8):** `active`, `open`, `in-progress`, `blocked`, `completed`, `cancelled`, `archived`, `all`.
-- **`SWIMLANES` (5):** `none`, `category`, `priority`, `assignee`, `sprint`.
-- **`IMAGE_EXTENSIONS` (8):** `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.svg`, `.bmp`, `.ico`.
-- **`TEXT_PREVIEW_EXTENSIONS` (27):** `.txt`, `.log`, `.md`, `.json`, `.jsonl`, `.yaml`, `.yml`, `.toml`, `.ini`, `.cfg`, `.py`, `.js`, `.ts`, `.tsx`, `.jsx`, `.html`, `.css`, `.svg`, `.xml`, `.csv`, `.sql`, `.sh`, `.bash`, `.diff`, `.patch`, `.env`, `.rst`.
-
-### 6.2 Workspace `config.json` Schema (`itrack-server.py`, `L443–474`, `L1811–1833`, `L2081–2202`; `itrack.py`, `L1109–1137`)
-| Key | JSON Type | Default | Mutability & Validation Rules |
-|---|---|---|---|
-| `project_prefix` | `string` | `"ITR"` | Mutable via `project_prefix` or `prefix`. Server regex: `^[A-Z][A-Z0-9]{0,9}$` (`1..10` chars); CLI `init` regex: `^[A-Z][A-Z0-9]{1,9}$` (`2..10` chars). Existing issue keys remain unchanged when updated. |
-| `project_title` | `string` | `"iTrack Workspace"` | Mutable via `project_title`, `title`, or `project_name`. Non-empty trimmed string (`1..120` chars on CLI `init`). |
-| `default_category` | `string` | `"task"` | Mutable; must be in `CATEGORIES`. |
-| `default_state` | `string` | `"backlog"` | Mutable; must be in `STATES`. |
-| `default_priority` | `string` | `"medium"` | Mutable; must be in `PRIORITIES`. |
-| `default_severity` | `string` | `"sev3"` | Mutable; must be in `SEVERITIES`. |
-| `default_assignee` | `string \| null` | `null` | Mutable; `""`, `"none"`, `"null"` normalize to `null`. |
-| `wip_limits` | `object` (`{state: int}`) | `{}` | Mutable as full object or dotted `wip_limits.<state>`. Keys must be valid `STATES`; integer `> 0` sets limit, `0` / `""` / `"none"` / `"null"` removes key, `< 0` raises HTTP 400. |
-| `preferences` | `object` | `{"theme": "dark", "page_size": 25, "default_swimlane": "none"}` | Mutable via `preferences` merge or dotted `preferences.<key>`: `theme` in `{"dark", "light"}`, `page_size` in `1..500`, `default_swimlane` in `SWIMLANES`. |
-| `next_issue_seq` | `integer` | `1` | Read-only (HTTP 400 on `PATCH`); monotonic sequence counter for `<PREFIX>-<seq>`. |
-| `next_att_seq` | `integer` | `1` | Read-only; shared counter for all `ATT-<seq>` across issue attachments, description embeds, comment embeds, and comment attachments. |
-| `next_comment_seq` | `integer` | `1` | Read-only; workspace-wide counter for `CMT-<seq>`. |
-| `next_link_seq` | `integer` | `1` | Read-only; counter for `LNK-<seq>`. |
-| `next_worklog_seq` | `integer` | `1` | Read-only; counter for `WL-<seq>`. |
-| `next_history_seq` | `integer` | `1` | Read-only; counter for `HST-<seq>`. |
-| `next_sprint_seq` | `integer` | `1` | Read-only; counter for `SPR-<seq>`. |
-| `next_milestone_seq` | `integer` | `1` | Read-only; counter for `MIL-<seq>`. |
-| `next_view_seq` | `integer` | `1` | Read-only; counter for `VIEW-<seq>`. |
-| `created_at` | `string` | UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`) | Creation timestamp. |
-| `updated_at` | `string` | UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`) | Updated on any config change or sequence increment. |
-| `version` & `sequences` *(CLI-init artifact)* | `string` / `object` | `"2.0.0"` / `{"issue":0, "comment":0, "attachment":0, "link":0, "worklog":0, "history":0, "sprint":0, "milestone":0, "view":0}` | **As-Is Nuance:** When initialized via `itrack.py init` (`L1109–1136`), `cmd_init` initially writes `"version": "2.0.0"` and this vestigial 9-key `"sequences"` dict; when `ensure_daemon()` starts `StorageEngine` (`L1811–1833` / `init_workspace_on_disk` `L520–526`), the server preserves those keys while reading/incrementing only the canonical `next_*_seq` integer keys. |
-
-### 6.3 Issue `issue.json` Schema (`itrack-server.py`, `L2874–2910`, `L1974–2058`)
-
-#### A. Persisted Fields in `issues/<Exact Issue Name>/issue.json` (30 Fields)
-| Field | JSON Type | Default | Validation & Persistence Semantics |
-|---|---|---|---|
-| `key` | `string` | `"<PREFIX>-<seq>"` | Immutable identifier (e.g. `"ITR-1"`). |
-| `seq` | `integer` | `next_issue_seq` | Monotonic creation sequence (`>= 1`). |
-| `name` | `string` | Required (`name` or `title`) | Trimmed `1..180` chars; spaces & Unicode allowed; rejects empty, `..`, `/`, `\`, `\x00`, ASCII `< 32` or `127`, and `.rename_tmp_*`. Case-insensitively unique across workspace. |
-| `folder` | `string` | Equals `name` | Directory basename under `itrack-issues/issues/`. Auto-healed to `idir.name` on reindex if folder was renamed manually on disk (`L1750–1753`). |
-| `category` | `string` | `config.default_category` | `CATEGORIES` enum (spelled/spaced inputs normalized via `_hyphenate`). |
-| `state` | `string` | `config.default_state` | `STATES` enum. Transitioning to `"archived"` records `previous_state` and sets `archived: true`. |
-| `previous_state` | `string \| null` | `null` | Last non-archived state restored by `unarchive_issue()` (`L3340`). |
-| `archived` | `boolean` | `false` | `true` iff issue is archived (`state == "archived"`). |
-| `priority` | `string` | `config.default_priority` | `PRIORITIES` enum. |
-| `priority_rank` | `integer` | `PRIORITY_RANKS[priority]` | `1..5` numeric rank stored for fast sorting/comparison. |
-| `severity` | `string` | `config.default_severity` | `SEVERITIES` enum. |
-| `severity_rank` | `integer` | `SEVERITY_RANKS[severity]` | `1..5` numeric rank. |
-| `resolution` | `string \| null` | `null` | `RESOLUTIONS` enum or `null`. |
-| `description` | `string` | `""` | Markdown text; inline embeds use `![alt](attachment://ATT-<seq>)`. |
-| `description_embeds` | `array<AttachmentMeta>` | `[]` | Inline images uploaded via `/embeds` (`scope == "description_embed"`), stored in `issues/<name>/attachments/`. |
-| `acceptance_criteria` | `array<{id, text, checked}>` | `[]` | Items `{"id": "AC-1", "text": str, "checked": bool}`. Supports `- [x] text` input parsing and granular `add_ac`, `edit_ac`, `check_ac`, `uncheck_ac`, `remove_ac` (by `AC-N` or 1-based index), `clear_ac`. |
-| `assignee` | `string \| null` | `config.default_assignee` | Trimmed username; `""`, `"none"`, `"null"`, `"unassigned"` normalize to `null`. |
-| `reporter` | `string \| null` | `actor` (`default_user`) | Trimmed username; `""`, `"none"`, `"null"` normalize to `null`. |
-| `tags` | `array<string>` | `[]` | Case-insensitively deduplicated; unseen tags auto-register in `tags.json` rotating palette `["#3b82f6","#10b981","#f59e0b","#ef4444","#8b5cf6","#ec4899","#06b6d4","#84cc16"]` (`L2393`). |
-| `components` | `array<string>` | `[]` | Case-insensitively deduplicated component strings. |
-| `parent` | `string \| null` | `null` | Parent issue `key`. Validated for existence (`404`) and ancestor cycle freedom (`409`, `_check_parent_cycle_unlocked`, `L2445–2462`). |
-| `sprint` | `string \| null` | `null` | Assigned `SPR-<seq>` ID (resolved by ID or sprint name; `"backlog"`/`"none"`/`"null"` -> `null`). |
-| `milestone` | `string \| null` | `null` | Assigned `MIL-<seq>` ID (resolved by ID or milestone name). |
-| `story_points` | `number \| null` | `null` | Finite float `>= 0` rounded to 2 decimal places (`validate_story_points`, `L274–283`). |
-| `estimate_minutes` | `integer \| null` | `null` | Integer `>= 0` (accepts duration strings: `1w=2400`, `1d=480`, `1h=60`, `1m=1`, `L289–291`, `L327`). |
-| `logged_minutes` | `integer` | `0` | Sum of `worklogs[*].minutes`. |
-| `due_date` | `string \| null` | `null` | Strict `YYYY-MM-DD` calendar date (`dt.date.fromisoformat`, `L259–271`). |
-| `custom_fields` | `object` | `{}` | Arbitrary JSON dictionary (`set_fields`, `unset_fields`, `replace_custom_fields`, `clear_fields`). |
-| `attachments` | `array<AttachmentMeta>` | `[]` | Whole-issue attachments (`scope == "issue"`), stored in `issues/<name>/attachments/`. |
-| `deleted_attachments` | `object` | `{}` | Map `{"ATT-N": {"id": "ATT-N", "filename": str, "deleted_at": iso_ts}}` recorded whenever a `scope=="issue"` attachment is deleted (`L3729–3733`). |
-| `links` | `array<LinkEntry>` | `[]` | Items `{"id": "LNK-N", "type": str, "direction": "outbound"\|"inbound", "target_key": str, "target_name": str, "created_at": iso_ts}`. |
-| `worklogs` | `array<WorklogEntry>` | `[]` | Items `{"id": "WL-N", "author": str, "minutes": int (>0), "note": str, "created_at": iso_ts}`. |
-| `cloned_from` | `string \| null` | `null` | Source issue `key` when created via `clone_issue()`. |
-| `created_at` | `string` | `now_iso()` | UTC ISO-8601 creation timestamp. |
-| `updated_at` | `string` | `now_iso()` | UTC ISO-8601 last-modified timestamp. |
-
-#### B. Runtime-Enriched Issue Fields Returned by API (`_enrich_issues_unlocked`, `L1974–2058`)
-- `is_overdue` (`boolean`): `bool(due_date and due_date < today_iso() and state not in TERMINAL_STATES)`.
-- `unresolved_blockers` (`array<string>`): Keys of issues blocking this issue whose current state is not in `TERMINAL_STATES`.
-- `is_blocked` (`boolean`): `(state in ("blocked", "on-hold")) or (len(unresolved_blockers) > 0 and state not in TERMINAL_STATES)`.
-- `subtasks` (`array<{key, name, state, priority, assignee, completed}>`): Direct child issues ordered by `seq ASC`.
-- `subtask_progress` (`{total: int, completed: int, pct: float}`): Completion summary across `subtasks`.
-- `ac_progress` (`{total: int, checked: int, pct: float}`): Checklist progress across `acceptance_criteria`.
-- `time_progress` (`{estimate_minutes: int|null, logged_minutes: int, pct: float}`): Logged vs estimated time (`pct` capped at `100.0`).
-- `comments` (`array<EnrichedComment>`) & `comment_count` (`integer`): All comments from `comments/CMT-*/comment.json` ordered by `(seq, created_at, id)`.
-
-### 6.4 History, Comments, Attachments, Agile & Daemon Schemas
-1. **`issues/<name>/history.jsonl` (`_append_history`, `L1848–1870`):**
-   - One JSON object per line: `{"id": "HST-<seq>", "timestamp": "YYYY-MM-DDTHH:MM:SSZ", "actor": str, "action": str, "diffs": [{"field": str, "old": any, "new": any}]}`.
-   - Recorded actions: `created`, `updated`, `renamed`, `archived`, `unarchived`, `description_embed_added`, `description_embed_deleted`, `attachment_added`, `attachment_deleted`, `comment_added`, `comment_updated`, `comment_deleted`, `link_added`, `link_removed`, `worklog_added`, `worklog_deleted`.
-2. **`AttachmentMeta` (`_store_file_bytes_unlocked`, `L3517–3531`):**
-   - `{"id": "ATT-<seq>", "filename": display_name, "stored_name": "ATT-<seq>_<safe_suffix>", "mime_type": str, "size_bytes": int, "sha256": hex64, "scope": "issue"|"description_embed"|"comment_embed"|"comment", "is_image": bool, "uploaded_by": str, "created_at": iso_ts, "comment_id"?: "CMT-<seq>"}`.
-   - `GET /api/v1/issues/{ref}/attachments/{att_id}` adds `"issue_key": str`, `"exists_on_disk": bool`, and `"preview_text": str | null` (first `65,536` bytes decoded UTF-8 if `is_text_previewable()`).
-3. **`issues/<name>/comments/CMT-<seq>/comment.json` (`L3839–3851`, `_enrich_comment` `L1943–1972`):**
-   - Persisted: `{"id": "CMT-<seq>", "seq": int, "issue_key": str, "author": str, "body": str, "embeds": [AttachmentMeta], "attachments": [AttachmentMeta], "linked_attachment_ids": ["ATT-1", ...], "edit_history": [{"edited_at": iso_ts, "actor": str, "previous_body": str}], "created_at": iso_ts, "updated_at": iso_ts}`.
-   - Enriched on read: `"linked_attachments"` resolves each ID in `linked_attachment_ids` against `issue.attachments` (`{"linked": true, "deleted": false, ...}`) or `issue.deleted_attachments` (`{"id": id, "filename": filename, "linked": true, "deleted": true, "deleted_at": ts}`), preserving human-readable tombstones without duplicating file bytes on disk.
-4. **`tags.json` (`L4306–4312`, `L4288–4290`):**
-   - Persisted: `{"tags": [{"name": str, "color": "#RRGGBB", "description": str, "created_at": iso_ts, "updated_at": iso_ts}]}`; enriched on `GET /api/v1/tags` with `"issue_count": int`.
-5. **`sprints.json` (`L4440–4452`, `_enrich_sprint_unlocked` `L4391–4408`):**
-   - Persisted: `{"sprints": [{"id": "SPR-<seq>", "seq": int, "name": str, "goal": str, "state": "planned"|"active"|"completed", "start_date": str|null, "end_date": str|null, "started_at": iso_ts|null, "completed_at": iso_ts|null, "created_at": iso_ts, "updated_at": iso_ts}]}`.
-   - Enriched on read with: `total_issues`, `done_issues`, `incomplete_issues`, `total_points`, `completed_points`, `progress_pct` (plus `issues: [EnrichedIssue]` on `GET /api/v1/sprints/{ref}`).
-6. **`milestones.json` (`L4631–4641`, `_enrich_milestone_unlocked` `L4593–4603`):**
-   - Persisted: `{"milestones": [{"id": "MIL-<seq>", "seq": int, "name": str, "description": str, "due_date": str|null, "state": "open"|"closed", "closed_at": iso_ts|null, "created_at": iso_ts, "updated_at": iso_ts}]}`.
-   - Enriched on read with: `total_issues`, `done_issues`, `progress_pct` (plus `issues: [EnrichedIssue]` on `GET /api/v1/milestones/{ref}`).
-7. **`views.json` (`L4753–4765`):**
-   - Persisted: `{"views": [{"id": "VIEW-<seq>", "seq": int, "name": str, "query": str, "tab": str, "sort": str|null, "order": "asc"|"desc", "swimlane": str, "description": str, "created_at": iso_ts, "updated_at": iso_ts}]}`.
-8. **`.runtime/daemon.json` (`L4902–4910`):**
-   - `{"pid": int, "host": "127.0.0.1", "port": int, "base_url": "http://127.0.0.1:<port>", "repo_root": str, "started_at": iso_ts, "version": "2.0.0"}`.
-
-### 6.5 Exact SQLite3 + FTS5 Schema (`itrack-server.py`, `L1470–1553`)
- `.runtime/index.sqlite` runs with `PRAGMA journal_mode=WAL;` and `PRAGMA synchronous=NORMAL;` and defines **5 relational tables, 1 FTS5 virtual table, and 13 indexes**:
-
+### 5.1 SQLite Connection Settings, Migrations & Entity-Relationship Diagram
+Every `IssueStore` opens `itrack.db` with `check_same_thread=False`, `isolation_level=None` (explicit manual transaction control), `timeout=15.0`, `row_factory = sqlite3.Row`, and executes:
 ```sql
-CREATE TABLE IF NOT EXISTS meta (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS issues (
-    key TEXT PRIMARY KEY,
-    seq INTEGER NOT NULL,
-    name TEXT NOT NULL,
-    folder TEXT NOT NULL,
-    category TEXT NOT NULL,
-    state TEXT NOT NULL,
-    archived INTEGER NOT NULL DEFAULT 0,
-    priority TEXT NOT NULL,
-    priority_rank INTEGER NOT NULL,
-    severity TEXT NOT NULL,
-    severity_rank INTEGER NOT NULL,
-    resolution TEXT,
-    description TEXT NOT NULL DEFAULT '',
-    ac_text TEXT NOT NULL DEFAULT '',
-    comments_text TEXT NOT NULL DEFAULT '',
-    attachments_text TEXT NOT NULL DEFAULT '',
-    assignee TEXT,
-    reporter TEXT,
-    parent TEXT,
-    sprint TEXT,
-    milestone TEXT,
-    story_points REAL,
-    estimate_minutes INTEGER,
-    logged_minutes INTEGER NOT NULL DEFAULT 0,
-    due_date TEXT,
-    custom_fields_json TEXT NOT NULL DEFAULT '{}',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_issues_seq ON issues(seq);
-CREATE INDEX IF NOT EXISTS idx_issues_name_low ON issues(LOWER(name));
-CREATE INDEX IF NOT EXISTS idx_issues_state ON issues(state);
-CREATE INDEX IF NOT EXISTS idx_issues_category ON issues(category);
-CREATE INDEX IF NOT EXISTS idx_issues_priority ON issues(priority_rank);
-CREATE INDEX IF NOT EXISTS idx_issues_severity ON issues(severity_rank);
-CREATE INDEX IF NOT EXISTS idx_issues_assignee ON issues(LOWER(assignee));
-CREATE INDEX IF NOT EXISTS idx_issues_sprint ON issues(sprint);
-CREATE INDEX IF NOT EXISTS idx_issues_milestone ON issues(milestone);
-CREATE INDEX IF NOT EXISTS idx_issues_parent ON issues(parent);
-
-CREATE TABLE IF NOT EXISTS issue_tags (
-    issue_key TEXT NOT NULL,
-    tag TEXT NOT NULL,
-    PRIMARY KEY (issue_key, tag)
-);
-CREATE INDEX IF NOT EXISTS idx_issue_tags_tag ON issue_tags(LOWER(tag));
-
-CREATE TABLE IF NOT EXISTS issue_components (
-    issue_key TEXT NOT NULL,
-    component TEXT NOT NULL,
-    PRIMARY KEY (issue_key, component)
-);
-CREATE INDEX IF NOT EXISTS idx_issue_components_comp ON issue_components(LOWER(component));
-
-CREATE TABLE IF NOT EXISTS issue_links (
-    id TEXT NOT NULL,
-    blocker_key TEXT NOT NULL,
-    blocked_key TEXT NOT NULL,
-    PRIMARY KEY (id, blocker_key, blocked_key)
-);
-CREATE INDEX IF NOT EXISTS idx_issue_links_blocked ON issue_links(blocked_key);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS issues_fts USING fts5(
-    key,
-    name,
-    description,
-    ac_text,
-    comments_text,
-    attachments_text
-);
+PRAGMA busy_timeout=10000;
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
 ```
+**Automatic FTS5 Schema Migration (`_init_db_once`):** On startup, `IssueStore` inspects `PRAGMA table_info(issues_fts);`. If `"attachments_text"` is absent from column names (databases created before attachment search indexing was added), it drops `issues_fts`, recreates it with `attachments_text`, and backfills all existing issues ordered by `number ASC`.
+
+```mermaid
+erDiagram
+    COUNTERS {
+        TEXT name PK
+        INTEGER value
+    }
+    ITRACK_META {
+        TEXT key PK
+        TEXT value
+    }
+    ISSUES {
+        INTEGER number PK
+        TEXT summary
+        TEXT status
+        TEXT priority
+        TEXT issue_type
+        INTEGER archived
+        INTEGER cloned_from
+        TEXT created_at
+        TEXT updated_at
+        TEXT closed_at
+    }
+    LABELS {
+        TEXT name PK
+        TEXT color
+        TEXT created_at
+    }
+    ISSUE_LABELS {
+        INTEGER issue_number PK
+        TEXT label_name PK
+    }
+    ISSUE_RELATIONSHIPS {
+        INTEGER id PK
+        INTEGER source_number FK
+        TEXT relation_type
+        INTEGER target_number FK
+        TEXT created_at
+    }
+    COMMENTS {
+        INTEGER id PK
+        INTEGER issue_number FK
+        TEXT author
+        TEXT body
+        INTEGER is_edited
+        TEXT created_at
+        TEXT updated_at
+    }
+    ACTIVITY_LOG {
+        INTEGER id PK
+        INTEGER issue_number FK
+        TEXT event_type
+        TEXT actor
+        TEXT summary
+        TEXT created_at
+    }
+    ASSETS {
+        TEXT asset_id PK
+        TEXT original_filename
+        TEXT mime_type
+        INTEGER size_bytes
+        TEXT sha256
+        TEXT created_at
+    }
+    ISSUE_ATTACHMENTS {
+        INTEGER id PK
+        INTEGER issue_number FK
+        INTEGER comment_id FK
+        TEXT asset_id FK
+        TEXT filename
+        TEXT uploaded_by
+        TEXT created_at
+    }
+
+    ISSUES ||--o{ ISSUE_LABELS : "tagged_with"
+    LABELS ||--o{ ISSUE_LABELS : "applied_to"
+    ISSUES ||--o{ ISSUE_RELATIONSHIPS : "source_for"
+    ISSUES ||--o{ ISSUE_RELATIONSHIPS : "target_of"
+    ISSUES ||--o{ COMMENTS : "has"
+    ISSUES ||--o{ ACTIVITY_LOG : "audits"
+    ISSUES ||--o{ ISSUE_ATTACHMENTS : "owns"
+    COMMENTS ||--o{ ISSUE_ATTACHMENTS : "scopes"
+    ASSETS ||--o{ ISSUE_ATTACHMENTS : "backed_by"
+```
+
+### 5.2 Complete SQLite Table & Index Specification (11 Tables, 12 Indexes)
+
+| # | Table / Virtual Table | Columns (`name : type : nullability : default : constraint`) | Purpose & Notes |
+|---|---|---|---|
+| 1 | `itrack_meta` | `key TEXT PRIMARY KEY`, `value TEXT NOT NULL` | Stores `app` (`"itrack"`), `marker` (`"itrack-data-dir"`), `schema_version` (`"1"`), `workspace_id`, `created_at`, `app_version` (`"1.1.2"`). |
+| 2 | `counters` | `name TEXT PRIMARY KEY`, `value INTEGER NOT NULL` | Seeded with `('issue_number', 0)`; monotonically incremented on issue creation/clone/import and never decremented on delete. |
+| 3 | `issues` | `number INTEGER PRIMARY KEY`, `summary TEXT NOT NULL`, `description TEXT NOT NULL`, `description_text TEXT NOT NULL`, `description_images_json TEXT NOT NULL DEFAULT '[]'`, `status TEXT NOT NULL DEFAULT 'open'`, `priority TEXT NOT NULL DEFAULT 'medium'`, `issue_type TEXT NOT NULL DEFAULT 'task'`, `assignee TEXT NULL`, `reporter TEXT NULL`, `milestone TEXT NULL`, `due_date TEXT NULL`, `archived INTEGER NOT NULL DEFAULT 0`, `cloned_from INTEGER NULL`, `created_at TEXT NOT NULL`, `updated_at TEXT NOT NULL`, `closed_at TEXT NULL` | Core issue table (`cloned_from` intentionally omits FK so deleting a source issue does not fail or null out clones unless missing on import). |
+| 4 | `labels` | `name TEXT PRIMARY KEY`, `color TEXT NOT NULL DEFAULT '#3b82f6'`, `created_at TEXT NOT NULL` | Global workspace label definitions; exact-case `PRIMARY KEY` lookup. |
+| 5 | `issue_labels` | `issue_number INTEGER NOT NULL REFERENCES issues(number) ON DELETE CASCADE`, `label_name TEXT NOT NULL REFERENCES labels(name) ON UPDATE CASCADE ON DELETE CASCADE`, `PRIMARY KEY (issue_number, label_name)` | Join table syncing label renames (`ON UPDATE CASCADE`) and deletions (`ON DELETE CASCADE`). |
+| 6 | `issue_relationships` | `id INTEGER PRIMARY KEY AUTOINCREMENT`, `source_number INTEGER NOT NULL REFERENCES issues(number) ON DELETE CASCADE`, `relation_type TEXT NOT NULL`, `target_number INTEGER NOT NULL REFERENCES issues(number) ON DELETE CASCADE`, `created_at TEXT NOT NULL`, `UNIQUE (source_number, relation_type, target_number)` | Directed edge storage projected symmetrically via `INVERSE_RELATIONSHIP_MAP`. |
+| 7 | `comments` | `id INTEGER PRIMARY KEY AUTOINCREMENT`, `issue_number INTEGER NOT NULL REFERENCES issues(number) ON DELETE CASCADE`, `author TEXT NOT NULL`, `body TEXT NOT NULL`, `body_text TEXT NOT NULL`, `images_json TEXT NOT NULL DEFAULT '[]'`, `is_edited INTEGER NOT NULL DEFAULT 0`, `created_at TEXT NOT NULL`, `updated_at TEXT NOT NULL` | Chronological issue comments supporting `[SYNC-POINT]` handoff markers and inline images. |
+| 8 | `activity_log` | `id INTEGER PRIMARY KEY AUTOINCREMENT`, `issue_number INTEGER NOT NULL REFERENCES issues(number) ON DELETE CASCADE`, `event_type TEXT NOT NULL`, `actor TEXT NOT NULL`, `summary TEXT NOT NULL`, `changes_json TEXT NOT NULL DEFAULT '[]'`, `created_at TEXT NOT NULL` | Immutable chronological audit log recording `{field, old, new}` diffs. |
+| 9 | `assets` | `asset_id TEXT PRIMARY KEY`, `original_filename TEXT NOT NULL`, `mime_type TEXT NOT NULL`, `size_bytes INTEGER NOT NULL`, `sha256 TEXT NOT NULL`, `alt TEXT NOT NULL DEFAULT ''`, `created_at TEXT NOT NULL` | Metadata registry for on-disk blobs in `assets/<asset_id>`. |
+| 10 | `issue_attachments` | `id INTEGER PRIMARY KEY AUTOINCREMENT`, `issue_number INTEGER NOT NULL REFERENCES issues(number) ON DELETE CASCADE`, `comment_id INTEGER NULL REFERENCES comments(id) ON DELETE CASCADE`, `asset_id TEXT NOT NULL REFERENCES assets(asset_id)`, `filename TEXT NOT NULL`, `mime_type TEXT NOT NULL`, `size_bytes INTEGER NOT NULL`, `sha256 TEXT NOT NULL`, `description TEXT NOT NULL DEFAULT ''`, `uploaded_by TEXT NOT NULL DEFAULT 'anonymous'`, `created_at TEXT NOT NULL` | Issue-scoped (`comment_id IS NULL`) or comment-scoped (`comment_id IS NOT NULL`) file attachment links (`assets` row lacks `ON DELETE CASCADE` so orphan cleanup runs explicitly across both inline images and attachment links). |
+| 11 | `issues_fts` | Virtual FTS5 table: `issue_number UNINDEXED`, `number_text`, `summary`, `description_text`, `comments_text`, `attachments_text` | Synchronized per issue mutation via `_sync_fts()`. `attachments_text` indexes attachment filenames, attachment descriptions, image `alt` texts, and inline asset `original_filename`s. |
+
+**All 12 Non-Unique B-Tree Indexes:** `idx_issues_status ON issues(status)`, `idx_issues_priority ON issues(priority)`, `idx_issues_type ON issues(issue_type)`, `idx_issues_assignee ON issues(assignee)`, `idx_issues_archived ON issues(archived)`, `idx_comments_issue ON comments(issue_number, id)`, `idx_activity_issue ON activity_log(issue_number, id)`, `idx_rel_source ON issue_relationships(source_number)`, `idx_rel_target ON issue_relationships(target_number)`, `idx_att_issue ON issue_attachments(issue_number, id)`, `idx_att_comment ON issue_attachments(comment_id, id)`, `idx_att_asset ON issue_attachments(asset_id)`.
+
+### 5.3 Provenance, Server Runtime & JSON Schemas
+- **`.itrack-marker.json`**:
+  `{"app": "itrack", "marker": "itrack-data-dir", "schema_version": 1, "app_version": "1.1.2", "workspace_id": "<uuid4_hex>", "created_at": "<utc_iso>", "created_by": "itrack", "data_dir_name": "<dir_name>"}`
+- **`server.json`**:
+  `{"pid": int, "host": str, "port": int, "url": str, "data_dir": str, "pid_file": str, "meta_file": str, "log_file": str, "started_at": str, "command": [str]}`
+- **Web UI Client `state` Store (`itrack_core/ui.py:1072-1101, 2078`)**:
+  `page` (`1`), `per_page` (`10`), `sort_by` (`"number"`), `sort_order` (`"asc"`), `lastTotalPages`, `search` (`""`), `status` (`""`), `priority` (`""`), `issue_type` (`""`), `label` (`""`), `assignee` (`""`), `reporter` (`""`), `milestone` (`""`), `created_from` (`""`), `created_to` (`""`), `updated_from` (`""`), `updated_to` (`""`), `archived` (`"exclude"`), `selectedNumbers` (`Set`), `currentItems` (`Array`), `currentIssue` (`Object | null`), `editingCommentId` (`number | null`), `pendingDeleteAction` (`Function | null`), `stagedCreateAttachments` (`Array`), `stagedCommentAttachments` (`Array`), `editMarkedRemoveAttachmentIds` (`Set`), `editCommentMarkedRemoveIds` (`Set`), `listReqSeq` (`0`), `detailReqSeq` (`0`).
+
+### 5.4 Canonical Domain Constants, Enums & Validators (`itrack_core/models.py`)
+- **Constants & Enums:**
+  - `VERSION = "1.1.2"`, `MAX_SQLITE_INT = (1 << 63) - 1` (`9223372036854775807`), `SYNC_POINT_MARKER = "[SYNC-POINT]"`.
+  - `VALID_STATUSES = ("open", "in_progress", "blocked", "resolved", "closed")` (`DEFAULT_STATUS = "open"`; `STATUS_SORT_RANK`: `open=1`, `in_progress=2`, `blocked=3`, `resolved=4`, `closed=5`).
+  - `VALID_PRIORITIES = ("low", "medium", "high", "critical")` (`DEFAULT_PRIORITY = "medium"`; `PRIORITY_SORT_RANK`: `low=1`, `medium=2`, `high=3`, `critical=4`).
+  - `VALID_ISSUE_TYPES = ("bug", "feature", "task", "improvement", "todo")` (`DEFAULT_ISSUE_TYPE = "task"`).
+  - `VALID_RELATIONSHIP_TYPES = ("blocks", "blocked_by", "relates_to", "duplicates")`; `INVERSE_RELATIONSHIP_MAP = {"blocks": "blocked_by", "blocked_by": "blocks", "relates_to": "relates_to", "duplicates": "duplicated_by", "duplicated_by": "duplicates"}`.
+  - `VALID_SORT_FIELDS = ("number", "created_at", "updated_at", "priority", "status", "summary")`; `SORT_FIELD_ALIASES` maps `"id" -> "number"`, `"created" -> "created_at"`, `"updated" -> "updated_at"`, plus identity mappings.
+  - `VALID_SORT_ORDERS = ("asc", "desc")`; `VALID_EXPORT_FORMATS = ("json", "csv", "markdown")`; `VALID_ATTACHMENT_SCOPES = ("issue", "comment")`.
+- **Validators (`itrack_core/models.py`):**
+  - `utc_now_iso()`, `parse_issue_number(raw)` (rejects `bool`, Unicode digits, non-positive, `> MAX_SQLITE_INT`; strips leading `#`), `parse_positive_int(raw, field_name="id")`, `validate_summary(raw)` (rejects `None`, `\n`, `\r`, whitespace-only), `validate_iso_date(raw, field_name="due_date")` (`""`/`"none"`/`"clear"` -> `None`, else `YYYY-MM-DD` calendar check), `normalize_timestamp_utc(raw, field_name="timestamp", default=None)`, `normalize_filter_bound(raw, *, is_upper, field_name)` (`YYYY-MM-DD` expands to `00:00:00.000000Z` / `23:59:59.999999Z`), `validate_enum`, `validate_sort_by`, `validate_sort_order`, `validate_optional_text`, `validate_label_name` (single-line, non-empty, no `,`), `validate_hex_color(raw, default="#3b82f6")` (`#RGB` or `#RRGGBB` lowercase), `normalize_label_list` (splits comma strings or string containers, preserves first-seen exact-case order), `sanitize_attachment_filename` (normalizes `\` -> `/`, strips directory components & ASCII control chars, rejects empty / `.` / `..`).
+- **Features Catalog (`FEATURES_CATALOG`, all 20 slugs):** `issue-creation`, `paginated-listing`, `multi-field-filtering`, `full-text-search`, `multi-field-sorting`, `issue-detail-and-lookup`, `edit-and-workflow`, `relationships`, `labels-management`, `clone-archive-delete`, `bulk-operations`, `rich-text-and-images`, `rich-text-comments`, `activity-audit-log`, `export-and-import`, `features-discovery`, `background-server-management`, `attachments`, `cli-self-discovery-ladder`, `workspace-init-provenance`.
 
 ---
 
-## 7. API Surface, CLI Commands & Event Contracts
+## 6. Interfaces, APIs, Routes, CLI & UI Surface
 
-### 7.1 Complete FastAPI HTTP Route Reference (`itrack-server.py`, `L4958–5465`)
-- **UI & Favicon Routes (4 Decorators, `include_in_schema=False`):**
-  - `GET /favicon.svg` and `GET /favicon.ico` (`serve_favicon`, `L4958–4961`) -> `200 image/svg+xml`.
-  - `GET /` and `GET /ui` (`serve_spa`, `L4963–4966`) -> `200 text/html` (`SPA_HTML`).
-- **REST API Routes (`67` `/api/v1/*` Endpoints):**
+### 6.1 FastAPI REST API (`itrack_core/api.py`, 33 Route Paths / 32 Endpoints)
+No authentication, CORS middleware, CSP header, or `X-Actor` header exists; actor/author identity is accepted per JSON body, multipart form field, or query parameter. `RequestValidationError` is remapped from HTTP `422` to HTTP `400`.
 
-| # | Method | Route Path | Handler (`itrack-server.py`) | Request Inputs (Query / JSON / Multipart) | Success Status & Key Error Codes |
-|---|---|---|---|---|---|
-| 1 | `GET` | `/api/v1/health` | `api_health` (`L4970`) | — | `200` (`initialized`, `pid`, `port`, `base_url`, `issue_count`, `uptime_seconds`, `version`) |
-| 2 | `POST` | `/api/v1/shutdown` | `api_shutdown` (`L4989`) | — | `200` (`{status:"shutting_down", pid}`) |
-| 3 | `GET` | `/api/v1/status` | `api_status` (`L5000`) | — | `200`; `503` uninitialized |
-| 4 | `POST` | `/api/v1/reindex` | `api_reindex` (`L5004`) | — | `200` (`{status:"reindexed", indexed_issues, duration_ms}`); `503` |
-| 5 | `GET` | `/api/v1/config` | `api_get_config` (`L5008`) | — | `200`; `503` |
-| 6 | `PATCH` | `/api/v1/config` | `api_patch_config` (`L5012`) | JSON `{key, value}` or `{field: val}` | `200`; `400` invalid/read-only key |
-| 7 | `GET` | `/api/v1/stats` | `api_stats` (`L5017`) | — | `200` (counts, points, minutes, distributions, `sprint_velocity`) |
-| 8 | `GET` | `/api/v1/tree` | `api_tree` (`L5021`) | Query: `root` | `200` (`{root, trees}`); `404` |
-| 9 | `GET` | `/api/v1/issues` | `api_list_issues` (`L5027`) | Query: `tab`, `q`, `iql`, `category`, `state`, `priority`, `severity`, `resolution`, `assignee`, `reporter`, `tag`, `component`, `parent`, `sprint`, `milestone`, `overdue`, `sort`, `order`, `page`, `page_size` | `200` (`{issues, total, page, page_size, total_pages, has_prev, has_next, tab}`); `400` |
-| 10 | `POST` | `/api/v1/issues` | `api_create_issue` (`L5073`) | JSON issue creation payload | `201`; `400` validation/duplicate name, `404` missing ref |
-| 11 | `GET` | `/api/v1/issues/{issue_ref}` | `api_get_issue` (`L5078`) | Path: `issue_ref` | `200`; `404` |
-| 12 | `PATCH` | `/api/v1/issues/{issue_ref}` | `api_patch_issue` (`L5082`) | JSON field updates & `clear_*` / granular AC, tag, component, custom_field ops | `200`; `400`, `404`, `409` |
-| 13 | `POST` | `/api/v1/issues/{issue_ref}/rename` | `api_rename_issue` (`L5087`) | JSON `{new_name\|name, actor?}` | `200`; `400`, `404`, `409` collision |
-| 14 | `POST` | `/api/v1/issues/{issue_ref}/clone` | `api_clone_issue` (`L5093`) | JSON `{new_name\|name?, actor?}` | `201`; `400`, `404` |
-| 15 | `POST` | `/api/v1/issues/{issue_ref}/archive` | `api_archive_issue` (`L5099`) | JSON `{actor?}` | `200`; `404` |
-| 16 | `POST` | `/api/v1/issues/{issue_ref}/unarchive` | `api_unarchive_issue` (`L5104`) | JSON `{actor?}` | `200`; `404` |
-| 17 | `DELETE` | `/api/v1/issues/{issue_ref}` | `api_delete_issue` (`L5109`) | Path: `issue_ref` | `200` (`{deleted:true, key, name}`); `404` |
-| 18 | `GET` | `/api/v1/issues/{issue_ref}/context` | `api_issue_context` (`L5113`) | Path: `issue_ref` | `200` (`{key, name, markdown, context}`); `404` |
-| 19 | `GET` | `/api/v1/issues/{issue_ref}/history` | `api_issue_history` (`L5117`) | Path: `issue_ref` | `200` (`{key, name, history}`); `404` |
-| 20 | `POST` | `/api/v1/issues/{issue_ref}/embeds` | `api_add_description_embeds` (`L5121`) | Multipart `files`\|`file`\|`embeds`\|`embed` + `uploaded_by`\|`actor` | `201` (`{key, embeds, issue}`); `400`, `404` |
-| 21 | `DELETE` | `/api/v1/issues/{issue_ref}/embeds/{att_id}` | `api_delete_description_embed` (`L5128`) | Path: `issue_ref`, `att_id` | `200`; `404` |
-| 22 | `POST` | `/api/v1/issues/{issue_ref}/attachments` | `api_add_attachments` (`L5134`) | Multipart `files`\|`file`\|`attachments` + `uploaded_by`\|`by`\|`actor` | `201` (`{key, attachments}`); `400`, `404` |
-| 23 | `GET` | `/api/v1/issues/{issue_ref}/attachments` | `api_list_attachments` (`L5141`) | Query: `scope` (`all`\|`issue`\|`comments`) | `200`; `400`, `404` |
-| 24 | `GET` | `/api/v1/issues/{issue_ref}/attachments/{att_id}` | `api_get_attachment_info` (`L5148`) | Path: `issue_ref`, `att_id` | `200` (metadata + `preview_text`); `404` |
-| 25 | `GET` | `/api/v1/issues/{issue_ref}/attachments/{att_id}/download` | `api_download_attachment` (`L5152`) | Path: `issue_ref`, `att_id` | `200` `FileResponse`; `404` |
-| 26 | `DELETE` | `/api/v1/issues/{issue_ref}/attachments/{att_id}` | `api_delete_attachment` (`L5161`) | Path: `issue_ref`, `att_id` | `200` (writes tombstone if `scope=="issue"`); `404` |
-| 27 | `GET` | `/api/v1/issues/{issue_ref}/comments` | `api_list_comments` (`L5167`) | Path: `issue_ref` | `200`; `404` |
-| 28 | `POST` | `/api/v1/issues/{issue_ref}/comments` | `api_add_comment` (`L5171`) | JSON or Multipart (`body`, `author`, `embeds`, `attachments`, `linked_attachment_ids`) | `201`; `400`, `404` |
-| 29 | `GET` | `/api/v1/issues/{issue_ref}/comments/{comment_id}` | `api_get_comment` (`L5199`) | Path: `issue_ref`, `comment_id` | `200`; `404` |
-| 30 | `PATCH` | `/api/v1/issues/{issue_ref}/comments/{comment_id}` | `api_patch_comment` (`L5203`) | JSON or Multipart (`body`, `add_embeds`, `remove_embeds`, `add_attachments`, `remove_attachments`, `link_attachments`, `unlink_attachments`) | `200`; `404` |
-| 31 | `DELETE` | `/api/v1/issues/{issue_ref}/comments/{comment_id}` | `api_delete_comment` (`L5240`) | Path: `issue_ref`, `comment_id` | `200`; `404` |
-| 32 | `GET` | `/api/v1/issues/{issue_ref}/links` | `api_list_links` (`L5246`) | Path: `issue_ref` | `200`; `404` |
-| 33 | `POST` | `/api/v1/issues/{issue_ref}/links` | `api_add_link` (`L5250`) | JSON `{type\|link_type, target\|target_key, actor?}` | `201`; `400`, `404`, `409` |
-| 34 | `DELETE` | `/api/v1/issues/{issue_ref}/links/{link_id}` | `api_remove_link` (`L5257`) | Path: `issue_ref`, `link_id` | `200`; `404` |
-| 35 | `GET` | `/api/v1/issues/{issue_ref}/worklogs` | `api_list_worklogs` (`L5261`) | Path: `issue_ref` | `200`; `404` |
-| 36 | `POST` | `/api/v1/issues/{issue_ref}/worklogs` | `api_add_worklog` (`L5265`) | JSON `{minutes?, duration?, author?, note?}` | `201`; `400`, `404` |
-| 37 | `DELETE` | `/api/v1/issues/{issue_ref}/worklogs/{worklog_id}` | `api_delete_worklog` (`L5276`) | Path: `issue_ref`, `worklog_id` | `200`; `404` |
-| 38 | `POST` | `/api/v1/bulk/update` | `api_bulk_update` (`L5280`) | JSON `{issues?, query?, updates, actor?}` | `200` (`{updated_count, updated_keys}`); `400`, `404`, `409` |
-| 39 | `POST` | `/api/v1/bulk/delete` | `api_bulk_delete` (`L5290`) | JSON `{issues?, query?, actor?}` | `200` (`{deleted_count, deleted_keys}`); `400`, `404` |
-| 40 | `GET` | `/api/v1/board` | `api_board` (`L5299`) | Query: `swimlane`, `category`, `priority`, `assignee`, `sprint`, `tag`, `q` | `200` (`{swimlane, states, wip_limits, total_issues, columns, lanes}`); `400` |
-| 41 | `GET` | `/api/v1/search` | `api_search` (`L5319`) | Query: `q`, `iql`, `page`, `page_size`, `sort`, `order` | `200`; `400` |
-| 42 | `GET` | `/api/v1/tags` | `api_list_tags` (`L5340`) | — | `200` (`{tags}`) |
-| 43 | `POST` | `/api/v1/tags` | `api_create_tag` (`L5344`) | JSON `{name, color?, description?}` | `201`; `400`, `409` |
-| 44 | `PATCH` | `/api/v1/tags/{tag_name}` | `api_patch_tag` (`L5349`) | JSON `{new_name?, color?, description?}` | `200`; `400`, `404`, `409` |
-| 45 | `DELETE` | `/api/v1/tags/{tag_name}` | `api_delete_tag` (`L5354`) | Path: `tag_name` | `200`; `404` |
-| 46 | `GET` | `/api/v1/sprints` | `api_list_sprints` (`L5360`) | Query: `state` (`planned`\|`active`\|`completed`\|`all`) | `200` (`{sprints}`); `400` |
-| 47 | `POST` | `/api/v1/sprints` | `api_create_sprint` (`L5364`) | JSON `{name, goal?, start_date?, end_date?}` | `201`; `400`, `409` |
-| 48 | `GET` | `/api/v1/sprints/{sprint_ref}` | `api_get_sprint` (`L5369`) | Path: `sprint_ref` | `200`; `404` |
-| 49 | `PATCH` | `/api/v1/sprints/{sprint_ref}` | `api_patch_sprint` (`L5373`) | JSON `{name?, goal?, start_date?, end_date?}` | `200`; `400`, `404` |
-| 50 | `POST` | `/api/v1/sprints/{sprint_ref}/start` | `api_start_sprint` (`L5378`) | JSON `{start_date?, end_date?}` | `200`; `400`, `404` |
-| 51 | `POST` | `/api/v1/sprints/{sprint_ref}/complete` | `api_complete_sprint` (`L5383`) | JSON `{rollover_to?}` | `200` (`{sprint, rolled_over_keys, rollover_to}`); `400`, `404` |
-| 52 | `POST` | `/api/v1/sprints/{sprint_ref}/assign` | `api_assign_sprint` (`L5388`) | JSON `{issues}` | `200`; `400`, `404` |
-| 53 | `POST` | `/api/v1/sprints/{sprint_ref}/remove` | `api_remove_sprint` (`L5393`) | JSON `{issues}` | `200`; `400`, `404` |
-| 54 | `DELETE` | `/api/v1/sprints/{sprint_ref}` | `api_delete_sprint` (`L5398`) | Path: `sprint_ref` | `200`; `404` |
-| 55 | `GET` | `/api/v1/milestones` | `api_list_milestones` (`L5404`) | Query: `state` (`open`\|`closed`\|`all`) | `200` (`{milestones}`); `400` |
-| 56 | `POST` | `/api/v1/milestones` | `api_create_milestone` (`L5408`) | JSON `{name, description?, due_date?}` | `201`; `400`, `409` |
-| 57 | `GET` | `/api/v1/milestones/{milestone_ref}` | `api_get_milestone` (`L5413`) | Path: `milestone_ref` | `200`; `404` |
-| 58 | `PATCH` | `/api/v1/milestones/{milestone_ref}` | `api_patch_milestone` (`L5417`) | JSON `{name?, description?, due_date?}` | `200`; `400`, `404` |
-| 59 | `POST` | `/api/v1/milestones/{milestone_ref}/close` | `api_close_milestone` (`L5422`) | Path: `milestone_ref` | `200`; `404` |
-| 60 | `POST` | `/api/v1/milestones/{milestone_ref}/reopen` | `api_reopen_milestone` (`L5426`) | Path: `milestone_ref` | `200`; `404` |
-| 61 | `DELETE` | `/api/v1/milestones/{milestone_ref}` | `api_delete_milestone` (`L5430`) | Path: `milestone_ref` | `200`; `404` |
-| 62 | `GET` | `/api/v1/views` | `api_list_views` (`L5436`) | — | `200` (`{views}`) |
-| 63 | `POST` | `/api/v1/views` | `api_create_view` (`L5440`) | JSON `{name, query\|iql?, tab?, sort?, order?, swimlane?, description?}` | `201`; `400`, `409` |
-| 64 | `GET` | `/api/v1/views/{view_ref}` | `api_get_view` (`L5445`) | Path: `view_ref` | `200`; `404` |
-| 65 | `POST` | `/api/v1/views/{view_ref}/run` | `api_run_view` (`L5449`) | JSON `{page?, page_size?}` | `200` (`query_issues` + `view`); `400`, `404` |
-| 66 | `PATCH` | `/api/v1/views/{view_ref}` | `api_patch_view` (`L5456`) | JSON `{name?, query?, tab?, sort?, order?, swimlane?, description?}` | `200`; `400`, `404` |
-| 67 | `DELETE` | `/api/v1/views/{view_ref}` | `api_delete_view` (`L5461`) | Path: `view_ref` | `200`; `404` |
+| Method & Path | Parameters (`Path` / `Query` / `Form` / `JSON`) | Success Response | Error Statuses |
+|---|---|---|---|
+| `GET /`, `GET /ui` | None | `200 OK` `text/html; charset=utf-8` (`render_spa_html()`) | `500` |
+| `GET /api/health` | None | `200 OK`: `{"status": "ok", "data_dir": str, "pid": int, "version": str, "workspace_id": str, "provenance_verified": true}` | `409`, `500` |
+| `GET /api/features` | None | `200 OK`: `{"features": list, "total": 20}` | `500` |
+| `GET /api/meta` | None | `200 OK`: enums, labels, distinct milestones/assignees/reporters, workspace info | `500` |
+| `POST /api/assets` | Multipart `file` (required), `alt: str = ""` | `201 Created`: `{"asset_id", "url", "original_filename", "mime_type", "size_bytes", "sha256", "alt"}` | `400` |
+| `GET /api/assets/{asset_id}` | Path `asset_id` | `200 OK` `FileResponse` (`media_type=meta["mime_type"]`, `filename=meta["original_filename"]`) | `400`, `404` |
+| `DELETE /api/assets/{asset_id}` | Path `asset_id` | `200 OK`: `{"deleted": true, "asset_id": str}` (orphan-only cleanup) | `400` |
+| `GET /api/issues` | Query: `page=1`, `per_page=10`, `page_size`, `status`, `priority`, `issue_type` / `type`, `label`, `assignee`, `reporter`, `milestone`, `created_from`, `created_to`, `updated_from`, `updated_to`, `search` / `q`, `sort_by="number"`, `sort_order="asc"`, `include_archived=false`, `archived_only=false` | `200 OK`: `{"items", "issues", "total", "page", "per_page", "total_pages", "has_next", "has_prev", "first_page", "prev_page", "next_page", "last_page"}` | `400` |
+| `POST /api/issues` | JSON: `summary`, `description`, `status`, `priority`, `issue_type`/`type`, `labels`, `assignee`, `reporter`, `milestone`, `due_date`, `relationships`, `actor` | `201 Created`: full issue detail object | `400`, `404`, `409` |
+| `POST /api/issues/bulk` | JSON: `action` (`"update"` or `"delete"`), `issue_numbers` (list), `actor`, plus update modifiers (`status`, `priority`, `issue_type`/`type`, `assignee`, `unassign`, `add_labels`, `remove_labels`, `set_labels`) | `200 OK`: `{"action", "affected_count", "issue_numbers"}` | `400`, `404` |
+| `GET /api/issues/{number}` | Path `number` (`N` or `#N`) | `200 OK`: full issue detail object | `400`, `404` |
+| `GET /api/issues/{number}/context` | Path `number` | `200 OK`: `{"issue", "sync_points", "latest_sync_point", "latest_comment", "sync_point_count", "comment_count", "attachment_count", "relationship_count"}` | `400`, `404` |
+| `PATCH /api/issues/{number}` | Path `number`. JSON: `summary`, `description`, `status`, `priority`, `issue_type`/`type` (non-null when present), `assignee`/`unassign`, `reporter`/`clear_reporter`, `milestone`/`clear_milestone`, `due_date`/`clear_due_date`, `set_labels`, `add_labels`, `remove_labels`, `actor` | `200 OK`: full updated issue detail object | `400`, `404` |
+| `POST /api/issues/{number}/close` | Path `number`. Optional JSON: `actor` | `200 OK`: updated issue detail (`status="closed"`) | `400`, `404` |
+| `POST /api/issues/{number}/reopen` | Path `number`. Optional JSON: `actor` | `200 OK`: updated issue detail (`status="open"`, `closed_at=null`) | `400`, `404` |
+| `POST /api/issues/{number}/clone` | Path `number`. Optional JSON: `summary`, `actor` | `201 Created`: cloned issue detail object | `400`, `404` |
+| `POST /api/issues/{number}/archive` | Path `number`. Optional JSON: `actor` | `200 OK`: updated issue detail (`archived=true`) | `400`, `404` |
+| `POST /api/issues/{number}/restore` | Path `number`. Optional JSON: `actor` | `200 OK`: updated issue detail (`archived=false`) | `400`, `404` |
+| `DELETE /api/issues/{number}` | Path `number` | `200 OK`: `{"deleted": true, "number": int}` | `400`, `404` |
+| `GET /api/issues/{number}/relationships` | Path `number` | `200 OK`: `{"issue_number": int, "relationships": list}` | `400`, `404` |
+| `POST /api/issues/{number}/relationships` | Path `number`. JSON: `relation_type`, `target_number`, `actor` | `201 Created`: outbound relationship object | `400`, `404`, `409` |
+| `DELETE /api/issues/{number}/relationships/{relationship_id}` | Path `number`, `relationship_id: int` | `200 OK`: `{"deleted": true, "id": int}` | `400`, `404` |
+| `GET /api/issues/{number}/comments` | Path `number` | `200 OK`: `{"issue_number": int, "comments": list}` | `400`, `404` |
+| `POST /api/issues/{number}/comments` | Path `number`. JSON: `body`, `author`, `status` (optional), `actor` | `201 Created`: created comment object | `400`, `404` |
+| `POST /api/issues/{number}/comments/sync` | Path `number`. JSON: `body` (optional if `comment_id` set), `comment_id`, `replace_latest`, `author`, `actor`, `status` | `200 OK` (if existing edited) or `201 Created` (if newly inserted): `[SYNC-POINT]` comment object | `400`, `404` |
+| `GET /api/issues/{number}/comments/{comment_id}` | Path `number`, `comment_id` | `200 OK`: comment object | `400`, `404` |
+| `PATCH /api/issues/{number}/comments/{comment_id}` | Path `number`, `comment_id`. JSON: `body` (optional if `status` provided), `actor`, `author`, `status` | `200 OK`: updated comment object | `400`, `404` |
+| `POST /api/issues/{number}/comments/{comment_id}/append` | Path `number`, `comment_id`. JSON: `body`, `as_sync_point=false`, `actor`, `author`, `status` | `200 OK`: appended comment object | `400`, `404` |
+| `DELETE /api/issues/{number}/comments/{comment_id}` | Path `number`, `comment_id` | `200 OK`: `{"deleted": true, "id": int, "issue_number": int}` | `400`, `404` |
+| `GET /api/issues/{number}/attachments` | Path `number`. Query: `comment_id` | `200 OK`: `{"issue_number": int, "attachments": list}` | `400`, `404` |
+| `POST /api/issues/{number}/attachments` | Path `number`. Multipart: `file`, `description=""`, `comment_id`, `actor` | `201 Created`: attachment metadata object | `400`, `404` |
+| `GET /api/issues/{number}/attachments/{attachment_id}` | Path `number`, `attachment_id` | `200 OK`: attachment metadata object | `400`, `404` |
+| `GET /api/issues/{number}/attachments/{attachment_id}/download` | Path `number`, `attachment_id` | `200 OK` `FileResponse` (`content_disposition_type="attachment"`, `filename=meta["filename"]`) | `400`, `404` |
+| `DELETE /api/issues/{number}/attachments/{attachment_id}` | Path `number`, `attachment_id`. Query or optional JSON: `actor`, `comment_id` | `200 OK`: `{"deleted": true, "id": int, "issue_number": int, "asset_id": str, "filename": str}` | `400`, `404` |
+| `GET /api/issues/{number}/history` | Path `number` | `200 OK`: `{"issue_number": int, "activity": list}` | `400`, `404` |
+| `GET /api/labels` | None | `200 OK`: `{"labels": list}` | `500` |
+| `POST /api/labels` | JSON: `name`, `color="#3b82f6"` | `201 Created`: label object | `400`, `409` |
+| `PATCH /api/labels/{label_name:path}` | Path `label_name` (`:path` matches `/`). JSON: `new_name`, `color`, `actor` | `200 OK`: updated label object | `400`, `404`, `409` |
+| `DELETE /api/labels/{label_name:path}` | Path `label_name` (`:path` matches `/`) | `200 OK`: `{"deleted": true, "name": str}` | `400`, `404` |
+| `GET /api/export` | Query: `format="json"`, `issue`, plus all `/api/issues` filters/sorts | `200 OK` `Response` (`Content-Disposition: attachment; filename="itrack-export.<ext>"`, where `<ext>` is `json`, `csv`, or `md`) | `400`, `404` |
+| `POST /api/import` | Raw UTF-8 JSON object/list or `{"data": <payload>, "actor": <str>}` | `201 Created`: `{"imported": true, "imported_count": int, "imported_numbers": list, "number_map": dict}` | `400` |
 
-### 7.2 Complete CLI Command & Flag Reference (`itrack.py`, `L2933–3394`)
+### 6.2 CLI Entrypoints & Command Reference (`itrack.py`, `itrack-server.py`, `scripts/build_release.py`)
+- **Position-Independent Global Flags on `itrack.py` (prior to `--`):** `--data-dir <PATH>`, `--json`, `--actor <NAME>`, `-h`/`--help`. Empty `--data-dir` raises `ValidationError`. All argparse usage errors raise `ValidationError(code="usage_error")` (exit `1`, NOT argparse's default `2`).
+- **Actor Precedence (`cli.py:1103-1110`):** `--actor <NAME>` -> `ITRACK_USER` -> `"anonymous"` (or `None` as `explicit_actor` on `create`, `todo add`, `clone`, `import`).
+- **Exit Codes & Error Contract:** `0` = success; `1` = `ValidationError` / `ConflictError` / `ServerError`; `2` = `NotFoundError`. Errors always write `Error: <message>` to `stderr`, and when `--json` is passed write `{"ok": false, "error": "<code>", "message": "<msg>", "exit_code": <1|2>}` to `stdout`.
 
-#### A. Strict Exit Code Contract (`EXIT_CODE_DOCS`, `L61–68`, `L121–130`)
-| Exit Code | Meaning | Trigger Conditions |
+| Command / Entrypoint | Arguments & Option Flags (with Defaults) | Behavior & Validation Rules |
 |---|---|---|
-| `0` | Success | Successful command execution, zero-arg manual, `-h`/`--help`, `-V`/`--version`. |
-| `1` | Validation / Usage Error | `CLIArgumentParser` syntax error, missing `--yes` on destructive delete, invalid enum/date/number/iQL, missing local upload file, or HTTP `400`/`422`. |
-| `2` | Git-Root Pre-Flight Failure | Target directory lacks `.git` or is a subdirectory inside a Git repo (`Law 2`). |
-| `3` | Workspace / Daemon Unavailable | `itrack-issues/config.json` missing prior to `init`, HTTP `503`, daemon startup timeout (`12.0s`), or daemon connection error. |
-| `4` | Resource Not Found | Missing issue, comment, attachment, embed, link, tag, sprint, milestone, view, or worklog (HTTP `404`). |
-| `5` | Conflict / Cycle / Collision | Duplicate issue/tag/sprint/milestone/view name, rename collision, self-link, duplicate link, parent cycle, or blocking dependency cycle (HTTP `409`). |
+| `itrack.py` (0 args) | None | Prints `Run:\n    itrack.py --help` and exits `0` without disk access. |
+| `itrack.py --help` / `-h` | `[--json]` (global flags only; no subcommand) | Human discovery router (`--options` for humans, `--self-learn` for agents); leading `-h`/`--help` before a subcommand rewrites to subcommand help. |
+| `itrack.py --options` | `[--json]` (cannot combine with `--self-learn`, `--init`, `--help`, `-V`, or subcommand) | Prints 8-section manual or structured schema from `discovery.py`. |
+| `itrack.py --self-learn` | `[--json]` (cannot combine with `--options`, `--init`, `--help`, `-V`, or subcommand) | Prints 9-section autonomous AI agent prompt or JSON (`rules` with 12 keys, `enums`, `command_groups`). |
+| `itrack.py --init` | `[--data-dir <PATH>]`, `[--json]` (exclusive of discovery flags & subcommands; positional `init` is rejected) | Runs `init_workspace()`; creates/verifies `.itrack-marker.json` and SQLite `itrack_meta`. |
+| `itrack.py -V` / `--version`, `features`, `help` | `[--json]` | Prints version (`1.1.2`), all 20 `FEATURES_CATALOG` items, or full parser overview. |
+| `create` / `issue create` | `--summary <STR>` (req), `--description` or `--description-file` or `--description-stdin`, `--status` (`open`), `--priority` (`medium`), `--type` (`task`), `--label` (rep), `--labels <CSV>`, `--assignee`, `--reporter`, `--milestone`, `--due-date`, `--link <TYPE:N>` (rep), `--image` (rep), `--image-alt` (rep), `--image-url` (rep), `--attach` (rep) | Mandatory single-line summary and non-empty rich text or image; single description source; pre-validates readable non-empty files; rolls back orphan assets on failure. |
+| `todo add` / `todo list` | Same as `create` / `list` except `--type` is absent (fixed to `todo`). | Convenience namespace for `'todo'` issue type. |
+| `list` / `issue list` | `--page` (`1`), `--per-page`/`--page-size` (`10`), `--status` (rep/CSV), `--priority` (rep/CSV), `--type` (rep/CSV), `--label` (rep/CSV), `--assignee`, `--reporter`, `--milestone`, `--created-from`, `--created-to`, `--updated-from`, `--updated-to`, `--search`, `--sort-by` (`number`), `--sort-order` (`asc`), `--include-archived`, `--archived-only` | Supports multi-value filtering, date bounds, hybrid FTS5/LIKE search, sorting, and archive modes. |
+| `search <QUERY>`, `find [<QUERY>]` | Shared list filter flags; `find` also accepts `--search <QUERY>` (exclusive with positional `<QUERY>`). | Full-text search (`search` requires `<QUERY>`; `find` makes it optional). |
+| `show` / `view`, `context` (+ `issue` aliases) | `<N>` (`N` or `#N`) | Displays full issue (`show`) or issue + `[SYNC-POINT]` summary (`context`). |
+| `edit` / `issue edit <N>` | Field update flags plus `--unassign`, `--clear-reporter`, `--clear-milestone`, `--clear-due-date`, `--set-labels`, `--clear-labels`, `--add-label`, `--remove-label`, `--image`, `--image-alt`, `--image-url`, `--attach`, `--remove-attachment` | Rejects contradictory set+clear flag pairs; pre-verifies attachment removal IDs; appends new inline images when no description flag is given; orphan-asset rollback on error. |
+| `status <N> <S>`, `type <N> <T>`, `close <N>`, `reopen <N>`, `clone <N> [--summary]`, `archive <N>`, `restore`/`unarchive <N>`, `delete <N> --yes` | Positionals `<N>` (and enum target); `delete` requires `--yes`/`-y`. | Workflow transitions, cloning, archiving, and permanent deletion with orphan asset cleanup. |
+| `comment` (`add`, `list`, `show`, `edit`, `append`, `sync`, `delete`) | `add`: body source / image / `--attach` / `--author` / `--sync-point` / `--status`. `edit`: adds `--remove-attachment`, `--append`. `append`: shares append logic without `--remove-attachment`. `sync <N>`: `[--comment-id <ID> or --replace-latest]`, `--status`, body/media/`--attach`/`--remove-attachment`. `delete`: requires `--yes`/`-y`. | Requires at least one mutation on `edit`/`append`; pre-validates comment attachment removals; rolls back newly saved assets on any failure. |
+| `attachment` (`add`, `list`, `download`, `remove`) | `add <N> <FILE> [--description] [--comment-id]`; `list <N> [--comment-id]`; `download <N> <ATT_ID> [--output]`; `remove <N> <ATT_ID> [--yes]` | Rejects empty `0`-byte files and invalid output directories (`--yes` is optional on `attachment remove`). |
+| `link`, `label`, `bulk`, `history` | `link add <N> <TYPE> <TARGET>`; `link list <N>`; `link remove <N> [<REL_ID>] [--type --target]`; `label list`; `label create <NAME> [--color #3b82f6]`; `label rename <OLD> <NEW> [--color]`; `label delete <NAME> --yes`; `bulk update <N1> [<N2>]`; `bulk delete <N1> [<N2>] --yes`; `history <N>` | `label delete` and `bulk delete` require `--yes`/`-y`; bulk operations are single-transaction across all target issue numbers. |
+| `export`, `import` | `export [--format json/csv/markdown] [--output] [--issue <N>] [--exclude-archived / --include-archived / --archived-only] [filters]`; `import [<PATH> or --stdin]` | `export` includes archived by default unless excluded; `import` rejects providing both or neither of `<PATH>` and `--stdin`. |
+| `server` (`start`, `stop`, `status`, `restart`), `start`, `stop`, `ui`, `serve` | `server start`/`start`: `--host 127.0.0.1`, `--port 8000`, `--timeout 15.0`, `--open-browser`, `--foreground`. `stop`: `--timeout 5.0`, `--force`. `restart`: `--host`, `--port`, `--timeout 15.0`, `--stop-timeout 5.0`, `--open-browser`. `ui`/`serve`: foreground default or `-d`/`--detach`/`--background`. | Foreground mode validates `multipart` + `uvicorn` + `fastapi`; detached mode delegates to `itrack_core/server_ctl.py`. |
+| `itrack-server.py` | `--data-dir <PATH>`, `--host 127.0.0.1`, `--port 8000`, `-V`/`--version` | Validates `multipart`, `uvicorn`, `fastapi`, host, port, data_dir, then runs `uvicorn.run`. |
+| `scripts/build_release.py` | `--output-dir ./dist`, `--no-verify`, `--publish`, `--repo ddastoor/itrack`, `--copy-to <PATH>` | Builds sourceless `.egg` + release zip, runs E2E zip verification, and publishes/edits GitHub Release via `gh`. |
 
-#### B. All 85 Parser Catalog Entries (`1` Root + `12` Command Groups + `72` Leaf Subcommands: `9` Standalone + `63` Grouped)
-- **Root (`1`):** `itrack.py [--json] [--root PATH] [-V|--version] [-h|--help]` (zero-arg prints full manual).
-- **Standalone Top-Level Leaf Commands (`9`):**
-  1. `init [--prefix PREFIX] [--title TITLE]`
-  2. `status`
-  3. `reindex`
-  4. `ui [--port PORT] [--no-browser] [--foreground]`
-  5. `tree [issue]`
-  6. `search <query> [--iql] [--page INT] [--page-size INT] [--sort FIELD] [--order asc|desc]`
-  7. `board [--swimlane none|category|priority|assignee|sprint] [--category CAT] [--priority PRIO] [--assignee USER] [--sprint SPRINT] [--tag TAG] [--query IQL]`
-  8. `history <issue>`
-  9. `stats`
-- **12 Command Groups & `63` Grouped Leaf Subcommands:**
-  1. **`config` (2):** `config show`, `config set <key> <value>`
-  2. **`server` (4):** `server start [--port PORT]`, `server stop`, `server restart [--port PORT]`, `server status`
-  3. **`issue` (11):**
-     - `issue create <name>` (`--category`, `--state`, `--priority`, `--severity`, `--resolution`, `--desc`, `--desc-file`, `--desc-stdin`, `--embed`, `--attach`, `--ac`, `--assignee`, `--reporter`, `--tag`, `--component`, `--parent`, `--sprint`, `--milestone`, `--points`, `--estimate`, `--due`, `--field`)
-     - `issue show <issue>`
-     - `issue list` (`--tab`, `--query`, `--category`, `--state`, `--priority`, `--severity`, `--resolution`, `--assignee`, `--reporter`, `--tag`, `--component`, `--parent`, `--sprint`, `--milestone`, `--overdue`, `--sort`, `--order`, `--page`, `--page-size`)
-     - `issue edit <issue>` (`--name`, `--category`, `--state`, `--priority`, `--severity`, `--resolution`, `--clear-resolution`, `--desc`, `--desc-file`, `--desc-stdin`, `--clear-desc`, `--embed`, `--remove-embed`, `--add-ac`, `--edit-ac`, `--check-ac`, `--uncheck-ac`, `--remove-ac`, `--clear-ac`, `--assignee`, `--clear-assignee`, `--reporter`, `--clear-reporter`, `--add-tag`, `--remove-tag`, `--clear-tags`, `--add-component`, `--remove-component`, `--clear-components`, `--parent`, `--clear-parent`, `--sprint`, `--clear-sprint`, `--milestone`, `--clear-milestone`, `--points`, `--clear-points`, `--estimate`, `--clear-estimate`, `--due`, `--clear-due`, `--field`, `--unset-field`, `--clear-fields`)
-     - `issue state <issue> <state> [--resolution RES]`
-     - `issue rename <issue> <new_name>`
-     - `issue clone <issue> [--name NEW_NAME]`
-     - `issue archive <issue>`
-     - `issue unarchive <issue>`
-     - `issue delete <issue> --yes`
-     - `issue context <issue>`
-  4. **`comment` (7):**
-     - `comment add <issue>` (`--body`, `--body-file`, `--stdin`, `--author`, `--embed`, `--attach`, `--link-attachment`)
-     - `comment list <issue>`
-     - `comment show <issue> <comment_id>`
-     - `comment edit <issue> <comment_id>` (`--body`, `--body-file`, `--stdin`, `--actor`, `--add-embed`, `--remove-embed`, `--add-attach`, `--remove-attach`, `--link-attachment`, `--unlink-attachment`)
-     - `comment embed-delete <issue> <comment_id> <att_id>`
-     - `comment attach-delete <issue> <comment_id> <att_id>`
-     - `comment delete <issue> <comment_id> --yes`
-  5. **`attach` (5):** `attach add <issue> <files...> [--by USER]`, `attach list <issue> [--scope issue|comments|all]`, `attach info <issue> <att_id>`, `attach download <issue> <att_id> -o|--output <OUTPUT_PATH>`, `attach delete <issue> <att_id> --yes`
-  6. **`link` (3):** `link add <issue> <type> <target_issue>`, `link list <issue>`, `link remove <issue> <link_id>`
-  7. **`tag` (4):** `tag create <name> [--color HEX] [--desc TEXT]`, `tag list`, `tag edit <name> [--new-name NAME] [--color HEX] [--desc TEXT]`, `tag delete <name> --yes`
-  8. **`sprint` (9):** `sprint create <name> [--goal TEXT] [--start YYYY-MM-DD] [--end YYYY-MM-DD]`, `sprint list [--state planned|active|completed]`, `sprint show <sprint>`, `sprint edit <sprint> [--name NAME] [--goal TEXT] [--start YYYY-MM-DD] [--end YYYY-MM-DD]`, `sprint start <sprint> [--start YYYY-MM-DD] [--end YYYY-MM-DD]`, `sprint complete <sprint> [--rollover SPRINT_OR_NONE]`, `sprint assign <sprint> <issues...>`, `sprint remove <sprint> <issues...>`, `sprint delete <sprint> --yes`
-  9. **`milestone` (7):** `milestone create <name> [--desc TEXT] [--due YYYY-MM-DD]`, `milestone list [--state open|closed|all]`, `milestone show <milestone>`, `milestone edit <milestone> [--name NAME] [--desc TEXT] [--due YYYY-MM-DD]`, `milestone close <milestone>`, `milestone reopen <milestone>`, `milestone delete <milestone> --yes`
-  10. **`view` (6):** `view create <name> --query IQL [--tab TAB] [--sort FIELD] [--order asc|desc] [--swimlane SWIMLANE] [--desc TEXT]`, `view list`, `view show <view>`, `view run <view> [--page INT] [--page-size INT]`, `view edit <view> [--name NAME] [--query IQL] [--tab TAB] [--sort FIELD] [--order asc|desc] [--swimlane SWIMLANE] [--desc TEXT]`, `view delete <view> --yes`
-  11. **`worklog` (3):** `worklog add <issue> <duration_or_minutes> [--author USER] [--note TEXT]`, `worklog list <issue>`, `worklog delete <issue> <worklog_id> --yes`
-  12. **`bulk` (2):** `bulk update` (`--issues`, `--query`, `--state`, `--priority`, `--severity`, `--category`, `--assignee`, `--clear-assignee`, `--add-tag`, `--remove-tag`, `--sprint`, `--clear-sprint`, `--milestone`, `--clear-milestone`, `--archive`, `--unarchive`), `bulk delete [--issues ...] [--query IQL] --yes`
+### 6.3 Embedded Zero-CDN Web UI SPA (`itrack_core/ui.py`)
+`render_spa_html()` returns a self-contained HTML5/CSS3/ES2020 single-page document with zero external network assets:
+- **Sticky Header (`app-header`):** Navigation (`nav-issues`, `nav-labels`, `nav-export-import`, `nav-features`), issue jump (`issue-jump-input`, `btn-issue-jump`), and creators (`btn-new-todo`, `btn-new-issue`).
+- **List View (`#list-view`):** Search (`search-input`, `btn-search-submit`, `btn-search-clear`), 12 filter controls (`filter-status`, `filter-priority`, `filter-type`, `filter-label`, `filter-assignee`, `filter-reporter`, `filter-milestone`, `filter-created-from`, `filter-created-to`, `filter-updated-from`, `filter-updated-to`, `filter-archived` with `exclude`/`include`/`only`), sort controls (`sort-by-select`, `sort-order-select`), dynamic `bulk-actions-bar` (update fields/labels + bulk delete), issues table (`issue-row-<N>`, per-cell `data-testid`s), and 5/10/20/50/100 `pagination-bar`.
+- **Detail View (`#detail-view` / `issue-detail-view`):** Quick status/type `<select>`s (`detail-status-select`, `detail-type-select`), Close/Reopen/Edit/Clone/Archive/Restore/Delete buttons, metadata grid & inline label chips, inline `edit-issue-form` (synced live via `syncOpenEditForm()` without clobbering unsaved text), amber `detail-sync-point-banner` showing the latest `[SYNC-POINT]` comment, `detail-description`, `issue-attachments-section` with image thumbnails & multi-file upload, `relationships-list` linker, chronological comments with inline `edit-comment-box-<id>` (including `edit-comment-sync-checkbox-<id>` and draft preservation across same-issue reloads), new comment composer with `btn-insert-sync-template` & `comment-sync-point-checkbox`, and `activity-history-list`.
+- **5 Modal Dialogs:** `create-issue-modal`, `labels-manager` (create/rename/live color-picker recolor via `label-color-input-<name>`/delete with `filter-label` sync), `export-import-panel` (scoped export + file/paste import), `features-view` (`/api/features` + `/api/health` workspace provenance header), and `confirm-delete-modal` (used on issue/bulk/label deletes).
+- **Custom WYSIWYG Editor (`createRichEditor`):** Supports `bold`, `italic`, `underline`, `strike`, inline `code` (inserts `\u200b` exit sentinel cleanly stripped by `normalizeWysiwygHtml()`), `pre`/`code` blocks, headings (`h1`–`h3`), `blockquote`, `ul`, `ol`, link popover, image popover (immediate upload to `POST /api/assets` tracked in `uploadedAssetIds`, data-URI/URL insertion), clipboard `text/html` paste sanitization, raw HTML source toggle, `Enter` line-break blocking on single-line summary textareas (`bindSingleLineGuard`), and automatic `DELETE /api/assets/<id>` cleanup via `commitUploads` / `discardUploads`.
 
-#### C. Complete Set of All 90 Canonical `--*` Option Flags + 3 Short Aliases
-- **Short Aliases (`3`):** `-h` (`--help`), `-V` (`--version`), `-o` (`--output`).
-- **All 90 Canonical Long Flags (Alphabetical):** `--ac`, `--actor`, `--add-ac`, `--add-attach`, `--add-component`, `--add-embed`, `--add-tag`, `--archive`, `--assignee`, `--attach`, `--author`, `--body`, `--body-file`, `--by`, `--category`, `--check-ac`, `--clear-ac`, `--clear-assignee`, `--clear-components`, `--clear-desc`, `--clear-due`, `--clear-estimate`, `--clear-fields`, `--clear-milestone`, `--clear-parent`, `--clear-points`, `--clear-reporter`, `--clear-resolution`, `--clear-sprint`, `--clear-tags`, `--color`, `--component`, `--desc`, `--desc-file`, `--desc-stdin`, `--due`, `--edit-ac`, `--embed`, `--end`, `--estimate`, `--field`, `--foreground`, `--goal`, `--help`, `--iql`, `--issues`, `--json`, `--link-attachment`, `--milestone`, `--name`, `--new-name`, `--no-browser`, `--note`, `--order`, `--output`, `--overdue`, `--page`, `--page-size`, `--parent`, `--points`, `--port`, `--prefix`, `--priority`, `--query`, `--remove-ac`, `--remove-attach`, `--remove-component`, `--remove-embed`, `--remove-tag`, `--reporter`, `--resolution`, `--rollover`, `--root`, `--scope`, `--severity`, `--sort`, `--sprint`, `--start`, `--state`, `--stdin`, `--swimlane`, `--tab`, `--tag`, `--title`, `--unarchive`, `--uncheck-ac`, `--unlink-attachment`, `--unset-field`, `--version`, `--yes`.
-
-### 7.3 iQL (iTrack Query Language) Grammar & Reference (`itrack-server.py`, `L575–1271`)
-```ebnf
-query       ::= [ or_expr ] [ "ORDER" "BY" order_item ( "," order_item )* ] EOF ;
-or_expr     ::= and_expr ( "OR" and_expr )* ;
-and_expr    ::= not_expr ( "AND" not_expr )* ;
-not_expr    ::= "NOT" not_expr | "(" or_expr ")" | predicate ;
-predicate   ::= field "IS" [ "NOT" ] ( "EMPTY" | "NULL" )
-              | field [ "NOT" ] "IN" "(" value ( "," value )* ")"
-              | field ( "=" | "!=" | "<>" | ">" | ">=" | "<" | "<=" | "~" | "!~" ) value ;
-order_item  ::= field [ "ASC" | "DESC" ] ;
-```
-- **All 55 Field Names/Aliases -> 27 Canonical Fields + Custom Fields (`FIELD_ALIASES`, `L596–651`):**
-  - `key` (`id`) | `seq` | `name` (`title`, `summary`) | `category` (`type`) | `state` (`status`) | `priority` (compares `priority_rank` `1..5`) | `severity` (compares `severity_rank` `1..5`) | `resolution` | `assignee` (`owner`) | `reporter` (`creator`) | `tags` (`tag`, `label`, `labels`) | `components` (`component`) | `parent` (`epic`) | `sprint` | `milestone` | `story_points` (`points`) | `estimate_minutes` (`estimate`) | `logged_minutes` (`logged`) | `due_date` (`due`) | `created_at` (`created`) | `updated_at` (`updated`) | `archived` | `is_blocked` (`blocked`) | `is_overdue` (`overdue`) | `description` (`body`) | `ac_text` (`ac`, `acceptance_criteria`) | `comments_text` (`comment`, `comments`) | `attachments_text` (`attachment`, `attachments`) | `text` (`q`) | `cf.<name>` / `custom.<name>` / `custom_fields.<name>`.
-- **19 Sortable `ORDER BY` Fields (`ORDER_SQL_MAP`, `L653–673`):** `key`, `seq`, `name`, `category`, `state`, `priority`, `severity`, `resolution`, `assignee`, `reporter`, `parent`, `sprint`, `milestone`, `story_points`, `estimate_minutes`, `logged_minutes`, `due_date`, `created_at`, `updated_at` (plus all their `FIELD_ALIASES`).
-- **Dynamic Macros:** `@me` -> `default_user`; `sprint = active` -> active sprint IDs; human sprint/milestone names -> `SPR-N`/`MIL-N`; relative dates `now`, `today`, `yesterday`, `tomorrow`, `[+-]<float>[m|h|d|w]`.
-
-### 7.4 Surface Telemetry Event Contracts (`$ITRACK_SURFACE_LOG` & `window.__itrackTelemetry`)
-When `ITRACK_SURFACE_LOG` is set to a file path, `itrack.py`, `itrack-server.py`, and `tests/helpers.py` append `fcntl.flock(LOCK_EX)`-protected JSONL records consumed by `compute_surface_audit()` (`tests/helpers.py`, `L1554–1664`):
-1. **API Route Hit (`itrack-server.py`, `L4943–4948`):** `{"kind": "api_route", "method": "GET", "route": "/api/v1/issues/{issue_ref}", "status": 200}`
-2. **CLI Execution (`itrack.py`, `L353`):** `{"kind": "cli_exec", "command": "issue create", "flags": ["--category", "--json"]}`
-3. **CLI Early-Exit Flag Hint (`tests/helpers.py`, `L779`):** `{"kind": "cli_flag_hint", "flags": ["--help", "--version"]}`
-4. **Harvested Playwright UI Telemetry (`tests/helpers.py`, `L697–702`; `SPA_HTML`, `L6422–6429`):** `{"kind": "ui_telemetry", "views": ["analytics", "board", ...], "modals": ["attachment-preview", "create-issue", ...], "actions": []}`
-   - **8 Tracked UI Views (`UI_VIEWS`):** `issues`, `board`, `sprints`, `milestones`, `views`, `analytics`, `tags`, `settings`.
-   - **10 Tracked UI Modals (`UI_MODALS`):** `create-issue`, `issue-detail`, `delete-confirm`, `link-issue`, `log-work`, `sprint-rollover`, `image-lightbox`, `attachment-preview`, `link-attachment`, `save-view`.
+### 6.4 Public Python Package Surface (`itrack_core/__init__.py`)
+`itrack_core.__all__` exports **59 symbols**:
+- **`models` (27):** `VERSION`, `ITrackError`, `ValidationError`, `ConflictError`, `NotFoundError`, `ServerError`, `VALID_STATUSES`, `DEFAULT_STATUS`, `STATUS_SORT_RANK`, `VALID_PRIORITIES`, `DEFAULT_PRIORITY`, `PRIORITY_SORT_RANK`, `VALID_ISSUE_TYPES`, `DEFAULT_ISSUE_TYPE`, `SYNC_POINT_MARKER`, `VALID_RELATIONSHIP_TYPES`, `INVERSE_RELATIONSHIP_MAP`, `VALID_SORT_FIELDS`, `SORT_FIELD_ALIASES`, `VALID_SORT_ORDERS`, `VALID_EXPORT_FORMATS`, `VALID_ATTACHMENT_SCOPES`, `FEATURES_CATALOG`, `parse_issue_number`, `validate_summary`, `validate_iso_date`, `sanitize_attachment_filename`.
+- **`richtext` (7):** `ALLOWED_TAGS`, `sanitize_rich_html`, `markdown_or_html_to_safe_html`, `extract_visible_text_and_images`, `has_meaningful_rich_content`, `validate_mandatory_rich_text`, `render_rich_html_for_cli`.
+- **`storage` (8):** `DEFAULT_REPO_ROOT`, `DEFAULT_DATA_DIR_NAME`, `PROVENANCE_MARKER_FILENAME`, `resolve_data_dir`, `verify_itrack_directory`, `ensure_itrack_directory`, `init_workspace`, `IssueStore`.
+- **`discovery` (6):** `ZERO_ARG_TEXT`, `TOP_LEVEL_HELP_TEXT`, `build_options_payload`, `render_options_manual`, `build_self_learn_payload`, `render_self_learn_prompt`.
+- **`exporter` (2):** `export_issues`, `import_issues_json`.
+- **`api` (1):** `create_app`.
+- **`cli` (2):** `build_parser`, `run_cli`.
+- **`server_ctl` (6):** `ServerPaths`, `get_server_paths`, `start_server`, `stop_server`, `get_server_status`, `restart_server`.
 
 ---
 
-## 8. Complete Feature Implementation Matrix
+## 7. Core Domain Logic, Algorithms & Workflows
 
-| Subsystem / Feature | Status | Primary Implementation Locations | Ground-Truth Details & As-Is Caveats |
+### 7.1 Issue Workflow State Machine & Lifecycle Invariants (`itrack_core/storage.py`)
+- Issues move freely across all 5 canonical statuses (`open`, `in_progress`, `blocked`, `resolved`, `closed`) via `update_issue()`, `close_issue()`, `reopen_issue()`, `bulk_update()`, `comment add/edit/append/sync` (`status` transition), or Web UI `detail-status-select` / buttons.
+- **`closed_at` Invariant (`update_issue`, `close_issue`, `reopen_issue`):**
+  - Transitioning into `"closed"` from any non-closed state sets `closed_at = utc_now_iso()`. Updating fields while already `"closed"` preserves the existing non-null `closed_at`.
+  - Transitioning out of `"closed"` into `"open"`, `"in_progress"`, `"blocked"`, or `"resolved"` sets `closed_at = NULL`.
+- **Orthogonal `archived` State:** `archive_issue()` (`archived = 1`) and `restore_issue()` (`archived = 0`) toggle archive visibility orthogonally without changing `status` or `closed_at`. Default `list_issues()` excludes archived items (`archived = 0`); `export_issues()` includes them unless excluded.
+
+```mermaid
+stateDiagram-v2
+    [*] --> open : "create_issue / todo add / clone_issue"
+    open --> in_progress : "Agent starts or resumes work (status in_progress)"
+    in_progress --> blocked : "External blocker encountered"
+    blocked --> in_progress : "Blocker cleared"
+    in_progress --> resolved : "Work implemented and verified"
+    open --> closed : "close_issue / status closed (sets closed_at)"
+    in_progress --> closed : "close_issue / status closed (sets closed_at)"
+    blocked --> closed : "close_issue / status closed (sets closed_at)"
+    resolved --> closed : "close_issue / status closed (sets closed_at)"
+    closed --> open : "reopen_issue / status open (clears closed_at)"
+    closed --> in_progress : "Resume closed issue (clears closed_at)"
+```
+
+### 7.2 Rich-Text & CommonMark Sanitization Pipeline (`itrack_core/richtext.py`)
+1. **Input Detection (`_looks_like_full_html`):** Inputs whose left-trimmed text starts with `<p>`, `<p `, `<div>`, `<div `, `<h1`–`<h6`, `<ul>`, `<ul `, `<ol>`, `<ol `, `<blockquote>`, `<blockquote `, `<pre>`, `<pre `, `<hr`, `<img `, `<img>`, or `<br` bypass Markdown conversion and flow straight into `sanitize_rich_html()`. All other text first renders through `_MD_ENGINE` (`MarkdownIt("commonmark", {"html": True, "breaks": True}).enable("strikethrough").disable(["code", "reference"])`) or the pure-stdlib `_fallback_markdown_to_html()` when `markdown_it` is uninstalled. Disabling `reference` prevents CommonMark from folding `[SYNC-POINT]: <token>` lines into link reference definitions, and disabling `code` prevents 4-space indented text from turning into code blocks unexpectedly.
+2. **Allowlist Sanitization (`_SanitizingHTMLParser`):**
+   - `ALLOWED_TAGS` (27): `p`, `br`, `hr`, `div`, `span`, `strong`, `b`, `em`, `i`, `u`, `s`, `del`, `strike`, `code`, `pre`, `h1`–`h6`, `blockquote`, `ul`, `ol`, `li`, `a`, `img`.
+   - `_CANONICAL_TAG_MAP`: normalizes `b -> strong`, `i -> em`, `strike -> s`, `del -> s` on opening, self-closing, and closing tags.
+   - `_DROP_CONTENT_TAGS` (`script`, `style`, `iframe`, `object`, `svg`, `math`, `noscript`, `template`) drops the element and its entire nested subtree; `_HTML_VOID_TAGS` (including `embed`, `img`, `br`, `hr`, `input`, `link`, `meta`) prevents void children inside dropped blocks from corrupting `_drop_stack`. Unrecognized tags outside `_DROP_CONTENT_TAGS` strip only their markup while escaping text nodes (`html.escape(data, quote=False)`).
+3. **Mandatory Rich-Text & Image Extraction (`validate_mandatory_rich_text`, `extract_visible_text_and_images`):**
+   - Normalizes `\xa0` to space and strips `\u200b` zero-width spaces so whitespace-only HTML, empty tags, or `<script>`-only payloads fail validation cleanly (`ValidationError`).
+   - Images with `/api/assets/<asset_id>` `src` classify as `kind="asset"` with `asset_id` extracted from URL; `data:image/*` classifies as `kind="data_uri"`; HTTP(S) URLs classify as `kind="url"`. Both visible text and non-empty `img[alt]` contribute to `search_text`.
+4. **CLI Plain-Text Rendering (`render_rich_html_for_cli`):** Converts headings (`#`), formatting markers (`**`, `*`, `__`, `~~`), fenced code blocks, indented/multi-paragraph blockquotes (`> `), nested `<ul>`/`<ol>` lists, `text <href>` links, and `[Image: alt (src)]` markers into ANSI-free text.
+
+### 7.3 Hybrid FTS5 Search, Sorting & Pagination Algorithm (`IssueStore.list_issues`)
+- **Pagination Validation:** Enforces `page >= 1`, `1 <= per_page <= 500`, and `not (include_archived and archived_only)`. Clamps requested `page` above `total_pages` to `total_pages = max(1, ceil(total / per_page))` so stale out-of-range page numbers return the final page cleanly.
+- **Multi-Field Filters:** Supports `IN (<values>)` multi-value sets for `status`, `priority`, and `issue_type`; universal **AND** containment (`COUNT(DISTINCT label_name) = N`) across `labels`; exact match on `assignee`, `reporter`, and `milestone`; UTC ISO bounds on `created_at` and `updated_at`; and archive scoping (`0`, `1`, or unrestricted).
+- **Hybrid Search:** For a non-empty `search` query:
+  1. Extracts `#N` / positive integer numbers (capped by `MAX_SQLITE_INT`) for direct `i.number = ?` lookup.
+  2. Builds an FTS5 prefix expression joining `\w+` tokens (`'"tok1"* "tok2"*'`) against `issues_fts` (which indexes `number_text`, `summary`, `description_text`, `comments_text`, `attachments_text`).
+  3. Combines FTS5 match `OR` per-word escaped `LIKE <pattern> ESCAPE '\'` across `summary`, `description_text`, comment bodies, attachment filenames/descriptions, and inline image `original_filename`s.
+  4. When any search token contains punctuation beyond pure `\w+`/`#\d+`, adds an explicit `AND` substring check per punctuated token so FTS tokenization never produces false positives.
+- **Deterministic Tie-Breaking Sort:** Orders by requested column (`number`, `created_at`, `updated_at`, `priority` via `CASE` `1..4`, `status` via `CASE` `1..5`, or `(LOWER(summary), summary)`) with secondary `i.number ASC` tie-breaker on all non-`number` fields.
+
+### 7.4 Bidirectional Relationships & Global Labels
+- **Relationships (`add_relationship`, `remove_relationship`, `list_relationships`):** Stored once in `issue_relationships(source_number, relation_type, target_number)` using `VALID_RELATIONSHIP_TYPES` (`blocks`, `blocked_by`, `relates_to`, `duplicates`). `list_relationships` merges outbound edges and inbound edges mapped through `INVERSE_RELATIONSHIP_MAP` (mapping `"duplicates"` inbound to `"duplicated_by"`). `add_relationship` rejects self-links, exact duplicates, and inverse-equivalent duplicates (`ConflictError`) while writing `"relationship_added"` activity entries on both issues. `remove_relationship` accepts either `relationship_id` or `(relation_type, target_number)` (including `"duplicated_by"`).
+- **Labels (`create_label`, `rename_label`, `delete_label`, `list_labels`):** Exact-case primary key `labels.name` with default color `#3b82f6` (`_HEX_COLOR_RE` normalized lowercase `#rrggbb` / `#rgb`). Renaming leverages `ON UPDATE CASCADE` on `issue_labels` and appends `"label_renamed"` activity logs to attached issues.
+
+### 7.5 Comments, `[SYNC-POINT]` Handoffs & AI Agent Status-Lifecycle Protocol
+- **`append_comment(issue_number, comment_id, body, *, actor=None, mark_edited=True, as_sync_point=False)`:** Sanitizes appended Markdown/HTML, concatenates onto `existing["body"]`, optionally prepends `<p><strong>[SYNC-POINT]</strong></p>\n` when `as_sync_point=True` and `"[sync-point]"` is absent from both existing and appended text, validates concatenated HTML with `allow_markdown=False`, updates FTS5, and cleans up orphaned assets.
+- **`sync_comment(issue_number, body=None, *, comment_id=None, replace_latest=False, author=None)`:** Rejects combining `comment_id` + `replace_latest`, and rejects omitting both `body` and `comment_id`. When `body is None` and `comment_id` is provided, promotes that existing comment to `[SYNC-POINT]` in-place (`mark_edited=True`). When `replace_latest=True`, locates the latest comment on the issue whose lowercase `body_text` matches `'%[sync-point]%'`, editing it in place or creating a new `[SYNC-POINT]` comment if none exists.
+- **`get_issue_context(number)`:** Returns the full `issue` dict alongside extracted `sync_points`, `latest_sync_point`, `latest_comment`, `sync_point_count`, `comment_count`, `attachment_count`, and `relationship_count`.
+- **AI Agent Self-Learn Protocol (`discovery.py` + `INSTALLATION-INSTRUCTIONS.md`):** Instructs AI agents to:
+  1. Check existing issues first (`find`, `list`, `todo list`) and **first update the issue tracker status lifecycle** — creating new change issues in `open` (`bug | feature | task | improvement | todo`) and immediately transitioning to `in_progress` (`status <N> in_progress` or `--status in_progress`) when starting or continuing work.
+  2. Maintain progress concisely via comments, logs/screenshots/attachments, and ticket status lifecycle transitions (`open`, `in_progress`, `blocked`, `resolved`, `closed`) while respecting space constraints.
+  3. Keep `[SYNC-POINT]` handoff comments current for cross-agent resumption and **never modify iTrack source code or `.egg` files**.
+
+### 7.6 Workspace Provenance Verification & Atomic Export/Import
+- **Provenance Verification (`verify_itrack_directory`, `_inspect_sqlite_provenance`, `ensure_itrack_directory`, `init_workspace`):**
+  - `_inspect_sqlite_provenance` retries up to 10 times (`20ms` sleep) opening SQLite in read-only mode (`<file_uri>?mode=ro`), accepting databases with `itrack_meta.app == "itrack"` or legacy `(counters, issues, issues_fts)` schema.
+  - `verify_itrack_directory` validates `.itrack-marker.json` schema (`app`, `marker`, integer `schema_version >= 1`, `workspace_id`, `created_at`), checks `itrack.db` if non-empty, or rejects any unexpected entry outside `ITRACK_KNOWN_DATA_DIR_ENTRIES` (`ConflictError(code="foreign_directory")`) before writing any file. Invalid `server.json` fails closed as `foreign_directory`.
+  - `ensure_itrack_directory` atomically writes `.itrack-marker.json.tmp.<pid>.<hex>`, `fsync()`s, and publishes via `os.link()`.
+- **Export & Atomic Import (`exporter.py` + `IssueStore.import_issues_bundle`):**
+  - `export_issues`: supports `"json"` (version `1` bundle with inline base64 `assets` and used/all `labels`), 23-column `"csv"` (`number`, `display_id`, `summary`, `status`, `priority`, `issue_type`, `labels`, `assignee`, `reporter`, `milestone`, `due_date`, `archived`, `cloned_from`, `comment_count`, `attachment_count`, `created_at`, `updated_at`, `closed_at`, `description_text`, `description_html`, `comments_json`, `attachments_json`, `relationships_json`), and `"markdown"`.
+  - `import_issues_json`: pre-validates JSON structure, strict `base64.b64decode(raw_b64, validate=True)`, non-empty assets, integer IDs, and relationship types before calling `store.import_issues_bundle()` inside a single `BEGIN IMMEDIATE` through `COMMIT` transaction. Rewrites `data-asset-id` (single or double quotes) and `/api/assets/<id>` URLs across descriptions and comments, allocates fresh sequential `#N` IDs, deduplicates comment attachments across issue/comment lists, runs a two-pass `cloned_from` remap (`pending_cloned_from`), restores normalized UTC timestamps and activity events verbatim, deduplicates outbound relationships, and unlinks newly written asset files on `ROLLBACK`.
+
+### 7.7 Background Server Control (`itrack_core/server_ctl.py`)
+- `_validate_host()` rejects non-strings, whitespace, `/` characters, and invalid IPv6 literals, stripping outer `[` `]` from bracketed IPv6 hosts (`[::1]` -> `::1`).
+- `_validate_port()` accepts `0..65535`; `_allocate_free_port()` probes `AF_INET` / `AF_INET6` port `0` when `port == 0`; `_format_url()` formats IPv6 hosts in brackets (`http://[::1]:<port>`) and maps wildcard bind hosts (`0.0.0.0` -> `127.0.0.1`, `::` -> `::1`).
+- `start_server()` calls `ensure_itrack_directory()` before acquiring `server.lock` (`fcntl.flock`), rejects duplicate running instances (`server_already_running`), spawns detached `itrack-server.py` (`start_new_session=True`, `close_fds=True`, `PYTHONDONTWRITEBYTECODE=1`, `PYTHONUNBUFFERED=1`, `ITRACK_DATA_DIR`), polls `/api/health` bypassing proxies until HTTP `200` with matching `status=="ok"`, `data_dir`, and `pid`, then writes `server.pid` + `server.json` atomically.
+- `stop_server()` sends `SIGTERM` (or `SIGKILL` immediately on `--force`), polls `/proc/<pid>/stat` (treating `Z`/`X`/`x` states as dead) and `os.kill(pid, 0)` up to `timeout` (default `5.0s`), escalates to `SIGKILL` (additional `2.0s` wait), and removes stale `server.pid` + `server.json`.
+
+---
+
+## 8. Authentication, Authorization & Security Controls
+
+### 8.1 Local Loopback Trust Model (No HTTP Auth or Multi-Tenant RBAC)
+- **Authentication / Authorization / TLS:** Not implemented (`itrack_core/api.py` and `itrack-server.py` have zero login flows, JWT/OAuth/session cookies, API keys, RBAC checks, CSRF tokens, CORS middleware, CSP response headers, rate limiters, or TLS termination). Access is secured by default local loopback binding (`127.0.0.1`). Binding public interfaces (`--host 0.0.0.0` or `::`) exposes unauthenticated HTTP endpoints directly on the network interface.
+- **Actor Attribution:** `--actor`, `ITRACK_USER`, or JSON/form/query `actor` / `author` fields are trust-based self-reported audit identities (`"anonymous"` default).
+
+### 8.2 XSS, HTML, URL & MIME Sanitization
+- **Server-Side (`itrack_core/richtext.py`):** Dual CommonMark (`validateLink`) + HTML parser (`ALLOWED_TAGS`) sanitization blocks `on*` event attributes, `style`, `srcdoc`, `formaction`, dropped subtree tags (`_DROP_CONTENT_TAGS`), `<a href>` schemes outside `http://` / `https://` / `mailto:` (stripping ASCII control chars `\x00-\x1f\x7f` and `\x00-\x20` before scheme prefix checks), adds `rel="noopener noreferrer"` on `target="_blank"` anchors with valid `href`, and restricts `<img src>` to `http://`, `https://`, `/api/assets/<asset_id>`, and base64 `data:image/(png|jpeg|jpg|gif|webp|bmp|svg+xml)`.
+- **Client-Side (`itrack_core/ui.py`):** DOM-node `sanitizeClientNode()` mirrors server allowlists (plus dropping `form`), enforces `isSafeClientHref()` and `isSafeClientImgSrc()`, escapes dynamic HTML renders via `escapeHtml()`, and sanitizes clipboard `text/html` paste events.
+
+### 8.3 Attachment, Path-Traversal, Database & Directory Controls
+- **Path Traversal & File Downloads:** `sanitize_attachment_filename()` normalizes separators, takes `Path.name`, strips ASCII control chars, and rejects empty / `.` / `..`. Stored asset IDs are UUID hex + validated `.ext` (`_ASSET_ID_SAFE_RE`: `^[A-Za-z0-9._-]+$`). Issue attachment downloads (`GET /api/issues/{number}/attachments/{attachment_id}/download`) enforce `content_disposition_type="attachment"`. Note: `GET /api/assets/{asset_id}` serves stored `image/*` files (including `image/svg+xml` if uploaded) directly with `FileResponse(path, media_type=mime, filename=orig_name)` without a custom `Content-Security-Policy` header or forced attachment disposition.
+- **SQL Injection Prevention:** Every dynamic SQL query in `itrack_core/storage.py` binds parameters via `?` placeholders; `LIKE` patterns escape `\`, `%`, `_` via `_escape_like()` with `ESCAPE '\'`.
+- **JSON Encoding Guard (`api.py:_decode_json_bytes`):** Rejects invalid UTF-8 bytes, malformed JSON syntax, and lone UTF-16 surrogates (`\uD800`–`\uDFFF` re-encode check) with HTTP `400`.
+- **Foreign Directory Protection:** `verify_itrack_directory()` rejects unrelated non-empty target directories with `ConflictError` before writing `.itrack-marker.json`, `itrack.db`, `assets/`, or `server.lock`.
+
+---
+
+## 9. External Integrations & Third-Party Services
+
+**Not Applicable — Strict Air-Gapped / Zero-Cloud Runtime:** iTrack makes zero outbound calls to external SaaS APIs, databases, cloud storage buckets, email/SMS gateways, LLM APIs, telemetry collectors, webhooks, or public CDNs at runtime (`ui.py` embeds all CSS and JavaScript inline).
+- **Proxy Isolation:** `itrack_core/server_ctl.py` and `scripts/build_release.py` explicitly disable environment proxy interception (`httpx.Client(trust_env=False)` and `urllib.request.ProxyHandler({})`) when probing `http://127.0.0.1:<port>/api/health` or `/api/issues`.
+- **Optional Local Browser Launch:** Passing `--open-browser` to `itrack.py ui` or `server start|restart` invokes stdlib `webbrowser.open(url)` against the OS default browser.
+- **Maintainer Release Publishing Only:** `scripts/build_release.py --publish --repo ddastoor/itrack` invokes the external `gh` CLI (`gh release view|create|upload|edit`) to publish GitHub Releases; `itrack.py` and `itrack-server.py` never shell out to `gh`.
+
+---
+
+## 10. Configuration, Environment Variables & Feature Flags
+
+**Feature Flags:** None exist in the codebase (`FEATURES_CATALOG` is a static capability metadata tuple, not a toggle system).
+
+### 10.1 Active Runtime Environment Variables & `.env.example` Drift Reconciliation
+*(iTrack reads process environment variables directly via `os.environ`; `python-dotenv` is not used, and no `.env` file loader exists.)*
+
+| Name | Source / Locations Read (`path:line`) | Type | Required | Default Value | Exact Runtime Effect |
+|---|---|---|---|---|---|
+| `ITRACK_DATA_DIR` | Read: `itrack_core/storage.py:158` (`resolve_data_dir`); Set on daemon child: `itrack_core/server_ctl.py:485` | Path string | No | `./itrack-issues` (in CWD) | Overrides backing workspace directory when CLI `--data-dir` is omitted. |
+| `ITRACK_USER` | Read: `itrack_core/cli.py:1104` (`run_cli`) | String | No | `"anonymous"` | Fallback actor/reporter/author identity on CLI mutations when `--actor` is omitted or blank. Not read by `itrack-server.py` or `api.py`. |
+| `ITRACK_SERVER_SCRIPT` | Read: `itrack_core/server_ctl.py:323` (`_resolve_server_script`) | File path | No | `<DEFAULT_REPO_ROOT>/itrack-server.py` | Overrides server script launched by `start_server()` / `restart_server()`; raises `ServerError(code="server_script_missing")` if missing. |
+| `PYTHONDONTWRITEBYTECODE` | Set on daemon child: `itrack_core/server_ctl.py:483`; Active test harnesses | Flag string (`"1"`) | No | `"1"` on daemon child | Prevents CPython from writing `__pycache__/` or `.pyc` files on disk. |
+| `PYTHONUNBUFFERED` | Set on daemon child: `itrack_core/server_ctl.py:484` | Flag string (`"1"`) | No | `"1"` on daemon child | Forces unbuffered `stdout`/`stderr` streaming from detached `itrack-server.py` into `server.log`. |
+| `BROWSER` | CPython `webbrowser.open()` called by `itrack_core/cli.py:916, 1172, 1191` | Executable | No | OS default browser | Selects browser when `--open-browser` is passed to `ui`, `server start`, or `server restart`. |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` | Explicitly bypassed at `server_ctl.py:279, 285` and `build_release.py:282` | URL string | No | Ignored | Bypassed via `trust_env=False` / `ProxyHandler({})` on all local `/api/health` HTTP checks. |
+
+**Retained Legacy Variables in `.env.example` (Unused in `v1.1.2` Runtime):** `.env.example` (from `v2.0.0`) documents `ITRACK_ROOT`, `ITRACK_AGENT`, `ITRACK_SURFACE_LOG`, `NO_COLOR`, `COLUMNS`, and `TERM`, none of which are read by `itrack.py`, `itrack-server.py`, or `itrack_core/`, and omits `ITRACK_DATA_DIR`.
+
+### 10.2 Runtime CLI & Server Config Options (`itrack_core/models.py`, `itrack_core/server_ctl.py`)
+- Server defaults: `DEFAULT_SERVER_HOST = "127.0.0.1"`, `DEFAULT_SERVER_PORT = 8000`, `DEFAULT_START_TIMEOUT = 15.0`s, `DEFAULT_STOP_TIMEOUT = 5.0`s.
+- Storage/UI defaults: `DEFAULT_DATA_DIR_NAME = "itrack-issues"`, `DEFAULT_STATUS = "open"`, `DEFAULT_PRIORITY = "medium"`, `DEFAULT_ISSUE_TYPE = "task"`, `per_page = 10` (bounds `1..500`), `sort_by = "number"`, `sort_order = "asc"`, default label color `#3b82f6`.
+
+---
+
+## 11. Error Handling, Resilience & Observability
+
+### 11.1 Domain Error Hierarchy & Protocol Mapping (`itrack_core/models.py`, `cli.py`, `api.py`)
+| Exception Class | Default `code` & Alternate Error Codes | CLI `exit_code` | HTTP Status |
 |---|---|---|---|
-| **Law 1: Clean-Root Guardrail** | `Implemented & Verified` | `tests/helpers.py` (`L45–54`, `L208–262`), `test_01` (`L169`) | Enforces exact root allowlist (`itrack.py`, `itrack-server.py`, `itrack-requirements.txt`, `tests`, `SPEC.md`, `todo.md`, `.env.example`) and zero `__pycache__`/`.pyc`/`.coverage` artifacts. |
-| **Law 2: Git-Root & Worktree Pre-Flight** | `Implemented & Verified` | `itrack.py` (`L370–427`), `itrack-server.py` (`L395–440`) | Accepts `.git/` dir, `.git` worktree file, and symlinks to Git roots; rejects non-Git dirs and Git subdirectories with exit code `2` + `toplevel` hint. |
-| **Workspace Initialization & Config** | `Implemented & Verified` | `itrack.py` (`L1063–1252`), `itrack-server.py` (`L491–549`, `L2077–2202`) | Idempotent `init`, `config show`/`set`, WIP limits, preferences. *Nuance:* `itrack.py init` writes `"version"` and vestigial `"sequences"` dict (`L1110–1133`), whereas `StorageEngine` uses `next_*_seq` keys (`L463–471`). |
-| **Auto-Spawning Per-Repo Daemon & Socket** | `Implemented & Verified` | `itrack.py` (`L486–666`), `itrack-server.py` (`L4896–4921`, `L8736–8764`) | Pre-bound `AF_INET` ephemeral port `0`, `daemon-spawn.lock` stampede guard, `/api/v1/shutdown` + `SIGTERM` stop, stale dead-PID recovery. *Nuance:* `AF_INET` is IPv4-only (`--host ::` fails `bind()`). |
-| **Self-Healing SQLite3 + FTS5 Index** | `Implemented & Verified` | `itrack-server.py` (`L1406–1840`), `test_05` (`L1926`), `test_09` (`L539`) | SHA-256 `_compute_disk_signature()`, `PRAGMA quick_check(1)`, `issues_fts` touch, auto-upgrade `LOCK_SH -> LOCK_EX`, corrupt DB wipe/rebuild, manual folder-rename sync, and `next_*_seq` monotonic counter resync after `git pull`. |
-| **Issue CRUD & Dual Addressing** | `Implemented & Verified` | `itrack-server.py` (`L1903–1941`, `L2799–3404`), `itrack.py` (`L1653–2082`) | All 30 persisted + 8 enriched fields; create, show, list, edit, explicit `clear_*` on every optional field, state transition, clone, archive/unarchive, cascading delete; addressable by `ITR-N` or exact spaced name. |
-| **Atomic Folder Renames (Spaces, Unicode & Case-Only)** | `Implemented & Verified` | `itrack-server.py` (`L2930–3004`), `test_03` (`L49–756`) | `os.replace` folder rename, two-hop `.rename_tmp_<uuid>` for case-only renames, rollback on error, peer `links[*].target_name` sync, and concurrent rename safety under `storage.lock`. |
-| **Rich Markdown & 3-Method Inline Image Embeds** | `Implemented & Verified` | `itrack-server.py` (`L3534–3624`, `L6522–6694`, `L8475–8562`), `test_04`, `test_07` | Supports PNG, SVG, JPG, WebP embeds in descriptions and comments via file picker, drag-and-drop, and clipboard `Ctrl+V` paste; `embed:<name>` rewritten to `attachment://ATT-<seq>`; zoom lightbox. |
-| **Whole-Issue & Comment Attachments + Tombstones** | `Implemented & Verified` | `itrack-server.py` (`L3625–3793`), `test_04` (`L741–1072`) | Multipart upload, SHA-256 verification, 64 KiB text/code preview modal, binary download, zero-copy cross-linking to comments (`linked_attachment_ids`), and `deleted_attachments` tombstones (`[Deleted attachment: ...]`). |
-| **Rich Comments & Edit History** | `Implemented & Verified` | `itrack-server.py` (`L3763–3989`), `itrack.py` (`L2085–2220`) | Add/list/show/edit/delete comments (`comments/CMT-N/comment.json`), `edit_history` snapshots, selective `embed-delete` and `attach-delete`, FTS5 immediate scrub on delete. |
-| **Bidirectional Links & Hierarchy Tree** | `Implemented & Verified` | `itrack-server.py` (`L2327–2369`, `L2445–2462`, `L3994–4137`) | 6 link types + automatic inverse links on target `issue.json`, `parent-of` <-> `parent` sync, BFS cycle detection on `blocks`/`blocked-by` and `parent` (`409` / exit `5`), CLI Rich `Tree` & UI modal tree. |
-| **Recursive-Descent iQL & FTS5 Search** | `Implemented & Verified` | `itrack-server.py` (`L575–1271`, `L2551–2703`) | Full lexer/parser/SQLite+FTS5 compiler, 55 field aliases + `cf.*` JSON extraction, 16 operators, `@me`, `sprint = active`, relative date macros, 19 sortable fields with NULLS LAST, auto-iQL detection in `q`. |
-| **Kanban Board & Dual-Mode Drag-and-Drop** | `Implemented & Verified` | `itrack-server.py` (`L2704–2793`, `L7139–7278`), `itrack.py` (`L1502–1557`) | 11 non-archived columns, 5 swimlanes (`none`, `category`, `priority`, `assignee`, `sprint`), WIP limit warnings, HTML5 DnD + synthetic pointer-drag fallback (`mousedown`/`mousemove`/`mouseup`). |
-| **Agile Sprints, Rollover, Milestones & Tags** | `Implemented & Verified` | `itrack-server.py` (`L4278–4706`), `itrack.py` (`L2368–2668`) | Colored tags (cascade rename/delete), sprints (`planned` -> `active` -> `completed` with incomplete-issue rollover to target sprint or backlog), milestones (`open`/`closed` + progress). |
-| **Named Saved Views, Worklogs, History & Bulk Ops** | `Implemented & Verified` | `itrack-server.py` (`L4141–4272`, `L4709–4825`), `itrack.py` (`L2671–2918`) | Validated iQL Saved Views (`VIEW-N`), duration worklogs (`1w`/`1d`/`1h`/`1m`), `history.jsonl` field diffs, batch `bulk update`/`bulk delete` by `--issues` or `--query`. |
-| **Agent Context Pack & Self-Teaching Manual** | `Implemented & Verified` | `itrack-server.py` (`L3419–3483`), `itrack.py` (`L3402–3566`) | Single-call Markdown + JSON context bundle (`issue context` / `Copy Agent Context`), and AST-walked zero-arg CLI manual verified against live execution in `test_01`. |
-| **Web UI Edit Buttons on Sprint / Milestone / Saved View Cards** | `Partial / Simplified` | `itrack-server.py` (`L7339–7347`, `L7431–7435`, `L7506–7510`) | Full field editing works via CLI (`sprint edit`, `milestone edit`, `view edit`) and `PATCH` API, whereas clicking `.btn-sprint-edit`, `.btn-ms-edit`, or `.btn-view-edit` in the Web SPA performs a non-interactive one-click `PATCH` appending `" (updated)"` to goal/description (or reading `card.dataset.editedGoal`) rather than opening an interactive edit dialog. |
-| **Markdown Task Checkboxes Inside Free-Text Bodies** | `Partial / Simplified` | `itrack-server.py` (`L6677–6681`) | GFM `- [ ]` / `- [x]` lines inside `description` or `comment.body` render visual `<input type="checkbox" class="md-task-checkbox">` elements, but toggling them in-place does not rewrite Markdown text; structured **Acceptance Criteria** (`.ac-check-toggle`) and **Subtasks** (`.subtask-toggle`) persist immediately. |
-| **Client Action Telemetry (`__itrackTelemetry.actions`)** | `Partial / Simplified` | `itrack-server.py` (`L6422–6429`) | `views` (8/8) and `modals` (10/10) are actively populated and gated at 100%, whereas `window.__itrackTelemetry.actions` is initialized as an empty `Set()` and never written to (`actions` is always `[]`). |
-| **`cmd_ui --foreground` Server Log Output & `--` Flag Cutoff** | `Partial / Simplified` | `itrack.py` (`L271–273`, `L1334`) | `itrack.py ui --foreground` spawns `itrack-server.py` with `stdout=DEVNULL, stderr=DEVNULL` (unlike background `spawn_daemon` which logs to `.runtime/daemon.log`). Also, global `--json`/`--root` placed *after* a `--` end-of-options separator are intentionally left as literal positional tokens (`L271`). |
-| **Bulk Workspace Export/Import & UI Server Shutdown Button** | `Not Implemented (Out of Scope)` | — | Workspace data is portable directly via `git clone`/`git pull` of `itrack-issues/` and per-issue `/context`; there is no CSV/ZIP workspace export/import endpoint and `POST /api/v1/shutdown` has no Web UI button (managed via `itrack.py server stop`). |
+| `ITrackError` (base) | `"itrack_error"` | `1` (configurable) | `400` (configurable) |
+| `ValidationError` | `"validation_error"`, `"usage_error"` (argparse errors), `"invalid_data_dir"` | `1` | `400` (includes `RequestValidationError` override) |
+| `ConflictError` | `"conflict_error"`, `"foreign_directory"`, `"invalid_provenance"`, `"server_already_running"` | `1` | `409` |
+| `NotFoundError` | `"not_found"` | `2` | `404` |
+| `ServerError` | `"server_error"`, `"missing_server_dependencies"`, `"server_script_missing"`, `"server_start_failed"`, `"server_start_timeout"`, `"server_stop_failed"`, `"permission_denied"` | `1` | `500` |
+
+- **CLI Error Envelope (`--json`):** Always prints `Error: <message>` to `stderr` and `{"ok": false, "error": "<code>", "message": "<msg>", "exit_code": <1|2>}` to `stdout`.
+- **REST API Error Envelope (`api.py`):** Returns `{"error": "<code>", "message": "<msg>", "detail": "<msg>"}`. Unhandled exceptions outside `ITrackError` fall through to Starlette's `500` handler.
+
+### 11.2 Transaction Resilience & Orphan Asset Cleanup
+- Every mutating `IssueStore` operation runs inside explicit `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK` blocks under `threading.RLock`, removing newly written `assets/<id>` files immediately if the SQLite transaction rolls back (`save_asset`, `add_attachment`, `import_issues_bundle`).
+- Both `cli.py` (`create`, `edit`, `comment add`, `comment edit`, `comment append`, `comment sync`) and `ui.py` (`uploadedAssetIds` -> `commitUploads`/`discardUploads` calling `DELETE /api/assets/{asset_id}`) track pre-uploaded inline images and purge unreferenced blobs when an operation fails or is canceled.
+
+### 11.3 Observability & Health Readiness
+- **Per-Issue Audit Trail (`activity_log`):** Records `issue_created`, `issue_updated`, `issue_closed`, `issue_reopened`, `issue_cloned`, `issue_archived`, `issue_restored`, `relationship_added`, `relationship_removed`, `label_renamed`, `label_deleted`, `bulk_updated`, `attachment_added`, `attachment_removed`, `comment_added`, `comment_edited`, `comment_deleted` with actor, summary, UTC timestamp, and field diffs.
+- **Health Readiness Probe (`GET /api/health`):** Calls `store.provenance_info()` on every request and returns `{"status": "ok", "data_dir": str, "pid": os.getpid(), "version": VERSION, "workspace_id": str, "provenance_verified": true}` (`409` if workspace marker/provenance was tampered with on disk).
+- **Daemon Logs (`<data_dir>/server.log`):** Captures background server stdout/stderr unbuffered; `start_server` includes the trailing `2000` characters (`_read_log_tail`) in startup failure/timeout messages.
 
 ---
 
-## 9. External Integrations, Security & Environment Variables
+## 12. Build, Tooling, Testing & CI/CD Pipeline
 
-### 9.1 Air-Gapped Guarantee & External Integrations
-- **Zero External Services or Network Calls:** iTrack has **no** third-party SaaS integrations, cloud APIs, OAuth providers, external webhooks, Google Fonts, icon CDNs, or outbound telemetry.
-- **Automated Air-Gap Enforcement (`tests/conftest.py`, `L61–67`, `L183–185`, `L221–228`):** Every Playwright `live_ui` test intercepts every browser `request` event and fails immediately if any URL targets anything outside `127.0.0.1`, `localhost`, `::1`, `data:`, `blob:`, or `about:`.
+### 12.1 Release Build & Bundle Verification (`scripts/build_release.py`)
+Running `/home/dastoor/.venvs/itrack/bin/python scripts/build_release.py` executes:
+1. Reads `VERSION` from `itrack_core/models.py` (`"1.1.2"`).
+2. Compiles all 10 `itrack_core/*.py` files into sourceless `.pyc` bytecode with fixed header timestamp `FIXED_PYC_MTIME = 1732838400` and fixed ZIP timestamp `FIXED_ZIP_DATE_TIME = (2026, 11, 29, 0, 0, 0)` inside `itrack_core-1.1.2-py3.12.egg` (writing `EGG-INFO/PKG-INFO` with `Requires-Python: ==3.12.*`, `top_level.txt`, `zip-safe`, `SOURCES.txt`).
+3. Packages `dist/itrack-v1.1.2.zip` containing strictly 5 entries: `itrack/INSTALLATION-INSTRUCTIONS.md`, `itrack/itrack.py`, `itrack/itrack-server.py`, `itrack/itrack-requirements.txt`, and `itrack/itrack_core-1.1.2-py3.12.egg` (`AGENTS.md` and `.agents/` are never bundled).
+4. Runs `verify_release_bundle()`: verifies zero `.py` files under `itrack_core/` inside both outer ZIP and inner `.egg`, tests `zipimport`, runs isolated CLI discovery/CRUD using both venv Python and stdlib `/usr/bin/python3 -s -B`, and (when `fastapi`, `multipart`, `uvicorn` are installed) boots `server start --port 0`, verifies `GET /api/issues`, and stops cleanly.
+5. Passing `--publish --repo ddastoor/itrack` creates or updates the GitHub Release via `gh release`.
 
-### 9.2 Network, File & XSS Security Posture
-1. **Loopback-Only Binding & Proxy Bypass:**
-   - Both `itrack-server.py` (`--host` default `"127.0.0.1"`, `L8685`) and `itrack.py` (`spawn_daemon` `L569`, `cmd_ui` `L1330`) bind exclusively to IPv4 loopback `127.0.0.1` by default.
-   - Every `httpx.Client` in `itrack.py` (`L496`, `L634`, `L674`, `L1370`) and `tests/helpers.py` (`L550`, `L922`, `L954`) sets `trust_env=False` so ambient `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` environment variables never hijack loopback traffic or leak issue data to corporate proxies.
-   - *Localhost Security Note:* `create_app()` configures `CORSMiddleware(allow_origins=["*"])` (`L4929–4934`) with no authentication token on `/api/v1/*` (including `/api/v1/shutdown`). Because the daemon binds `127.0.0.1`, it is inaccessible from remote network hosts, though on a shared multi-user machine or untrusted browser tab any local origin can call `127.0.0.1:<ephemeral_port>` if the port is known. Do **not** run `itrack-server.py --host 0.0.0.0` on untrusted networks without an authenticating reverse proxy.
-2. **XSS-Safe Markdown & DOM Escaping (`itrack-server.py`, `L6464–6471`, `L6522–6694`):**
-   - `renderMarkdown()` escapes `&`, `<`, `>`, `"`, and `'` across the entire raw input string **before** applying Markdown regexes, neutralizing raw `<script>`, `<img onerror=...>`, and attribute breakouts.
-   - `sanitizeHref()` (`L6522–6530`) blocks `javascript:`, `vbscript:`, and `data:text/html` URIs, permitting only `http://`, `https://`, `mailto:`, `/`, and `#`.
-3. **Filesystem Path-Traversal & SQL Injection Defenses:**
-   - `validate_issue_name()` (`L240–256`) rejects `.`, `..`, any `..` substring, `/`, `\`, `\x00`, control bytes, and `.rename_tmp_*`.
-   - `sanitize_filename()` (`L334–345`) + `_store_file_bytes_unlocked()` (`L3506–3508`) verify `target_path.is_relative_to(dest_dir.resolve())` before writing bytes.
-   - `IQLCompiler` (`L1020–1236`) binds all user literal values via SQLite `?` parameters while whitelisting column identifiers strictly through `FIELD_ALIASES` and `ORDER_SQL_MAP`.
+### 12.2 CI/CD Pipelines & Project-Local Agent Automation
+- **Cloud CI/CD & Containers:** **Not Applicable** — zero `.github/workflows/`, `.gitlab-ci.yml`, `Makefile`, `pyproject.toml`, `setup.py`, `Dockerfile`, or `.gitignore` files exist in the repository. Verification and release publishing are executed locally by the developer or agent.
+- **Repository-Scoped Agent Rules (`AGENTS.md`, `.agents/rules/auto-commit-push-release.md`):** Instruct Antigravity sessions working in `/home/dastoor/Projects/itrack` to automatically run `tests/unit_and_cli` (and `tests/ui_e2e` on behavior changes), bump `VERSION`, update `INSTALLATION-INSTRUCTIONS.md` and `scripts/build_release.py`, build & verify the release zip, commit explicit paths, tag `v<VERSION>`, push `main` + tag, and publish via `scripts/build_release.py --publish --repo ddastoor/itrack` (overridden strictly on `/update-spec` runs, which commit and push only `SPEC.md`).
 
-### 9.3 Complete Environment Variable Reference
-No `.env` file is auto-loaded by Python (`python-dotenv` is not used); environment variables are read directly from `os.environ`.
-
-| Variable | Read/Set In (Exact Lines) | Default / Fallback | Purpose |
-|---|---|---|---|
-| `ITRACK_ROOT` | `itrack.py` (`L395–396`), `itrack-server.py` (`L389–391`) | `Path.cwd()` (when `--root` is omitted) | Target Git repository root path for CLI and server commands. |
-| `ITRACK_USER` | `itrack.py` (`L185`), `itrack-server.py` (`L369`) | `ITRACK_AGENT` (CLI only) -> `git config user.name` -> OS user -> `"user"` | Default actor, issue reporter, comment/worklog author, and `@me` iQL macro value. |
-| `ITRACK_AGENT` | `itrack.py` (`L185`) | `git config user.name` -> `getpass.getuser()` -> `"user"` | Secondary actor fallback in `itrack.py` when `ITRACK_USER` is unset *(note: read by `itrack.py`, not directly by `itrack-server.py`)*. |
-| `ITRACK_SERVER_SCRIPT` | `itrack.py` (`L510–512`) | `<dir_of_itrack.py>/itrack-server.py` | Overrides path to `itrack-server.py` binary/script spawned by `ensure_daemon()` and `cmd_ui()`. |
-| `ITRACK_SURFACE_LOG` | `itrack.py` (`L347`), `itrack-server.py` (`L553`), `tests/helpers.py` (`L608`, `L625`, `L767`), `tests/run_all.py` (`L742`) | Disabled (`None` / `""`) | Path to `fcntl.flock`-synchronized JSONL file recording `api_route`, `cli_exec`, `cli_flag_hint`, and `ui_telemetry` events for the 100% surface gate. |
-| `USER` | `itrack-server.py` (`L383`) | `"user"` | OS username fallback in `detect_default_user()` when `ITRACK_USER` and `git config user.name` are unset. |
-| `PYTHONDONTWRITEBYTECODE` | `tests/run_all.py` (`L20`, `L739`), `tests/helpers.py` (`L33`, `L241`, `L755`), `tests/conftest.py` (`L16`), `test_01`/`06`/`08`/`09` | Unset in normal Python; `"1"` in test suite | Suppresses `.pyc` / `__pycache__` creation to maintain Law 1 Clean-Root compliance. |
-| `NO_COLOR`, `TERM`, `COLUMNS` | `tests/helpers.py` (`L756–758`), `tests/test_05_*.py` (`L18–20`) | `"1"`, `"dumb"`, `"140"` in `run_itrack_cli` | Stabilizes Rich console width and ANSI stripping in CLI subprocess assertions. |
-| `COVERAGE_FILE`, `COVERAGE_PROCESS_START`, `PYTHONPATH` | `tests/run_all.py` (`L740–748`, `L153`) | `/tmp/itrack_coverage/.coverage`, `.coveragerc`, `/tmp/itrack_coverage:tests` | Enables `sitecustomize.py` `coverage.process_startup()` across parallel CLI & daemon subprocesses. |
-| `DISPLAY` | `tests/test_01_*.py` (`L1560`, `L1572`, `L1624`) | Host X11 display (if any) | Mocked during `webbrowser.open` unit tests in `test_01`. |
+### 12.3 Test Suite Architecture (145 Active Tests + 88 Retained Legacy Tests)
+- **Active Suites Must Be Invoked Explicitly by Directory** (running bare `pytest` picks up incompatible pre-`adc7222` legacy tests):
+  - **Unit, Storage, REST API & CLI Suite (`120` collected tests across 9 files):**
+    `/home/dastoor/.venvs/itrack/bin/python -B -m pytest -p no:cacheprovider tests/unit_and_cli -v`
+    - `test_attachments_and_bugfixes.py` (7): Attachment CRUD, FTS5 migration, orphan rollback, pagination/LIKE/export-import fixes.
+    - `test_bug_hunt_regressions.py` (14): Egg semver/py-tag precedence, CommonMark `[SYNC-POINT]:` & drop-tag hardening, Unicode/64-bit bounds, `duplicated_by` unlinking, SQLite URI `#`/`?`/`%`, atomic import rollback, IPv6 health, UTF-8/surrogate API guards.
+    - `test_cli_and_parity.py` (7): Subprocess `itrack.py` subcommands, global flag positions, exit codes, and CLI-API shared-store parity.
+    - `test_domain_richtext_and_storage.py` (51): Models, validators, rich-text XSS sanitizer, `IssueStore` lifecycle/search/sort, exports/imports, `'todo'` type, `append_comment`, `sync_comment`, `get_issue_context`.
+    - `test_self_discovery_and_init.py` (9): Zero-arg -> `--help` -> `--options` / `--self-learn` contracts, `INSTALLATION-INSTRUCTIONS.md` alignment, `--init` provenance & foreign-dir safety.
+    - `test_server_lifecycle.py` (11): Detached daemon start/status/stop/restart, proxy bypass, zombie/stale recovery, `SIGKILL` escalation, `ITRACK_SERVER_SCRIPT`, `--foreground`/`--open-browser`.
+    - `test_spec_matrix_lifecycle_and_parity.py` (9): Cross-product CLI vs API parity matrix across all enums, state transitions, FTS5 comment scrub, links, clones, archive/delete, sorts, and offset import.
+    - `test_todo_cli_context_and_handoff.py` (4): `'todo'` lifecycle, `find`/`type`/`context`/`comment sync`/`comment append`, and Agent A -> Agent B handoff simulation.
+    - `test_twin_store_parity_unit.py` (8): Unit verification for shared harness `tests/parity_helpers.py`.
+    - Shared fixtures & twin-store helper: `tests/unit_and_cli/conftest.py` (`CLIRunner`, `IssueStore`, `TestClient`) and `tests/parity_helpers.py`.
+  - **Playwright Chromium Web UI E2E Suite (`25` collected tests across 8 files):**
+    `/home/dastoor/.venvs/itrack/bin/python -B -m pytest -p no:cacheprovider tests/ui_e2e -v`
+    - `test_attachments_and_regressions_e2e.py` (2), `test_background_server_ui_e2e.py` (2), `test_bug_hunt_ui_regressions_e2e.py` (1), `test_self_discovery_and_init_e2e.py` (1), `test_spec_matrix_browser_e2e.py` (5), `test_todo_sync_point_and_parity_e2e.py` (3), `test_ui_e2e_and_cli_parity.py` (6), `test_ui_first_twin_store_differential_parity_e2e.py` (5), backed by `tests/ui_e2e/conftest.py` (ephemeral server subprocess, route interception for offline isolation, pageerror/5xx assertions, no-dialog assertions).
+  - **Retained Pre-`adc7222` Legacy Test Files (12 files, `88` incompatible tests):** `tests/conftest.py`, `tests/helpers.py`, `tests/run_all.py`, and `tests/test_01_guardrails_config_server_and_manual.py` through `tests/test_09_concurrent_agent_stress_and_self_healing.py` target the removed `v2.0.0` monolithic architecture (`ITR-1` folders, `/api/v1/*`, `iQL`, `rich`) and fail if executed against `v1.1.2`.
 
 ---
 
-## 10. Local Clone, Setup & Verification Guide
+## 13. Known Constraints, Quirk Behaviors & Technical Debt
 
-### 10.1 Prerequisites & Clean-Root External Virtualenv Setup
-> **CRITICAL — Do NOT Create `.venv` Inside the `itrack` Repository!**
-> `assert_clean_repo_root()` (`tests/helpers.py`, `L228–239`) strictly enforces that the repository root contains **only** the 7 allowed files/directories (`itrack.py`, `itrack-server.py`, `itrack-requirements.txt`, `tests`, `SPEC.md`, `todo.md`, `.env.example`). Creating `.venv/`, `venv/`, or `__pycache__/` inside the repository root will immediately fail `test_01` and `tests/run_all.py`! Always place your Python virtual environment **outside** the repository (for example, `~/.venvs/itrack`).
+### 13.1 Platform Constraints & Hardcoded Operational Limits
+- **Python `3.12.*` Coupling for Compiled `.egg` Releases:** Precompiled `itrack_core/*.pyc` inside `itrack_core-1.1.2-py3.12.egg` embeds Python `3.12`'s bytecode magic number (`Requires-Python: ==3.12.*`) and fails with exit `1` under other CPython minor versions unless running from source (`3.10+`).
+- **POSIX-Only Process Control:** `itrack_core/server_ctl.py` imports `fcntl` unconditionally at module top level and uses `signal.SIGKILL` / `start_new_session=True`; native Windows is unsupported without WSL2. On macOS (lacking `/proc/<pid>/stat`), `_is_pid_alive()` relies solely on `os.kill(pid, 0)`.
+- **SQLite FTS5 Build Requirement & Limits:** Requires SQLite built with `ENABLE_FTS5`. Integer IDs are bounded at `MAX_SQLITE_INT` (`9223372036854775807`) with ASCII digits only; pagination `per_page` is capped at `500` (`default=10`); zero-byte (`0` B) uploads are rejected while non-empty uploads/JSON exports buffer whole payloads in memory with no hard upper size limit.
+- **Ephemeral Port Allocation Window:** In detached `server start --port 0`, `_allocate_free_port()` binds and closes port `0` before passing that port number to `itrack-server.py`, verified afterward by polling `/api/health` for matching `pid` and `data_dir`.
+- **Subtle CLI / UI / Markdown Differences:**
+  - Bare stdlib CLI mode without `markdown-it-py` falls back to `_fallback_markdown_to_html()`, which handles core block/inline Markdown syntax rather than full CommonMark nesting.
+  - `itrack.py attachment remove` accepts `--yes`/`-y` optionally without requiring it (unlike `delete`, `comment delete`, `label delete`, and `bulk delete`).
+  - `GET /api/assets/{asset_id}` returns stored `image/svg+xml` directly on direct browser navigation (while `<img src>` tags in the SPA remain script-inert and attachment downloads force `Content-Disposition: attachment`).
 
-```bash
-# 1. Clone repository and enter root
-git clone https://github.com/ddastoor/itrack.git
-cd itrack
-
-# 2. Create an external Python >=3.10 (3.12 recommended) virtual environment OUTSIDE the repo
-python3 -m venv ~/.venvs/itrack
-source ~/.venvs/itrack/bin/activate
-
-# 3. Prevent .pyc / __pycache__ pollution inside the repo
-export PYTHONDONTWRITEBYTECODE=1
-
-# 4. Install all runtime + test dependencies and Playwright headless Chromium
-pip install --upgrade pip
-pip install -r itrack-requirements.txt
-python -m playwright install chromium
-```
-
-### 10.2 Running Interactive CLI & Offline Web UI Locally
-Never initialize a test workspace directly inside the `itrack` codebase repository itself (since `itrack-issues/` is forbidden in the `itrack` source root by `FORBIDDEN_ARTIFACT_NAMES`). Instead, point `itrack.py` at any target project Git repository via `cd <your-project-repo>` or `--root <your-project-repo>`:
-
-```bash
-# Create or navigate to any target Git repository where you want to track issues
-mkdir -p /tmp/demo-project && git -C /tmp/demo-project init -q
-
-# View the zero-arg self-teaching manual
-python -B itrack.py --root /tmp/demo-project
-
-# Initialize workspace & create an issue
-python -B itrack.py --root /tmp/demo-project init --prefix DEMO --title "Demo Project"
-python -B itrack.py --root /tmp/demo-project issue create "Fix OAuth2 Token Race" --category bug --priority critical --state in-progress
-
-# Launch the air-gapped Web UI (opens default desktop browser on macOS/Linux; add --no-browser on headless SSH)
-python -B itrack.py --root /tmp/demo-project ui
-
-# Check status and stop the background per-repo daemon when finished
-python -B itrack.py --root /tmp/demo-project status
-python -B itrack.py --root /tmp/demo-project server stop
-```
-
-### 10.3 Running the Verification Suite
-```bash
-# Fast single-suite smoke run (skips cumulative 100% cross-suite gate):
-PYTHONDONTWRITEBYTECODE=1 ~/.venvs/itrack/bin/python -B tests/run_all.py --suite 01 --no-coverage-gate
-
-# Run specific suites by number or substring (e.g. suites 02 and 03):
-PYTHONDONTWRITEBYTECODE=1 ~/.venvs/itrack/bin/python -B tests/run_all.py --suite 02,03 --no-coverage-gate
-
-# Run the COMPLETE 9-suite, 88-test 3-Stage Verification Gate (>=95% line coverage + 100% CLI/API/UI surface + Clean-Root):
-PYTHONDONTWRITEBYTECODE=1 ~/.venvs/itrack/bin/python -B tests/run_all.py --all
-```
-
-### 10.4 Cloud-to-Local Deltas & Platform Caveats
-1. **External Virtualenv & Bytecode Suppression:** Keep your virtualenv outside the repo (`~/.venvs/itrack`) and always export `PYTHONDONTWRITEBYTECODE=1` (or pass `python -B`) so `tests/__pycache__` is never written. If `.pyc` files are ever created accidentally by running bare `python` or an IDE indexer, clean them with `find tests -name "__pycache__" -exec rm -rf {} +` before running `tests/run_all.py`.
-2. **macOS vs Linux `/proc` Process Scanner in `tests/helpers.py` (`L355–481`):**
-   - `itrack.py` and `itrack-server.py` use only cross-platform POSIX APIs (`fcntl.flock`, `os.kill(pid, 0)`, `AF_INET` sockets, `sqlite3`) and run identically on **Linux** and **macOS**.
-   - However, in the test harness (`tests/helpers.py`), `find_itrack_daemons()` (`L377–450`), `find_headless_browsers()` (`L453–481`), and zombie detection in `_is_pid_running()` (`L355–366`) inspect Linux `/proc/<pid>/cmdline` and `/proc/<pid>/stat`. On macOS (`/proc` absent), `find_itrack_daemons()` and `find_headless_browsers()` safely return `[]`, and `cleanup_repo_daemon()` still cleanly terminates workspace daemons via `.runtime/daemon.json` + `/api/v1/shutdown` + `SIGTERM`; however, untracked orphan-process detection in `tests/run_all.py` (`L840–855`) is a no-op on macOS until a `ps -axo pid=,command=` fallback is added (tracked in `todo.md`).
-3. **Desktop Browser Launch vs Headless Cloud VM:** On the cloud Linux VM, Playwright drives headless Chromium directly (`itrack.py ui --no-browser`). On a local macOS/Linux desktop with a GUI session, `python -B itrack.py ui` invokes Python's `webbrowser.open("http://127.0.0.1:<port>")` (`itrack.py`, `L1378`) to open your default browser automatically.
-
-### 10.5 Exact Handoff Verification Baseline
-
-Verified live against the isolated external virtual environment (`/tmp/itrack-handoff-venv`) with `PYTHONDONTWRITEBYTECODE=1` and zero bytecode or cache files written inside the repository:
-
-- **Host & Runtime Environment:** Ubuntu 24.04 Linux (`2` vCPUs), `Python 3.12.16`, `fastapi==0.165.0`, `uvicorn==0.54.0`, `pydantic==2.14.4`, `python-multipart==0.0.34`, `httpx==0.28.1`, `rich==15.0.0`, `pytest==9.2.0`, `coverage==7.17.5` (`core = sysmon`), `playwright==1.65.2` (Headless Chromium `159.0.8154.6`).
-- **In-Memory AST & Compile Syntax Check:** `14/14` Python files (`itrack.py`, `itrack-server.py`, `tests/conftest.py`, `tests/helpers.py`, `tests/run_all.py`, and `tests/test_01_*.py`..`tests/test_09_*.py`) passed `ast.parse()` + in-memory `compile()` with `0` errors and `0` `.pyc` files written.
-- **Master Suite Execution (`PYTHONDONTWRITEBYTECODE=1 python3 -B tests/run_all.py --all`):** **`9/9` suites passed, `88/88` tests passed (`0` failed, `0` skipped, exit code `0`)**, `538.92s` total wall-clock duration on `2` vCPUs (`Stage 1` 4-worker parallel = `429.89s`, `Stage 2` solo concurrency stress = `77.05s`, `Stage 3` bidirectional parity & 100% surface gate = `31.97s`):
-  - `test_01_guardrails_config_server_and_manual.py`: **17 passed** (`425.02s`)
-  - `test_02_issue_crud_every_field_set_edit_and_clear.py`: **14 passed** (`267.86s`)
-  - `test_03_folder_renames_with_spaces.py`: **5 passed** (`163.41s`)
-  - `test_04_rich_comments_embeds_and_attachments_matrix.py`: **9 passed** (`266.47s`)
-  - `test_05_hierarchy_links_search_pagination_and_agile.py`: **27 passed** (`254.92s`)
-  - `test_06_real_world_human_and_agent_workflows.py`: **3 passed** (`168.96s`)
-  - `test_07_playwright_full_web_ui_every_feature.py`: **5 passed** (`117.28s` staged / `62.59s` solo)
-  - `test_08_bidirectional_cli_ui_parity_and_100pct_gate.py`: **3 passed** (`31.97s`)
-  - `test_09_concurrent_agent_stress_and_self_healing.py`: **5 passed** (`77.05s`)
-- **Python Line Coverage (`>= 95.0%` Gate):**
-  - `itrack.py`: **`2,392 / 2,401` statements = `99.63%`** (`PASS`)
-  - `itrack-server.py`: **`3,603 / 3,682` statements = `97.85%`** (`PASS`)
-  - **Combined Total**: **`5,995 / 6,083` statements = `98.55%`** (`PASS`)
-- **100% Surface & Bidirectional Endpoint Parity Gate:**
-  - **API Routes (`/api/v1/*`)**: **`67 / 67 = 100.00%`** (`PASS`)
-  - **CLI Subcommands**: **`72 / 72 = 100.00%`** (`PASS`)
-  - **CLI Option Flags**: **`90 / 90 = 100.00%`** (`PASS`)
-  - **Web UI Views**: **`8 / 8 = 100.00%`** (`PASS`)
-  - **Web UI Modals**: **`10 / 10 = 100.00%`** (`PASS`)
-  - **UI -> Backend API Endpoint Parity**: **`14 / 14 = 100.00%`** (`0` orphan SPA endpoints, `PASS`)
-- **Empirical Runtime Notes Observed During Baseline Verification:**
-  1. **`PytestConfigWarning: Unknown config option: cache_dir` under `pytest==9.2.0`:** `tests/run_all.py` (`L434–437`, `L790–793`) invokes `pytest -p no:cacheprovider -o cache_dir=...`. In `pytest 9.2.0`, disabling the `cacheprovider` plugin unregisters the `cache_dir` ini option, emitting 1 non-fatal `PytestConfigWarning` per suite (would surface as an error only if `--strict-config` or `-W error` is added).
-  2. **2-vCPU / 4-Worker CPU Starvation Window in `test_07` (`tests/test_07_playwright_full_web_ui_every_feature.py:414–427`):** On `<=2`-vCPU machines running 4 parallel Stage 1 workers (`STAGE1_MAX_WORKERS = 4`), heavy CPU contention can occasionally delay `renderIssueDetailDOM(iss)` (`itrack-server.py:7807, 7833`) from the `#btn-save-title` click rename past `_FETCH_IDLE_SCRIPT`'s `setTimeout(..., 0)` decrement (`test_07:57–83`), overwriting `.fill(renamed_by_enter)` on `#detail-title-input` just before `.press("Enter")` so `submitTitleRename()` (`itrack-server.py:8182`) treats the name as unchanged and skips the network call. On `<=2`-vCPU hosts, passing `PYTHONDONTWRITEBYTECODE=1 python3 -B tests/run_all.py --all --serial` eliminates 4-way CPU starvation while enforcing the exact same `>=95%` coverage and `100%` surface gates.
+### 13.2 Repository Technical Debt & Active Code-Comment Marker Inventory
+- **Retained Legacy Pre-Refactor Artifacts:** Twelve legacy test files (`tests/conftest.py`, `tests/helpers.py`, `tests/run_all.py`, `tests/test_01_*.py`–`tests/test_09_*.py`), `.env.example` (still referencing removed `v2.0.0` `ITRACK_ROOT`/`ITRACK_AGENT`/`ITRACK_SURFACE_LOG` and omitting `ITRACK_DATA_DIR`), and `todo.md` (`v2.0.0` roadmap) remain tracked at the repo root.
+- **Unversioned `.gitignore`:** No `.gitignore` file is committed; `dist/`, `.workflow/`, `__pycache__/`, `.itrack_data/`, and `itrack-issues/` rely on local `.git/info/exclude`, requiring explicit `git add <path>` staging.
+- **Test Dependency Deprecation Warning:** Running `tests/unit_and_cli` under `starlette==1.10.0` / `fastapi==0.165.0` emits `StarletteDeprecationWarning` from `fastapi/testclient.py:1` (`Using httpx with starlette.testclient is deprecated; install httpx2 instead`), plus 1 `PendingDeprecationWarning` on `import multipart` in `itrack_core/cli.py`.
+- **Active Technical-Debt Comment Markers:** No active technical-debt marker comments (`FIXME`, `HACK`, `XXX`, or task-debt markers) exist anywhere in the Python or JavaScript source tree (`0` occurrences observed across `tokenize.COMMENT` inspection and embedded SPA `<script>` scanning; lowercase `'todo'` occurrences refer exclusively to the first-class `'todo'` issue type and `itrack.py todo <add|list>` CLI subcommands).
