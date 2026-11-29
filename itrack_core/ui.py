@@ -231,6 +231,12 @@ _SPA_HTML = r"""<!DOCTYPE html>
   .priority-medium { background: #e0f2fe; color: #0369a1; }
   .priority-high { background: #ffedd5; color: #c2410c; }
   .priority-critical { background: #fee2e2; color: #991b1b; }
+  .type-bug { background: #fee2e2; color: #991b1b; }
+  .type-feature { background: #e0e7ff; color: #3730a3; }
+  .type-task { background: #f1f5f9; color: #334155; }
+  .type-improvement { background: #ecfeff; color: #0e7490; }
+  .type-todo { background: #f3e8ff; color: #6b21a8; }
+  .badge-sync { background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; }
   .label-chip {
     display: inline-flex;
     align-items: center;
@@ -410,6 +416,27 @@ _SPA_HTML = r"""<!DOCTYPE html>
     margin-bottom: 10px;
     background: #fff;
   }
+  .comment-card.comment-sync {
+    border-color: #f59e0b;
+    background: #fffbeb;
+  }
+  .sync-banner {
+    background: #fffbeb;
+    border: 1px solid #f59e0b;
+    border-radius: 6px;
+    padding: 10px 12px;
+    margin: 12px 0;
+  }
+  .sync-banner-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    color: #92400e;
+    margin-bottom: 6px;
+  }
+  .sync-banner-body { font-size: 13px; }
   .comment-head {
     display: flex;
     justify-content: space-between;
@@ -461,6 +488,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         <input type="text" data-testid="issue-jump-input" placeholder="#1" aria-label="Jump to issue number" />
         <button class="btn btn-nav" data-testid="btn-issue-jump">Go</button>
       </div>
+      <button class="btn" data-testid="btn-new-todo" style="background:#7c3aed; color:#fff;">+ Todo</button>
       <button class="btn btn-primary" data-testid="btn-new-issue">+ New Issue</button>
     </div>
   </header>
@@ -515,6 +543,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
               <option value="feature">feature</option>
               <option value="task">task</option>
               <option value="improvement">improvement</option>
+              <option value="todo">todo</option>
             </select>
           </div>
           <div class="field-group">
@@ -597,6 +626,14 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <option value="high">high</option>
           <option value="critical">critical</option>
         </select>
+        <select data-testid="bulk-type-select">
+          <option value="">Type (unchanged)</option>
+          <option value="bug">bug</option>
+          <option value="feature">feature</option>
+          <option value="task">task</option>
+          <option value="improvement">improvement</option>
+          <option value="todo">todo</option>
+        </select>
         <input type="text" data-testid="bulk-assignee-input" placeholder="Assignee" style="width:120px;" />
         <label style="font-size:12px; display:inline-flex; align-items:center; gap:4px;">
           <input type="checkbox" data-testid="bulk-clear-assignee" /> Unassign
@@ -676,6 +713,13 @@ _SPA_HTML = r"""<!DOCTYPE html>
               <option value="resolved">resolved</option>
               <option value="closed">closed</option>
             </select>
+            <select data-testid="detail-type-select">
+              <option value="bug">bug</option>
+              <option value="feature">feature</option>
+              <option value="task">task</option>
+              <option value="improvement">improvement</option>
+              <option value="todo">todo</option>
+            </select>
             <button class="btn btn-sm" data-testid="btn-close-issue">Close</button>
             <button class="btn btn-sm" data-testid="btn-reopen-issue">Reopen</button>
             <button class="btn btn-sm" data-testid="btn-edit-issue">Edit</button>
@@ -742,6 +786,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
                 <option value="feature">feature</option>
                 <option value="task">task</option>
                 <option value="improvement">improvement</option>
+                <option value="todo">todo</option>
               </select>
             </div>
             <div class="field-group">
@@ -779,6 +824,15 @@ _SPA_HTML = r"""<!DOCTYPE html>
             <button class="btn btn-primary" data-testid="btn-edit-save">Save Changes</button>
             <button class="btn" data-testid="btn-edit-cancel">Cancel</button>
           </div>
+        </div>
+
+        <div class="sync-banner hidden" data-testid="detail-sync-point-banner">
+          <div class="sync-banner-head">
+            <span class="badge badge-sync">[SYNC-POINT]</span>
+            <strong>Latest Sync Point</strong>
+            <span data-testid="detail-sync-point-meta"></span>
+          </div>
+          <div class="rich-rendered sync-banner-body" data-testid="detail-sync-point-body"></div>
         </div>
 
         <h3 style="margin-top:18px;">Description</h3>
@@ -825,8 +879,12 @@ _SPA_HTML = r"""<!DOCTYPE html>
             <div data-testid="comment-attachments-staged" style="margin-top:6px;"></div>
           </div>
           <div class="error-banner hidden" data-testid="comment-validation-error" style="margin-top:8px;"></div>
-          <div style="margin-top:10px;">
+          <div style="margin-top:10px; display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
             <button class="btn btn-primary" data-testid="btn-add-comment">Post Comment</button>
+            <button type="button" class="btn btn-sm" data-testid="btn-insert-sync-template">Insert [SYNC-POINT] Template</button>
+            <label style="font-size:12px; display:inline-flex; align-items:center; gap:5px; cursor:pointer;">
+              <input type="checkbox" data-testid="comment-sync-point-checkbox" /> Mark as [SYNC-POINT] handoff
+            </label>
           </div>
         </div>
 
@@ -873,6 +931,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
               <option value="feature">feature</option>
               <option value="task" selected>task</option>
               <option value="improvement">improvement</option>
+              <option value="todo">todo</option>
             </select>
           </div>
           <div class="field-group">
@@ -1150,6 +1209,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
     if (clearComposer) {
       byTestId("comment-author-input").value = "";
       if (editors["new-comment"]) editors["new-comment"].clear();
+      const syncCb = byTestId("comment-sync-point-checkbox");
+      if (syncCb) syncCb.checked = false;
       const cmtErr = byTestId("comment-validation-error");
       cmtErr.textContent = "";
       cmtErr.classList.add("hidden");
@@ -1938,7 +1999,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
             <td><a class="clickable-link" data-testid="issue-summary-${item.number}">${esc(item.summary)}</a>${item.archived ? ' <span class="badge">archived</span>' : ''}</td>
             <td><span class="badge status-${esc(item.status)}" data-testid="issue-status-${item.number}">${esc(item.status)}</span></td>
             <td><span class="badge priority-${esc(item.priority)}" data-testid="issue-priority-${item.number}">${esc(item.priority)}</span></td>
-            <td><span class="badge" data-testid="issue-type-${item.number}">${esc(item.issue_type)}</span></td>
+            <td><span class="badge type-${esc(item.issue_type)}" data-testid="issue-type-${item.number}">${esc(item.issue_type)}</span></td>
             <td data-testid="issue-labels-${item.number}">${labelsHtml}</td>
             <td data-testid="issue-assignee-${item.number}">${esc(item.assignee || "-")}</td>
             <td data-testid="issue-comments-count-${item.number}">${item.comment_count}</td>
@@ -2011,6 +2072,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
     byTestId("detail-priority").textContent = issue.priority;
     byTestId("detail-priority").className = `badge priority-${issue.priority}`;
     byTestId("detail-type").textContent = issue.issue_type;
+    byTestId("detail-type").className = `badge type-${issue.issue_type}`;
     byTestId("detail-assignee").textContent = issue.assignee || "unassigned";
     byTestId("detail-reporter").textContent = issue.reporter || "unknown";
     byTestId("detail-milestone").textContent = issue.milestone || "none";
@@ -2019,10 +2081,27 @@ _SPA_HTML = r"""<!DOCTYPE html>
     byTestId("detail-updated-at").textContent = issue.updated_at;
     byTestId("detail-closed-at").textContent = issue.closed_at || "-";
     byTestId("detail-status-select").value = issue.status;
+    byTestId("detail-type-select").value = issue.issue_type;
 
     const archBadge = byTestId("detail-archived-badge");
     if (issue.archived) archBadge.classList.remove("hidden");
     else archBadge.classList.add("hidden");
+
+    const syncBanner = byTestId("detail-sync-point-banner");
+    const syncPoints = (issue.comments || []).filter((c) => {
+      const txt = String(c.body_text || c.body || "").toLowerCase();
+      return txt.includes("[sync-point]");
+    });
+    if (syncPoints.length > 0) {
+      const latestSync = syncPoints[syncPoints.length - 1];
+      byTestId("detail-sync-point-meta").textContent = `Comment #${latestSync.id} by ${latestSync.author} (${latestSync.updated_at || latestSync.created_at})`;
+      byTestId("detail-sync-point-body").innerHTML = sanitizeClientHtml(latestSync.body || "");
+      syncBanner.classList.remove("hidden");
+    } else {
+      byTestId("detail-sync-point-meta").textContent = "";
+      byTestId("detail-sync-point-body").innerHTML = "";
+      syncBanner.classList.add("hidden");
+    }
 
     byTestId("detail-description").innerHTML = sanitizeClientHtml(issue.description || "");
 
@@ -2128,8 +2207,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
     const cmtHost = byTestId("comments-list");
     cmtHost.innerHTML = "";
     for (const c of issue.comments || []) {
+      const isSync = String(c.body_text || c.body || "").toLowerCase().includes("[sync-point]");
       const card = document.createElement("div");
-      card.className = "comment-card";
+      card.className = isSync ? "comment-card comment-sync" : "comment-card";
       card.setAttribute("data-testid", `comment-item-${c.id}`);
       const isEditing = state.editingCommentId === c.id;
       const cAtts = c.attachments || [];
@@ -2138,6 +2218,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <div>
             <strong data-testid="comment-author-${c.id}">${esc(c.author)}</strong>
             &bull; <span class="mono" data-testid="comment-created-at-${c.id}">${esc(c.created_at)}</span>
+            ${isSync ? `<span class="badge badge-sync" data-testid="comment-sync-badge-${c.id}">[SYNC-POINT]</span>` : ""}
             ${c.is_edited ? `<span class="badge" data-testid="comment-edited-indicator-${c.id}">edited ${esc(c.updated_at)}</span>` : ""}
           </div>
           <div style="display:flex; gap:6px;">
@@ -2566,12 +2647,14 @@ _SPA_HTML = r"""<!DOCTYPE html>
       const payload = { action: "update", issue_numbers: nums };
       const st = byTestId("bulk-status-select").value;
       const pr = byTestId("bulk-priority-select").value;
+      const tp = byTestId("bulk-type-select").value;
       const asg = byTestId("bulk-assignee-input").value.trim();
       const unassign = byTestId("bulk-clear-assignee").checked;
       const addLbls = byTestId("bulk-add-labels-input").value.trim();
       const remLbls = byTestId("bulk-remove-labels-input").value.trim();
       if (st) payload.status = st;
       if (pr) payload.priority = pr;
+      if (tp) payload.issue_type = tp;
       if (unassign) payload.unassign = true;
       else if (asg) payload.assignee = asg;
       if (addLbls) payload.add_labels = addLbls.split(",").map((s) => s.trim()).filter(Boolean);
@@ -2584,6 +2667,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         });
         byTestId("bulk-status-select").value = "";
         byTestId("bulk-priority-select").value = "";
+        byTestId("bulk-type-select").value = "";
         byTestId("bulk-assignee-input").value = "";
         byTestId("bulk-clear-assignee").checked = false;
         byTestId("bulk-add-labels-input").value = "";
@@ -2620,11 +2704,11 @@ _SPA_HTML = r"""<!DOCTYPE html>
         "create-staged-attachment"
       );
     });
-    byTestId("btn-new-issue").addEventListener("click", () => {
+    function openCreateModal(defaultType = "task") {
       byTestId("create-summary-input").value = "";
       byTestId("create-status-select").value = "open";
       byTestId("create-priority-select").value = "medium";
-      byTestId("create-type-select").value = "task";
+      byTestId("create-type-select").value = defaultType;
       byTestId("create-labels-input").value = "";
       byTestId("create-assignee-input").value = "";
       byTestId("create-reporter-input").value = "";
@@ -2642,7 +2726,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
       );
       byTestId("create-validation-error").classList.add("hidden");
       byTestId("create-issue-modal").classList.remove("hidden");
-    });
+    }
+    byTestId("btn-new-issue").addEventListener("click", () => openCreateModal("task"));
+    byTestId("btn-new-todo").addEventListener("click", () => openCreateModal("todo"));
     byTestId("btn-create-cancel").addEventListener("click", () => {
       byTestId("create-issue-modal").classList.add("hidden");
     });
@@ -2710,6 +2796,21 @@ _SPA_HTML = r"""<!DOCTYPE html>
         renderIssueDetail(updated);
       } catch (err) {
         byTestId("detail-status-select").value = prevStatus;
+        showGlobalError(err.message);
+      }
+    });
+    byTestId("detail-type-select").addEventListener("change", async () => {
+      if (!state.currentIssue) return;
+      const prevType = state.currentIssue.issue_type;
+      try {
+        const updated = await apiFetch(`/api/issues/${state.currentIssue.number}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ issue_type: byTestId("detail-type-select").value }),
+        });
+        renderIssueDetail(updated);
+      } catch (err) {
+        byTestId("detail-type-select").value = prevType;
         showGlobalError(err.message);
       }
     });
@@ -2945,6 +3046,13 @@ _SPA_HTML = r"""<!DOCTYPE html>
         "comment-staged-attachment"
       );
     });
+    byTestId("btn-insert-sync-template").addEventListener("click", () => {
+      const existing = editors["new-comment"].getValue().trim();
+      const tpl = "<p><strong>[SYNC-POINT]</strong></p><p><strong>Current State:</strong> </p><p><strong>Completed:</strong> </p><p><strong>Next Steps:</strong> </p>";
+      editors["new-comment"].setValue(existing ? `${tpl}\n${existing}` : tpl);
+      const syncCb = byTestId("comment-sync-point-checkbox");
+      if (syncCb) syncCb.checked = true;
+    });
     byTestId("btn-add-comment").addEventListener("click", async () => {
       if (!state.currentIssue) return;
       const errBox = byTestId("comment-validation-error");
@@ -2956,8 +3064,13 @@ _SPA_HTML = r"""<!DOCTYPE html>
       }
       const author = byTestId("comment-author-input").value.trim() || undefined;
       const body = editors["new-comment"].getValue();
+      const syncCb = byTestId("comment-sync-point-checkbox");
+      const isSyncPoint = Boolean(syncCb && syncCb.checked);
+      const endpoint = isSyncPoint
+        ? `/api/issues/${state.currentIssue.number}/comments/sync`
+        : `/api/issues/${state.currentIssue.number}/comments`;
       try {
-        const createdComment = await apiFetch(`/api/issues/${state.currentIssue.number}/comments`, {
+        const createdComment = await apiFetch(endpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ body, author }),
@@ -2973,6 +3086,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           "comment-staged-attachment"
         );
         editors["new-comment"].clear();
+        if (syncCb) syncCb.checked = false;
         await openIssueDetail(state.currentIssue.number);
       } catch (err) {
         errBox.textContent = err.message;

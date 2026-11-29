@@ -22,6 +22,7 @@ from itrack_core.models import (
     INVERSE_RELATIONSHIP_MAP,
     NotFoundError,
     SORT_FIELD_ALIASES,
+    SYNC_POINT_MARKER,
     VALID_ATTACHMENT_SCOPES,
     VALID_ISSUE_TYPES,
     VALID_PRIORITIES,
@@ -1571,6 +1572,24 @@ class IssueStore:
             row = self._ensure_issue_exists(cur, num)
             return self._build_issue_detail(cur, row)
 
+    def get_issue_context(self, number: int | str) -> dict[str, Any]:
+        """Return full issue payload alongside extracted [SYNC-POINT] handoff metadata."""
+        issue = self.get_issue(number)
+        comments = issue["comments"]
+        sync_points = [
+            c for c in comments if SYNC_POINT_MARKER.lower() in (c.get("body_text") or "").lower()
+        ]
+        return {
+            "issue": issue,
+            "sync_points": sync_points,
+            "latest_sync_point": sync_points[-1] if sync_points else None,
+            "latest_comment": comments[-1] if comments else None,
+            "sync_point_count": len(sync_points),
+            "comment_count": issue["comment_count"],
+            "attachment_count": issue["attachment_count"],
+            "relationship_count": len(issue["relationships"]),
+        }
+
     def list_issues(
         self,
         *,
@@ -2492,6 +2511,7 @@ class IssueStore:
         *,
         status: str | None = None,
         priority: str | None = None,
+        issue_type: str | None = None,
         assignee: str | None = ...,
         add_labels: Sequence[str] | None = None,
         remove_labels: Sequence[str] | None = None,
@@ -2512,6 +2532,7 @@ class IssueStore:
             [
                 status is not None,
                 priority is not None,
+                issue_type is not None,
                 assignee is not ...,
                 add_labels is not None,
                 remove_labels is not None,
@@ -2523,6 +2544,7 @@ class IssueStore:
 
         clean_status = validate_enum(status, VALID_STATUSES, "status") if status is not None else None
         clean_priority = validate_enum(priority, VALID_PRIORITIES, "priority") if priority is not None else None
+        clean_type = validate_enum(issue_type, VALID_ISSUE_TYPES, "issue_type") if issue_type is not None else None
         clean_assignee = validate_optional_text(assignee) if assignee is not ... else ...
         norm_set = normalize_label_list(set_labels) if set_labels is not None else None
         norm_add = normalize_label_list(add_labels) if add_labels is not None else []
@@ -2557,6 +2579,10 @@ class IssueStore:
                     if clean_priority is not None and clean_priority != existing["priority"]:
                         changes.append({"field": "priority", "old": existing["priority"], "new": clean_priority})
                         updates["priority"] = clean_priority
+
+                    if clean_type is not None and clean_type != existing["issue_type"]:
+                        changes.append({"field": "issue_type", "old": existing["issue_type"], "new": clean_type})
+                        updates["issue_type"] = clean_type
 
                     if clean_assignee is not ... and clean_assignee != existing["assignee"]:
                         changes.append({"field": "assignee", "old": existing["assignee"], "new": clean_assignee})
@@ -2691,6 +2717,57 @@ class IssueStore:
                 raise NotFoundError(f"Comment #{cid} on issue #{num} not found.")
             return self._row_to_comment(crow, cur=cur)
 
+    def _ensure_sync_point_body(self, body: str) -> tuple[str, str, list[dict[str, Any]]]:
+        """Validate comment body and prepend [SYNC-POINT] marker if not already present."""
+        body_html, body_text, images = validate_mandatory_rich_text(body, field_label="Comment")
+        if SYNC_POINT_MARKER.lower() not in body_text.lower():
+            tagged_html = f"<p><strong>{SYNC_POINT_MARKER}</strong></p>\n{body_html}"
+            body_html, body_text, images = validate_mandatory_rich_text(tagged_html, field_label="Comment")
+        return body_html, body_text, images
+
+    def _update_comment_in_tx(
+        self,
+        cur: sqlite3.Cursor,
+        num: int,
+        cid: int,
+        existing: sqlite3.Row,
+        body_html: str,
+        body_text: str,
+        images: list[dict[str, Any]],
+        *,
+        actor_clean: str,
+        now: str,
+        mark_edited: bool = True,
+    ) -> tuple[dict[str, Any], set[str]]:
+        """Update comment row, issue timestamp, activity log, FTS index, and collect candidate orphan assets."""
+        candidate_assets: set[str] = set()
+        if body_html != existing["body"]:
+            for img in json.loads(existing["images_json"] or "[]"):
+                if img.get("asset_id"):
+                    candidate_assets.add(str(img["asset_id"]))
+        edited_flag = 1 if mark_edited else int(existing["is_edited"])
+        cur.execute(
+            """
+            UPDATE comments
+            SET body = ?, body_text = ?, images_json = ?, is_edited = ?, updated_at = ?
+            WHERE id = ? AND issue_number = ?;
+            """,
+            (body_html, body_text, json.dumps(images), edited_flag, now, cid, num),
+        )
+        cur.execute("UPDATE issues SET updated_at = ? WHERE number = ?;", (now, num))
+        self._log_activity(
+            cur,
+            num,
+            "comment_edited",
+            actor_clean,
+            f"Comment #{cid} edited",
+            [{"field": "comment", "old": existing["body_text"], "new": body_text}],
+            created_at=now,
+        )
+        self._sync_fts(cur, num)
+        crow = cur.execute("SELECT * FROM comments WHERE id = ?;", (cid,)).fetchone()
+        return self._row_to_comment(crow, cur=cur), candidate_assets
+
     def update_comment(
         self,
         issue_number: int | str,
@@ -2716,35 +2793,159 @@ class IssueStore:
                 ).fetchone()
                 if existing is None:
                     raise NotFoundError(f"Comment #{cid} on issue #{num} not found.")
-                candidate_assets: set[str] = set()
-                if body_html != existing["body"]:
-                    for img in json.loads(existing["images_json"] or "[]"):
-                        if img.get("asset_id"):
-                            candidate_assets.add(str(img["asset_id"]))
-                edited_flag = 1 if mark_edited else int(existing["is_edited"])
-                cur.execute(
-                    """
-                    UPDATE comments
-                    SET body = ?, body_text = ?, images_json = ?, is_edited = ?, updated_at = ?
-                    WHERE id = ? AND issue_number = ?;
-                    """,
-                    (body_html, body_text, json.dumps(images), edited_flag, now, cid, num),
-                )
-                cur.execute("UPDATE issues SET updated_at = ? WHERE number = ?;", (now, num))
-                self._log_activity(
+                result, candidate_assets = self._update_comment_in_tx(
                     cur,
                     num,
-                    "comment_edited",
-                    actor_clean,
-                    f"Comment #{cid} edited",
-                    [{"field": "comment", "old": existing["body_text"], "new": body_text}],
-                    created_at=now,
+                    cid,
+                    existing,
+                    body_html,
+                    body_text,
+                    images,
+                    actor_clean=actor_clean,
+                    now=now,
+                    mark_edited=mark_edited,
                 )
-                self._sync_fts(cur, num)
                 if candidate_assets:
                     paths_to_unlink = self._cleanup_candidate_assets(cur, candidate_assets)
-                crow = cur.execute("SELECT * FROM comments WHERE id = ?;", (cid,)).fetchone()
-                result = self._row_to_comment(crow, cur=cur)
+                cur.execute("COMMIT;")
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+        self._unlink_paths(paths_to_unlink)
+        return result
+
+    def append_comment(
+        self,
+        issue_number: int | str,
+        comment_id: int | str,
+        body: str,
+        *,
+        actor: str | None = None,
+        mark_edited: bool = True,
+        as_sync_point: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically append rich text onto an existing comment, optionally promoting it to [SYNC-POINT]."""
+        num = parse_issue_number(issue_number)
+        cid = parse_positive_int(comment_id, "comment_id")
+        append_html, append_text, _ = validate_mandatory_rich_text(body, field_label="Comment")
+        actor_clean = (actor or "").strip() or "anonymous"
+        now = utc_now_iso()
+        paths_to_unlink: list[Path] = []
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                self._ensure_issue_exists(cur, num)
+                existing = cur.execute(
+                    "SELECT * FROM comments WHERE id = ? AND issue_number = ?;",
+                    (cid, num),
+                ).fetchone()
+                if existing is None:
+                    raise NotFoundError(f"Comment #{cid} on issue #{num} not found.")
+                combined = f"{existing['body']}\n{append_html}"
+                marker_lower = SYNC_POINT_MARKER.lower()
+                existing_has_marker = marker_lower in (existing["body_text"] or "").lower()
+                append_has_marker = marker_lower in append_text.lower()
+                if as_sync_point and not existing_has_marker and not append_has_marker:
+                    combined = f"<p><strong>{SYNC_POINT_MARKER}</strong></p>\n{combined}"
+                body_html, body_text, images = validate_mandatory_rich_text(combined, field_label="Comment")
+                result, candidate_assets = self._update_comment_in_tx(
+                    cur,
+                    num,
+                    cid,
+                    existing,
+                    body_html,
+                    body_text,
+                    images,
+                    actor_clean=actor_clean,
+                    now=now,
+                    mark_edited=mark_edited,
+                )
+                if candidate_assets:
+                    paths_to_unlink = self._cleanup_candidate_assets(cur, candidate_assets)
+                cur.execute("COMMIT;")
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+        self._unlink_paths(paths_to_unlink)
+        return result
+
+    def sync_comment(
+        self,
+        issue_number: int | str,
+        body: str,
+        *,
+        comment_id: int | str | None = None,
+        replace_latest: bool = False,
+        author: str | None = None,
+    ) -> dict[str, Any]:
+        """Add or update a [SYNC-POINT] comment on an issue for seamless agent handoff."""
+        num = parse_issue_number(issue_number)
+        if comment_id is not None and replace_latest:
+            raise ValidationError("Cannot combine comment_id and replace_latest when syncing a comment.")
+        body_html, body_text, images = self._ensure_sync_point_body(body)
+        author_clean = (author or "").strip() or "anonymous"
+        now = utc_now_iso()
+        paths_to_unlink: list[Path] = []
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                self._ensure_issue_exists(cur, num)
+                target_row: sqlite3.Row | None = None
+                if comment_id is not None:
+                    cid = parse_positive_int(comment_id, "comment_id")
+                    target_row = cur.execute(
+                        "SELECT * FROM comments WHERE id = ? AND issue_number = ?;",
+                        (cid, num),
+                    ).fetchone()
+                    if target_row is None:
+                        raise NotFoundError(f"Comment #{cid} on issue #{num} not found.")
+                elif replace_latest:
+                    target_row = cur.execute(
+                        """
+                        SELECT * FROM comments
+                        WHERE issue_number = ? AND LOWER(body_text) LIKE '%[sync-point]%'
+                        ORDER BY id DESC LIMIT 1;
+                        """,
+                        (num,),
+                    ).fetchone()
+
+                if target_row is not None:
+                    result, candidate_assets = self._update_comment_in_tx(
+                        cur,
+                        num,
+                        int(target_row["id"]),
+                        target_row,
+                        body_html,
+                        body_text,
+                        images,
+                        actor_clean=author_clean,
+                        now=now,
+                        mark_edited=True,
+                    )
+                    if candidate_assets:
+                        paths_to_unlink = self._cleanup_candidate_assets(cur, candidate_assets)
+                else:
+                    cur.execute(
+                        """
+                        INSERT INTO comments (issue_number, author, body, body_text, images_json, is_edited, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, 0, ?, ?);
+                        """,
+                        (num, author_clean, body_html, body_text, json.dumps(images), now, now),
+                    )
+                    cid = int(cur.lastrowid)
+                    cur.execute("UPDATE issues SET updated_at = ? WHERE number = ?;", (now, num))
+                    self._log_activity(
+                        cur,
+                        num,
+                        "comment_added",
+                        author_clean,
+                        f"Comment #{cid} added by {author_clean}",
+                        [{"field": "comment", "old": None, "new": cid}],
+                        created_at=now,
+                    )
+                    self._sync_fts(cur, num)
+                    crow = cur.execute("SELECT * FROM comments WHERE id = ?;", (cid,)).fetchone()
+                    result = self._row_to_comment(crow, cur=cur)
                 cur.execute("COMMIT;")
             except Exception:
                 cur.execute("ROLLBACK;")

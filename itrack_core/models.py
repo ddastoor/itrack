@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-VERSION: str = "1.0.0"
+VERSION: str = "1.1.0"
 
 VALID_STATUSES: tuple[str, ...] = ("open", "in_progress", "blocked", "resolved", "closed")
 DEFAULT_STATUS: str = "open"
@@ -28,8 +28,9 @@ PRIORITY_SORT_RANK: dict[str, int] = {
     "critical": 4,
 }
 
-VALID_ISSUE_TYPES: tuple[str, ...] = ("bug", "feature", "task", "improvement")
+VALID_ISSUE_TYPES: tuple[str, ...] = ("bug", "feature", "task", "improvement", "todo")
 DEFAULT_ISSUE_TYPE: str = "task"
+SYNC_POINT_MARKER: str = "[SYNC-POINT]"
 
 VALID_RELATIONSHIP_TYPES: tuple[str, ...] = ("blocks", "blocked_by", "relates_to", "duplicates")
 INVERSE_RELATIONSHIP_MAP: dict[str, str] = {
@@ -324,9 +325,9 @@ FEATURES_CATALOG: list[dict[str, str]] = [
     {
         "slug": "issue-creation",
         "title": "Auto-Numbered Issue Creation & Mandatory Validation",
-        "description": "Creates sequential #1, #2, ... issues with mandatory one-line summary, mandatory rich-text description, status, priority, type, labels, assignee, reporter, milestone, due date, and initial links.",
-        "ui_location": "Top bar -> New Issue button (create-issue-modal)",
-        "cli_command": "itrack.py create --summary <TEXT> --description <HTML_OR_MD> [--priority ...] [--type ...]",
+        "description": "Creates sequential #1, #2, ... issues with mandatory one-line summary, mandatory rich-text description, status, priority, type (bug|feature|task|improvement|todo), labels, assignee, reporter, milestone, due date, and initial links.",
+        "ui_location": "Top bar -> + New Issue / + Todo button (create-issue-modal)",
+        "cli_command": "itrack.py create --summary <TEXT> --description <HTML_OR_MD> [--priority ...] [--type ...] | itrack.py todo add ...",
     },
     {
         "slug": "paginated-listing",
@@ -338,9 +339,9 @@ FEATURES_CATALOG: list[dict[str, str]] = [
     {
         "slug": "multi-field-filtering",
         "title": "Multi-Field Filtering",
-        "description": "Filters issues by status, priority, issue type, labels, assignee, reporter, milestone, created/updated date ranges, and archived state.",
+        "description": "Filters issues by status, priority, issue type (including todo), labels, assignee, reporter, milestone, created/updated date ranges, and archived state.",
         "ui_location": "Filter bar above issue list",
-        "cli_command": "itrack.py list [--status ...] [--priority ...] [--type ...] [--label ...] [--assignee ...]",
+        "cli_command": "itrack.py list|find [--status ...] [--priority ...] [--type ...] [--label ...] [--assignee ...] | itrack.py todo list",
     },
     {
         "slug": "full-text-search",
@@ -359,16 +360,16 @@ FEATURES_CATALOG: list[dict[str, str]] = [
     {
         "slug": "issue-detail-and-lookup",
         "title": "Issue Selection, Direct Lookup & Detail View",
-        "description": "Opens any issue by #number showing full rich-text description, metadata, linked issues, chronological comments, and activity audit log with explicit not-found errors.",
+        "description": "Opens any issue by #number showing full rich-text description, metadata, linked issues, chronological comments, [SYNC-POINT] handoff context, and activity audit log with explicit not-found errors.",
         "ui_location": "Click any issue row or use Jump to #N in header",
-        "cli_command": "itrack.py show <ISSUE_NUMBER> [--json]",
+        "cli_command": "itrack.py show <ISSUE_NUMBER> [--json] | itrack.py context <ISSUE_NUMBER> [--json]",
     },
     {
         "slug": "edit-and-workflow",
         "title": "Issue Editing & Workflow Transitions",
-        "description": "Edits summary, rich-text description, metadata, and labels with validation; transitions status including dedicated close and reopen actions.",
-        "ui_location": "Issue Detail view -> Edit / Status / Close / Reopen controls",
-        "cli_command": "itrack.py edit <N> ... | itrack.py status <N> <STATUS> | itrack.py close <N> | itrack.py reopen <N>",
+        "description": "Edits summary, rich-text description, metadata, issue type, and labels with validation; transitions status including dedicated close and reopen actions.",
+        "ui_location": "Issue Detail view -> Edit / Status / Type / Close / Reopen controls",
+        "cli_command": "itrack.py edit <N> ... | itrack.py status <N> <STATUS> | itrack.py type <N> <TYPE> | itrack.py close <N> | itrack.py reopen <N>",
     },
     {
         "slug": "relationships",
@@ -394,9 +395,9 @@ FEATURES_CATALOG: list[dict[str, str]] = [
     {
         "slug": "bulk-operations",
         "title": "Bulk Operations",
-        "description": "Selects multiple issues to bulk-update status, priority, assignee, or labels, or bulk-delete with confirmation.",
+        "description": "Selects multiple issues to bulk-update status, priority, issue type, assignee, or labels, or bulk-delete with confirmation.",
         "ui_location": "Row checkboxes -> Bulk Actions Bar",
-        "cli_command": "itrack.py bulk update <N...> ... | itrack.py bulk delete <N...> --yes",
+        "cli_command": "itrack.py bulk update <N...> [--type ...] ... | itrack.py bulk delete <N...> --yes",
     },
     {
         "slug": "rich-text-and-images",
@@ -407,10 +408,10 @@ FEATURES_CATALOG: list[dict[str, str]] = [
     },
     {
         "slug": "rich-text-comments",
-        "title": "Rich-Text Comments (Add, Edit & Delete)",
-        "description": "Adds, lists, edits by comment ID (with edited indicator and timestamp), and deletes rich-text comments on any issue.",
+        "title": "Rich-Text Comments (Add, Edit, Append, Sync & Delete)",
+        "description": "Adds, lists, edits by comment ID (with edited indicator and timestamp), appends logs/progress, marks [SYNC-POINT] handoff comments, and deletes rich-text comments on any issue.",
         "ui_location": "Issue Detail view -> Comments composer and thread",
-        "cli_command": "itrack.py comment add|list|show|edit|delete <N> ...",
+        "cli_command": "itrack.py comment add|list|show|edit|append|sync|delete <N> ...",
     },
     {
         "slug": "activity-audit-log",

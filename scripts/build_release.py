@@ -211,6 +211,8 @@ def verify_release_bundle(zip_path: Path, egg_filename: str) -> None:
 
             r_sl = subprocess.run([*runner, itrack_cli, "--self-learn"], cwd=str(work_dir), capture_output=True, text=True, check=True)
             assert "itrack.py --init" in r_sl.stdout
+            assert "DO NOT MODIFY iTrack SOURCE CODE AT ALL" in r_sl.stdout
+            assert "todo add" in r_sl.stdout
 
             r_opt = subprocess.run([*runner, itrack_cli, "--options"], cwd=str(work_dir), capture_output=True, text=True, check=True)
             assert "itrack.py --init" in r_opt.stdout
@@ -238,6 +240,26 @@ def verify_release_bundle(zip_path: Path, egg_filename: str) -> None:
             issue = json.loads(r_create.stdout)
             assert issue["number"] == 1 and "<strong>Verified</strong>" in issue["description"]
 
+            r_todo = subprocess.run(
+                [
+                    *runner,
+                    itrack_cli,
+                    "todo",
+                    "add",
+                    "--summary",
+                    "Compiled egg todo check",
+                    "--description",
+                    "Verify todo type in egg",
+                    "--json",
+                ],
+                cwd=str(work_dir),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            todo_issue = json.loads(r_todo.stdout)
+            assert todo_issue["number"] == 2 and todo_issue["issue_type"] == "todo"
+
         # Verify background server lifecycle if fastapi & uvicorn are installed in sys.executable
         has_server_deps = subprocess.run(
             [sys.executable, "-c", "import fastapi, uvicorn"],
@@ -260,7 +282,7 @@ def verify_release_bundle(zip_path: Path, egg_filename: str) -> None:
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
                 with opener.open(f"{srv_info['url']}/api/issues", timeout=5) as resp:
                     payload = json.loads(resp.read().decode("utf-8"))
-                    assert payload["total"] == 1
+                    assert payload["total"] == 2
             finally:
                 subprocess.run(
                     [sys.executable, "-B", itrack_cli, "server", "stop", "--json"],
@@ -321,6 +343,11 @@ A self-contained, drop-in issue tracker designed for **both AI agents and humans
    python3 itrack/itrack.py server start --host 127.0.0.1 --port 8000
    python3 itrack/itrack.py server stop
    ```
+
+### What's New in v{version}
+- **New `'todo'` Issue Type (100% CLI <-> Web UI Parity):** Added `'todo'` alongside `bug`, `feature`, `task`, and `improvement` across core, CLI, REST API, Playwright-verified Web UI (`+ Todo` quick-create, inline & bulk type switching, type filter & badges), and export/import.
+- **New CLI Command Sets & Flags:** Added `todo add`, `todo list`, `find`, `type <N> <TYPE>`, `context <N>`, `bulk update --type`, `comment append`, `comment sync`, and `--sync-point` / `--append` / `--status` flags on `comment add|edit`.
+- **Enhanced AI Agent `--self-learn` & Bootstrap Protocol:** Explicitly guides AI agents to search/check existing issues before filing new ones, update progress via space-conscious comments/edits and attachments, maintain `[SYNC-POINT]` handoff comments for seamless multi-agent resumption, and **never modify any source code or packaged files of the iTrack system itself**.
 
 ### Highlights
 - **Precompiled `.egg` Core:** `itrack_core` is compiled to sourceless `.pyc` bytecode inside `{egg_filename}` and loaded automatically by `itrack.py` and `itrack-server.py` via `zipimport`.

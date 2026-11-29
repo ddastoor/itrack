@@ -56,13 +56,13 @@ class TestIssueCreationMatrixAndValidationParity:
             encoding="utf-8",
         )
 
-        # Cover all 4 types, 4 priorities, and 5 statuses via CLI create + issue create alias
+        # Cover all 5 types, 4 priorities, and 5 statuses via CLI create + issue create alias
         cli_matrix = [
             ("bug", "low", "open", "CLI Matrix 1"),
             ("feature", "medium", "in_progress", "CLI Matrix 2"),
             ("task", "high", "blocked", "CLI Matrix 3"),
             ("improvement", "critical", "resolved", "CLI Matrix 4"),
-            ("bug", "critical", "closed", "CLI Matrix 5"),
+            ("todo", "critical", "closed", "CLI Matrix 5"),
         ]
         b64_uri = f"data:image/png;base64,{base64.b64encode(png_bytes).decode('ascii')}"
 
@@ -177,7 +177,7 @@ class TestIssueCreationMatrixAndValidationParity:
             ("feature", "high", "in_progress"),
             ("task", "low", "blocked"),
             ("improvement", "critical", "resolved"),
-            ("task", "low", "closed"),
+            ("todo", "low", "closed"),
         ]
         for offset, (itype, prio, st) in enumerate(api_combos, start=6):
             resp = api_client.post(

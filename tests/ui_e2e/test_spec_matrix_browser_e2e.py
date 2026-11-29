@@ -75,13 +75,13 @@ class TestSpecMatrixBrowserUIE2E:
         )
         assert bad_date_status == 400
 
-        # Create 5 issues covering all 4 types, all 4 priorities, and all 5 initial statuses
+        # Create 5 issues covering all 5 types, all 4 priorities, and all 5 initial statuses
         combos = [
             ("bug", "low", "open", "UI Matrix 1"),
             ("feature", "medium", "in_progress", "UI Matrix 2"),
             ("task", "high", "blocked", "UI Matrix 3"),
             ("improvement", "critical", "resolved", "UI Matrix 4"),
-            ("bug", "critical", "closed", "UI Matrix 5"),
+            ("todo", "critical", "closed", "UI Matrix 5"),
         ]
         for idx, (itype, prio, st, summary) in enumerate(combos, start=1):
             if page.get_by_test_id("issue-detail-view").is_visible():

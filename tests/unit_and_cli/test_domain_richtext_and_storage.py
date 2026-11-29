@@ -12,11 +12,13 @@ from pathlib import Path
 
 import pytest
 
+import itrack_core
 from itrack_core.exporter import export_issues, import_issues_json
 from itrack_core.models import (
-     DEFAULT_ISSUE_TYPE,
+    DEFAULT_ISSUE_TYPE,
     DEFAULT_PRIORITY,
     DEFAULT_STATUS,
+    SYNC_POINT_MARKER,
     VALID_EXPORT_FORMATS,
     VALID_ISSUE_TYPES,
     VALID_PRIORITIES,
@@ -59,8 +61,10 @@ class TestModelsAndValidators:
         assert DEFAULT_STATUS == "open"
         assert VALID_PRIORITIES == ("low", "medium", "high", "critical")
         assert DEFAULT_PRIORITY == "medium"
-        assert VALID_ISSUE_TYPES == ("bug", "feature", "task", "improvement")
+        assert VALID_ISSUE_TYPES == ("bug", "feature", "task", "improvement", "todo")
         assert DEFAULT_ISSUE_TYPE == "task"
+        assert SYNC_POINT_MARKER == "[SYNC-POINT]"
+        assert "SYNC_POINT_MARKER" in itrack_core.__all__
         assert VALID_RELATIONSHIP_TYPES == ("blocks", "blocked_by", "relates_to", "duplicates")
         assert VALID_SORT_FIELDS == ("number", "created_at", "updated_at", "priority", "status", "summary")
         assert VALID_SORT_ORDERS == ("asc", "desc")
@@ -707,3 +711,139 @@ class TestExportAndImportPortability:
             assert len(restored_1["description_images"]) == 1
         finally:
             dest_store.close()
+
+
+class TestTodoTypeBulkAppendSyncAndContext:
+    """Verify storage-level 'todo' type CRUD/bulk, append_comment, sync_comment, and get_issue_context."""
+
+    def test_todo_type_crud_filter_clone_and_bulk_update(self, store: IssueStore) -> None:
+        t1 = store.create_issue("Todo alpha", "<p>Checklist one</p>", issue_type="todo", actor="alice")
+        t2 = store.create_issue("Task beta", "<p>Checklist two</p>", issue_type="task", actor="alice")
+        t3 = store.create_issue("Bug gamma", "<p>Defect three</p>", issue_type="bug", actor="alice")
+
+        assert t1["issue_type"] == "todo"
+        assert [i["number"] for i in store.list_issues(issue_type="todo")["items"]] == [1]
+        assert [i["number"] for i in store.list_issues(issue_type=["todo", "bug"])["items"]] == [1, 3]
+
+        # Transition task -> todo -> improvement
+        upd_to_todo = store.update_issue(t2["number"], issue_type="todo", actor="bob")
+        assert upd_to_todo["issue_type"] == "todo"
+        cloned_todo = store.clone_issue(t1["number"], actor="bob")
+        assert cloned_todo["issue_type"] == "todo"
+
+        upd_from_todo = store.update_issue(t2["number"], issue_type="improvement", actor="bob")
+        assert upd_from_todo["issue_type"] == "improvement"
+
+        # Invalid issue_type rejected on bulk_update before mutation
+        with pytest.raises(ValidationError):
+            store.bulk_update([t2["number"], t3["number"]], issue_type="epic", actor="bob")
+        assert store.get_issue(t2["number"])["issue_type"] == "improvement"
+
+        # No-op bulk_update when issue_type is already equal does not log spurious activity
+        before_act = len(store.get_issue(t1["number"])["activity"])
+        store.bulk_update([t1["number"]], issue_type="todo", actor="bob")
+        assert len(store.get_issue(t1["number"])["activity"]) == before_act
+
+        # Bulk update across multiple issues sets issue_type & logs activity
+        bulk_res = store.bulk_update([t2["number"], t3["number"]], issue_type="todo", actor="carol")
+        assert bulk_res["affected_count"] == 2
+        for num in (t2["number"], t3["number"]):
+            detail = store.get_issue(num)
+            assert detail["issue_type"] == "todo"
+            last_ev = detail["activity"][-1]
+            assert last_ev["event_type"] == "bulk_updated"
+            assert any(ch["field"] == "issue_type" and ch["new"] == "todo" for ch in last_ev["changes"])
+
+    def test_append_comment_sync_comment_orphan_cleanup_and_issue_context(
+        self, store: IssueStore, png_bytes: bytes
+    ) -> None:
+        i1 = store.create_issue("Context host", "<p>Initial spec</p>", issue_type="todo", actor="agent-a")
+        i2 = store.create_issue("Other host", "<p>Other</p>", actor="agent-a")
+        num = i1["number"]
+
+        # Context with 0 comments / 0 sync points
+        empty_ctx = store.get_issue_context(num)
+        assert empty_ctx["issue"]["number"] == num
+        assert empty_ctx["sync_points"] == []
+        assert empty_ctx["latest_sync_point"] is None
+        assert empty_ctx["latest_comment"] is None
+        assert empty_ctx["sync_point_count"] == 0
+        assert empty_ctx["comment_count"] == 0
+        assert empty_ctx["attachment_count"] == 0
+        assert empty_ctx["relationship_count"] == 0
+
+        # Regular comment + append_comment validation & FTS5 indexing
+        c1 = store.add_comment(num, "<p>Initial triage step</p>", author="agent-a")
+        for bad_body in ("", "   ", "<p>&nbsp;</p>", "<script>alert(1)</script>"):
+            with pytest.raises(ValidationError):
+                store.append_comment(num, c1["id"], bad_body, actor="agent-a")
+        with pytest.raises(NotFoundError):
+            store.append_comment(i2["number"], c1["id"], "<p>Wrong issue</p>")
+        with pytest.raises(NotFoundError):
+            store.append_comment(999, c1["id"], "<p>Missing issue</p>")
+
+        appended = store.append_comment(num, c1["id"], "<p>Appended <code>trace_token_77</code></p>", actor="agent-a")
+        assert appended["is_edited"] is True
+        assert "Initial triage step" in appended["body_text"]
+        assert "trace_token_77" in appended["body_text"]
+        assert SYNC_POINT_MARKER not in appended["body_text"]
+        assert [i["number"] for i in store.list_issues(search="trace_token_77")["items"]] == [num]
+        assert any(ev["event_type"] == "comment_edited" for ev in store.get_activity_log(num))
+
+        # Promote existing comment to [SYNC-POINT] via append_comment(as_sync_point=True) without duplication
+        promoted = store.append_comment(
+            num, c1["id"], "<p>Promoted handoff note</p>", actor="agent-a", as_sync_point=True
+        )
+        assert promoted["body_text"].count(SYNC_POINT_MARKER) == 1
+        promoted_again = store.append_comment(
+            num, c1["id"], "<p>More [sync-point] details</p>", actor="agent-a", as_sync_point=True
+        )
+        assert promoted_again["body_text"].lower().count("[sync-point]") == 2  # existing + user-supplied, no extra prepend
+
+        # sync_comment validation & replace_latest / comment_id modes + orphan asset cleanup
+        with pytest.raises(ValidationError):
+            store.sync_comment(num, "<p>Conflict</p>", comment_id=c1["id"], replace_latest=True)
+        with pytest.raises(ValidationError):
+            store.sync_comment(num, "<script>alert(1)</script>")
+        with pytest.raises(NotFoundError):
+            store.sync_comment(999, "<p>Missing issue</p>")
+        with pytest.raises(NotFoundError):
+            store.sync_comment(num, "<p>Missing cmt</p>", comment_id=999)
+
+        img_a = store.save_asset(png_bytes, "sync_old.png", "image/png", alt="Old Sync Shot")
+        old_asset_path = store.assets_dir / img_a["asset_id"]
+        assert old_asset_path.is_file()
+
+        c2 = store.sync_comment(
+            num,
+            f'<p>Sync v1 with <img src="{img_a["url"]}" alt="Old Sync Shot" data-asset-id="{img_a["asset_id"]}" /></p>',
+            author="agent-a",
+        )
+        assert c2["is_edited"] is False
+        assert SYNC_POINT_MARKER in c2["body_text"]
+
+        # replace_latest updates c2, removes unreferenced old inline image from disk
+        c2_upd = store.sync_comment(
+            num,
+            "<p>Sync v2 [sync-point] lowercase preserved without duplicate tag</p>",
+            replace_latest=True,
+            author="agent-b",
+        )
+        assert c2_upd["id"] == c2["id"]
+        assert c2_upd["is_edited"] is True
+        assert not old_asset_path.exists()
+        assert c2_upd["body_text"].lower().count("[sync-point]") == 1
+
+        # get_issue_context returns chronological sync_points and latest_sync_point
+        store.add_comment(num, "<p>Regular trailing note</p>", author="agent-b")
+        ctx = store.get_issue_context(num)
+        assert ctx["sync_point_count"] == 2
+        assert [sp["id"] for sp in ctx["sync_points"]] == [c1["id"], c2["id"]]
+        assert ctx["latest_sync_point"]["id"] == c2["id"]
+        assert ctx["latest_comment"]["body_text"].strip() == "Regular trailing note"
+        assert ctx["comment_count"] == 3
+
+        with pytest.raises(NotFoundError):
+            store.get_issue_context(999)
+        with pytest.raises(ValidationError):
+            store.get_issue_context("0")

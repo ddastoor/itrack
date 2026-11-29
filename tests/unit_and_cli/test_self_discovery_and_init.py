@@ -21,6 +21,7 @@ from itrack_core import (
     DEFAULT_DATA_DIR_NAME,
     FEATURES_CATALOG,
     PROVENANCE_MARKER_FILENAME,
+    SYNC_POINT_MARKER,
     TOP_LEVEL_HELP_TEXT,
     VALID_ATTACHMENT_SCOPES,
     VALID_EXPORT_FORMATS,
@@ -156,11 +157,17 @@ class TestSelfDiscoveryLadder:
             (("create", "-h"), ("create", "--summary", "--attach")),
             (("--help", "create"), ("create", "--summary")),
             (("list", "--help"), ("list", "--page", "--status")),
+            (("find", "--help"), ("find", "--search", "--type")),
+            (("todo", "--help"), ("todo", "add", "list")),
+            (("todo", "add", "--help"), ("todo add", "--summary", "--description")),
+            (("todo", "list", "--help"), ("todo list", "--status", "--search")),
             (("search", "--help"), ("search", "query")),
             (("show", "--help"), ("show", "issue_number")),
             (("view", "--help"), ("view", "issue_number")),
+            (("context", "--help"), ("context", "issue_number")),
             (("edit", "--help"), ("edit", "--summary", "--unassign")),
             (("status", "--help"), ("status", "status_value")),
+            (("type", "--help"), ("type", "issue_type")),
             (("close", "--help"), ("close", "issue_number")),
             (("reopen", "--help"), ("reopen", "issue_number")),
             (("clone", "--help"), ("clone", "--summary")),
@@ -168,8 +175,10 @@ class TestSelfDiscoveryLadder:
             (("restore", "--help"), ("restore", "issue_number")),
             (("delete", "--help"), ("delete", "--yes")),
             (("issue", "create", "--help"), ("create", "--summary")),
-            (("comment", "add", "--help"), ("comment add", "--body", "--stdin")),
-            (("comment", "edit", "--help"), ("comment edit", "--remove-attachment")),
+            (("comment", "add", "--help"), ("comment add", "--body", "--stdin", "--sync-point", "--status")),
+            (("comment", "edit", "--help"), ("comment edit", "--remove-attachment", "--append", "--sync-point", "--status")),
+            (("comment", "append", "--help"), ("comment append", "--body", "--sync-point", "--status")),
+            (("comment", "sync", "--help"), ("comment sync", "--comment-id", "--replace-latest", "--status")),
             (("attachment", "add", "--help"), ("attachment add", "--comment-id")),
             (("attachment", "download", "--help"), ("attachment download", "--output")),
             (("link", "add", "--help"), ("link add", "relation_type")),
@@ -312,9 +321,14 @@ class TestSelfDiscoveryLadder:
             "--include-archived",
             "--archived-only",
             "search",
+            "find",
             "show",
             "view",
+            "context",
+            "todo add",
+            "todo list",
             "edit",
+            "type",
             "--unassign",
             "--clear-reporter",
             "--clear-milestone",
@@ -338,7 +352,12 @@ class TestSelfDiscoveryLadder:
             "comment list",
             "comment show",
             "comment edit",
+            "comment append",
+            "comment sync",
             "comment delete",
+            "--sync-point",
+            "--append",
+            SYNC_POINT_MARKER,
             "--body",
             "--body-file",
             "--stdin",
@@ -413,6 +432,8 @@ class TestSelfDiscoveryLadder:
         assert payload == build_options_payload()
         assert payload["ok"] is True
         assert payload["version"] == VERSION
+        assert payload["sync_point_marker"] == SYNC_POINT_MARKER
+        assert "todo" in payload["enums"]["issue_types"]
         assert payload["discovery_ladder"]["step_1_zero_arg"] == "itrack.py"
         assert payload["discovery_ladder"]["step_2_help"] == "itrack.py --help"
         assert payload["discovery_ladder"]["step_3_human"] == "itrack.py --options"
@@ -458,6 +479,18 @@ class TestSelfDiscoveryLadder:
             assert "Error:" in bad.stderr
             assert list(cwd.iterdir()) == []
 
+        # Mutually exclusive query/sync flags rejected with exit 1 / validation_error
+        scratch_ws = tmp_path / "scratch_flags_ws"
+        assert _run_isolated(cwd, "--init", "--data-dir", str(scratch_ws), "--json").returncode == 0
+        for bad_cmd in (
+            ("--data-dir", str(scratch_ws), "find", "q", "--search", "q2", "--json"),
+            ("--data-dir", str(scratch_ws), "comment", "sync", "1", "--comment-id", "1", "--replace-latest", "--body", "x", "--json"),
+        ):
+            bad = _run_isolated(cwd, *bad_cmd)
+            assert bad.returncode == 1
+            err = bad.json()
+            assert err["ok"] is False and err["error"] == "validation_error" and err["exit_code"] == 1
+
         for bad_human_args in (("init",), ("--init", "--help")):
             bad_h = _run_isolated(cwd, *bad_human_args)
             assert bad_h.returncode == 1
@@ -500,12 +533,17 @@ class TestSelfDiscoveryLadder:
             "exit_code = 2",
             '"ok": false',
             "itrack.py create",
+            "itrack.py todo add",
+            "itrack.py todo list",
             "itrack.py list",
             "itrack.py search",
+            "itrack.py find",
             "itrack.py show",
+            "itrack.py context",
             "itrack.py edit",
             "itrack.py status",
-            "itrack.py close",
+            "type <N> <TYPE>",
+            "close <N>",
             "reopen <N>",
             "clone <N>",
             "itrack.py archive",
@@ -513,7 +551,18 @@ class TestSelfDiscoveryLadder:
             "delete <N>",
             "itrack.py comment add",
             "itrack.py comment edit",
+            "itrack.py comment append",
+            "itrack.py comment sync",
             "comment delete",
+            "--sync-point",
+            "--append",
+            SYNC_POINT_MARKER,
+            "AI Agent Change-Tracking, Progress & Sync-Point Protocol",
+            "Respect space constraints",
+            "good judgment",
+            "self-generated",
+            "non-blank",
+            "screenshots",
             "itrack.py attachment add",
             "itrack.py attachment list",
             "attachment download",
@@ -530,6 +579,8 @@ class TestSelfDiscoveryLadder:
             "server restart",
             "itrack.py server stop",
             "Anti-Pitfall",
+            "DO NOT MODIFY iTrack SOURCE CODE AT ALL",
+            "Never Modify iTrack System Source Code",
         ]
         for tok in required_prompt_concepts:
             assert tok in prompt, f"Missing '{tok}' in `itrack.py --self-learn` prompt"
@@ -562,14 +613,64 @@ class TestSelfDiscoveryLadder:
         assert "non_interactive" in payload["rules"]
         assert "never_force_foreign_dirs" in payload["rules"]
         assert "--init" in payload["rules"]["never_force_foreign_dirs"]
-        assert any(
-            cmd["syntax"] == "itrack.py --init [--data-dir <PATH>] [--json]"
+        assert "never_modify_itrack_source" in payload["rules"]
+        assert "NEVER modify" in payload["rules"]["never_modify_itrack_source"]
+        assert "change_first_check_existing" in payload["rules"]
+        assert "todo" in payload["rules"]["change_first_check_existing"]
+        assert "progress_comments_and_attachments" in payload["rules"]
+        assert "space_discretion_and_discipline" in payload["rules"]
+        assert "sync_point_handoff" in payload["rules"]
+        assert SYNC_POINT_MARKER in payload["rules"]["sync_point_handoff"]
+        assert "todo" in payload["enums"]["issue_types"]
+        cmd_syntaxes = [
+            cmd["syntax"]
             for grp in payload["command_groups"]
             for cmd in grp["commands"]
-        )
+        ]
+        assert "itrack.py --init [--data-dir <PATH>] [--json]" in cmd_syntaxes
+        for expected_prefix in (
+            "itrack.py todo add",
+            "itrack.py todo list",
+            "itrack.py find",
+            "itrack.py context",
+            "itrack.py type",
+            "itrack.py comment append",
+            "itrack.py comment sync",
+        ):
+            assert any(s.startswith(expected_prefix) for s in cmd_syntaxes), f"Missing {expected_prefix} in command_groups"
         assert set(payload["rules"]["exit_codes"].keys()) == {"0", "1", "2"}
         assert payload["rules"]["error_schema"]["ok"] is False
         assert list(cwd.iterdir()) == []
+
+    def test_installation_instructions_documents_todo_commands_and_agent_protocol(self) -> None:
+        doc = (REPO_ROOT / "INSTALLATION-INSTRUCTIONS.md").read_text(encoding="utf-8")
+        assert "itrack.py init" not in doc
+        for tok in (
+            "todo",
+            "todo add",
+            "todo list",
+            "find",
+            "context",
+            "type <N> <TYPE>",
+            "bulk update",
+            "comment append",
+            "comment sync",
+            "--sync-point",
+            "--append",
+            "--status",
+            SYNC_POINT_MARKER,
+            "Check Existing Issues First",
+            "self-generated",
+            "--summary",
+            "--description",
+            "non-blank",
+            "screenshots",
+            "Space Constraints",
+            "discretion",
+            "resume",
+            "Do NOT Modify iTrack Source Code At All",
+        ):
+            assert tok in doc, f"Missing '{tok}' in INSTALLATION-INSTRUCTIONS.md"
 
 
 class TestInitAndProvenanceVerification:

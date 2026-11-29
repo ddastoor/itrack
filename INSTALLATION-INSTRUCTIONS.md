@@ -1,6 +1,6 @@
-# iTrack v1.0.0 — Installation & Agent Bootstrap Instructions
+# iTrack v1.1.0 — Installation & Agent Bootstrap Instructions
 
-This bundle (`itrack-v1.0.0.zip`) provides a self-contained, local-first issue tracker (**iTrack**) with 100% feature parity between its headless CLI (`itrack.py`) and optional Web UI (`itrack-server.py`).
+This bundle (`itrack-v1.1.0.zip`) provides a self-contained, local-first issue tracker (**iTrack**) with 100% feature parity between its headless CLI (`itrack.py`) and optional Web UI (`itrack-server.py`).
 
 If you are an **AI agent** setting up iTrack in another project, follow Steps 1–5 below in order. You do **not** need external databases, cloud APIs, or pre-existing documentation—iTrack teaches you its full command set via `itrack.py --self-learn`.
 
@@ -20,7 +20,7 @@ If you are an **AI agent** setting up iTrack in another project, follow Steps 1�
 
 ## Prerequisites
 
-- **Python `3.12`** (precompiled `.pyc` bytecode inside `itrack_core-1.0.0-py3.12.egg` requires Python 3.12, with standard-library `sqlite3` / FTS5 enabled).
+- **Python `3.12`** (precompiled `.pyc` bytecode inside `itrack_core-1.1.0-py3.12.egg` requires Python 3.12, with standard-library `sqlite3` / FTS5 enabled).
 - Zero external databases, cloud credentials, or network access required.
 
 ---
@@ -28,10 +28,10 @@ If you are an **AI agent** setting up iTrack in another project, follow Steps 1�
 ## Agent & Human Bootstrap Procedure (5 Steps)
 
 ### Step 1 — Unpack Into the Target Project
-Extract `itrack-v1.0.0.zip` in the target project's root directory (this creates `./itrack/`):
+Extract `itrack-v1.1.0.zip` in the target project's root directory (this creates `./itrack/`):
 
 ```bash
-unzip itrack-v1.0.0.zip
+unzip itrack-v1.1.0.zip
 ```
 
 *(Optional)* If you do not want generated issue data or the vendored `itrack/` folder tracked in the target project's Git repository, add `itrack-issues/` (and optionally `itrack/` and `.venv-itrack/`) to `.gitignore` or `.git/info/exclude`.
@@ -94,7 +94,7 @@ python3 itrack/itrack.py --init --json
 
 Verify the JSON response reports `"ok": true`, `"initialized": true`, and `"verified": true`.
 
-- **Important:** `--init` is an **option flag** (`itrack.py --init`), **not** a positional subcommand (`itrack.py init` exits `1`).
+- **Important:** `--init` is an **option flag** (`itrack.py --init`), **not** a positional subcommand (omitting `--` exits `1`).
 - **Ownership Provenance Guard:** `--init` writes `.itrack-marker.json` and SQLite `itrack_meta` ownership records. Re-running `--init` on an existing iTrack workspace is safe and idempotent (`"already_initialized": true`). If the target directory is already non-empty and was **not** created by iTrack, iTrack rejects it cleanly with `ConflictError` (`exit_code = 1`, `"error": "foreign_directory"`) without modifying files—pass a clean `--data-dir <PATH>` instead.
 
 ---
@@ -129,8 +129,19 @@ Use `--port 0` on `server start` to automatically bind an available ephemeral po
 
 - **Always pass `--json`** in automated agent runs for deterministic structured output and error envelopes (`{"ok": false, "error": "...", "message": "...", "exit_code": 1|2}`).
 - **Exit codes:** `0` = success, `1` = validation / conflict / server error, `2` = resource not found.
-- **Non-interactive flags:** Pass `--yes` (`-y`) on `delete`, `comment delete`, `label delete`, and `bulk delete`. Pass `--description-file` / `--description-stdin` (`create`, `edit`) and `--body-file` / `--stdin` (`comment add`, `comment edit`) for multi-line rich text (Markdown or HTML).
+- **Non-interactive flags:** Pass `--yes` (`-y`) on `delete`, `comment delete`, `label delete`, and `bulk delete`. Pass `--description-file` / `--description-stdin` (`create`, `edit`, `todo add`) and `--body-file` / `--stdin` (`comment add`, `comment edit`, `comment append`, `comment sync`) for multi-line rich text (Markdown or HTML).
+- **Issue types (`--type`):** `bug`, `feature`, `task` (default), `improvement`, and `todo` (with convenience commands `todo add` / `todo list`, inline `type <N> <TYPE>`, and `bulk update <N...> --type <TYPE>`).
+- **Search, context & sync-point commands:** Use `find [<QUERY>] [filters...]` to check existing issues, `context <N>` to load issue state plus extracted `[SYNC-POINT]` handoff comments, `comment append <N> <CID>` (or `comment edit --append`) to append logs/evidence, and `comment sync <N>` (or `comment add|edit --sync-point [--status <STATUS>]`) to maintain `[SYNC-POINT]` handoffs.
 - **Subcommand help:** Run `python3 itrack/itrack.py <subcommand> --help` for exact flags on any individual command.
+
+### AI Agent Operating Protocol (Change Lookup, Progress & `[SYNC-POINT]` Handoffs)
+
+1. **Check Existing Issues First on Any Change Request:** Whenever the user asks for a change, search and list existing issues first (`find`, `search`, `list`, `todo list`). If an issue connected to the change already exists, load it (`context <N>` / `show <N>`) and update its status using comments; otherwise, create a new issue of an appropriate type (`bug`, `feature`, `task`, `improvement`, or `todo`).
+2. **Mandatory Creation Fields:** Issue numbers (`#1`, `#2`, ...) are always self-generated. A single-line `--summary` is mandatory and `--description` must be non-blank (or include an embedded `--image` / `--image-url`).
+3. **Update Progress with Comments & Artifacts:** As you work on an issue or change, record meaningful progress via comments (`comment add`, `comment edit`, `comment append`) and attach logs, screenshots, or files (`--attach`, `--image`, `attachment add`) as needed to maintain issue state.
+4. **Respect Space Constraints & Exercise Discretion:** Do **not** overdo comments or attachments. Exercise discretion on when to add a new comment vs. edit/append an existing comment vs. skip commenting, when to upload attachments, and which issue type best fits the work.
+5. **Maintain `[SYNC-POINT]` Handoff Comments:** Add or update `[SYNC-POINT]` comments (`comment sync`, `comment add --sync-point`, or `comment edit --sync-point`) capturing current state and exact next steps so another agent can automatically read issues (`context` / `show`) and resume seamlessly at the exact stopping point.
+6. **Do NOT Modify iTrack Source Code At All:** Never change, edit, patch, or touch any source code, entrypoints (`itrack.py`, `itrack-server.py`), or packaged `itrack_core` files of this iTrack system at all—treat iTrack strictly as an immutable tool and interact with it only via `itrack.py` CLI commands.
 
 ---
 
@@ -140,6 +151,6 @@ To regenerate the compiled `.egg` release archive from the source repository:
 
 ```bash
 python3 scripts/build_release.py
-# Outputs dist/itrack-v1.0.0.zip with itrack_core compiled to sourceless .pyc inside itrack_core-1.0.0-py3.12.egg
+# Outputs dist/itrack-v1.1.0.zip with itrack_core compiled to sourceless .pyc inside itrack_core-1.1.0-py3.12.egg
 # Pass --publish --repo ddastoor/itrack to upload to GitHub Releases.
 ```

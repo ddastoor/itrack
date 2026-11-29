@@ -23,12 +23,16 @@ from itrack_core.exporter import export_issues, import_issues_json
 from itrack_core.models import (
     FEATURES_CATALOG,
     ITrackError,
+    SYNC_POINT_MARKER,
     ServerError,
+    VALID_ISSUE_TYPES,
+    VALID_STATUSES,
     VERSION,
     ValidationError,
     normalize_label_list,
     parse_issue_number,
     parse_positive_int,
+    validate_enum,
 )
 from itrack_core.richtext import render_rich_html_for_cli
 from itrack_core.server_ctl import (
@@ -77,12 +81,13 @@ def _build_global_parent() -> _ITrackArgumentParser:
     return parent
 
 
-def _add_list_filter_args(parser: argparse.ArgumentParser) -> None:
+def _add_list_filter_args(parser: argparse.ArgumentParser, *, include_type: bool = True) -> None:
     parser.add_argument("--page", type=int, default=1, help="Page number (default: 1).")
     parser.add_argument("--per-page", "--page-size", dest="per_page", type=int, default=10, help="Items per page (default: 10).")
     parser.add_argument("--status", action="append", default=None, help="Filter by status (repeatable or comma-separated).")
     parser.add_argument("--priority", action="append", default=None, help="Filter by priority (repeatable or comma-separated).")
-    parser.add_argument("--type", dest="issue_type", action="append", default=None, help="Filter by issue type.")
+    if include_type:
+        parser.add_argument("--type", dest="issue_type", action="append", default=None, help="Filter by issue type.")
     parser.add_argument("--label", dest="labels", action="append", default=None, help="Filter by label(s).")
     parser.add_argument("--assignee", default=None, help="Filter by assignee.")
     parser.add_argument("--reporter", default=None, help="Filter by reporter.")
@@ -95,6 +100,61 @@ def _add_list_filter_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--sort-order", default="asc", help="Sort order (asc|desc).")
     parser.add_argument("--include-archived", action="store_true", help="Include archived issues.")
     parser.add_argument("--archived-only", action="store_true", help="Show archived issues only.")
+
+
+def _add_issue_create_args(parser: argparse.ArgumentParser, *, include_type: bool = True) -> None:
+    parser.add_argument("--summary", default=None, help="Mandatory single-line summary.")
+    parser.add_argument("--description", default=None, help="Mandatory rich-text description (HTML or Markdown).")
+    parser.add_argument("--description-file", default=None, help="Read description from file path.")
+    parser.add_argument("--description-stdin", action="store_true", help="Read description from stdin.")
+    parser.add_argument("--status", default="open", help="Initial status (default: open).")
+    parser.add_argument("--priority", default="medium", help="Priority (default: medium).")
+    if include_type:
+        parser.add_argument(
+            "--type",
+            dest="issue_type",
+            default="task",
+            help="Issue type (bug|feature|task|improvement|todo, default: task).",
+        )
+    parser.add_argument("--label", dest="label_list", action="append", default=None, help="Add label (repeatable).")
+    parser.add_argument("--labels", dest="labels_csv", default=None, help="Comma-separated labels.")
+    parser.add_argument("--assignee", default=None, help="Assignee username.")
+    parser.add_argument("--reporter", default=None, help="Reporter username.")
+    parser.add_argument("--milestone", default=None, help="Milestone name.")
+    parser.add_argument("--due-date", default=None, help="Due date (YYYY-MM-DD).")
+    parser.add_argument("--link", action="append", default=None, help="Initial link <REL_TYPE>:<TARGET_NUM>.")
+    parser.add_argument("--image", action="append", default=None, help="Upload & embed local image file.")
+    parser.add_argument("--image-alt", action="append", default=None, help="Alt text for embedded image.")
+    parser.add_argument("--image-url", action="append", default=None, help="Embed image by URL or data URI.")
+    parser.add_argument("--attach", action="append", default=None, help="Attach a local file to the issue (repeatable).")
+
+
+def _add_comment_body_and_media_args(
+    parser: argparse.ArgumentParser,
+    *,
+    include_remove_attachment: bool = False,
+) -> None:
+    parser.add_argument("--body", default=None, help="Comment body (HTML or Markdown).")
+    parser.add_argument("--body-file", default=None, help="Read comment body from file.")
+    parser.add_argument("--stdin", action="store_true", help="Read comment body from stdin.")
+    parser.add_argument("--author", default=None, help="Comment author/actor identity.")
+    parser.add_argument("--image", action="append", default=None, help="Upload & embed local image file.")
+    parser.add_argument("--image-alt", action="append", default=None, help="Alt text for embedded image.")
+    parser.add_argument("--image-url", action="append", default=None, help="Embed image by URL or data URI.")
+    parser.add_argument("--attach", action="append", default=None, help="Attach a local file to the comment (repeatable).")
+    if include_remove_attachment:
+        parser.add_argument(
+            "--remove-attachment",
+            action="append",
+            default=None,
+            help="Remove attachment ID from the comment (repeatable).",
+        )
+
+
+def _validate_optional_status(raw_status: str | None) -> str | None:
+    if raw_status is None:
+        return None
+    return validate_enum(raw_status, VALID_STATUSES, "status")
 
 
 def _add_server_start_args(parser: argparse.ArgumentParser) -> None:
@@ -116,24 +176,7 @@ def _register_issue_subcommands(
 ) -> None:
     # create
     p_create = subparsers.add_parser("create", parents=[global_parent], help="Create a new auto-numbered issue.")
-    p_create.add_argument("--summary", default=None, help="Mandatory single-line summary.")
-    p_create.add_argument("--description", default=None, help="Mandatory rich-text description (HTML or Markdown).")
-    p_create.add_argument("--description-file", default=None, help="Read description from file path.")
-    p_create.add_argument("--description-stdin", action="store_true", help="Read description from stdin.")
-    p_create.add_argument("--status", default="open", help="Initial status (default: open).")
-    p_create.add_argument("--priority", default="medium", help="Priority (default: medium).")
-    p_create.add_argument("--type", dest="issue_type", default="task", help="Issue type (default: task).")
-    p_create.add_argument("--label", dest="label_list", action="append", default=None, help="Add label (repeatable).")
-    p_create.add_argument("--labels", dest="labels_csv", default=None, help="Comma-separated labels.")
-    p_create.add_argument("--assignee", default=None, help="Assignee username.")
-    p_create.add_argument("--reporter", default=None, help="Reporter username.")
-    p_create.add_argument("--milestone", default=None, help="Milestone name.")
-    p_create.add_argument("--due-date", default=None, help="Due date (YYYY-MM-DD).")
-    p_create.add_argument("--link", action="append", default=None, help="Initial link <REL_TYPE>:<TARGET_NUM>.")
-    p_create.add_argument("--image", action="append", default=None, help="Upload & embed local image file.")
-    p_create.add_argument("--image-alt", action="append", default=None, help="Alt text for embedded image.")
-    p_create.add_argument("--image-url", action="append", default=None, help="Embed image by URL or data URI.")
-    p_create.add_argument("--attach", action="append", default=None, help="Attach a local file to the issue (repeatable).")
+    _add_issue_create_args(p_create, include_type=True)
     p_create.set_defaults(_handler="create")
 
     # list
@@ -142,11 +185,31 @@ def _register_issue_subcommands(
     p_list.add_argument("--search", default=None, help="Full-text search query.")
     p_list.set_defaults(_handler="list")
 
+    # find
+    p_find = subparsers.add_parser(
+        "find",
+        parents=[global_parent],
+        help="Find issues by optional search query and/or structured filters.",
+    )
+    p_find.add_argument("query", nargs="?", default=None, help="Optional full-text search query.")
+    _add_list_filter_args(p_find)
+    p_find.add_argument("--search", default=None, help="Optional full-text search query.")
+    p_find.set_defaults(_handler="find")
+
     # show / view
     for cmd_name in ("show", "view"):
         p_show = subparsers.add_parser(cmd_name, parents=[global_parent], help="Show full issue details.")
         p_show.add_argument("issue_number", help="Issue number (e.g. 1 or #1).")
         p_show.set_defaults(_handler="show")
+
+    # context
+    p_context = subparsers.add_parser(
+        "context",
+        parents=[global_parent],
+        help="Show full issue context including [SYNC-POINT] handoff comments.",
+    )
+    p_context.add_argument("issue_number", help="Issue number (e.g. 1 or #1).")
+    p_context.set_defaults(_handler="context")
 
     # edit
     p_edit = subparsers.add_parser("edit", parents=[global_parent], help="Edit an existing issue.")
@@ -182,6 +245,15 @@ def _register_issue_subcommands(
     p_status.add_argument("issue_number", help="Issue number.")
     p_status.add_argument("status_value", help="Target status (open|in_progress|blocked|resolved|closed).")
     p_status.set_defaults(_handler="status")
+
+    # type
+    p_type = subparsers.add_parser("type", parents=[global_parent], help="Change issue type.")
+    p_type.add_argument("issue_number", help="Issue number.")
+    p_type.add_argument(
+        "issue_type",
+        help=f"Target issue type ({'|'.join(VALID_ISSUE_TYPES)}).",
+    )
+    p_type.set_defaults(_handler="type")
 
     # close / reopen / archive / restore
     p_close = subparsers.add_parser("close", parents=[global_parent], help="Close an issue.")
@@ -250,6 +322,19 @@ def build_parser() -> _ITrackArgumentParser:
     _register_issue_subcommands(issue_sub, global_parent)
     p_issue_grp.set_defaults(_handler="issue_help")
 
+    # Convenience group: itrack.py todo <add|list>
+    p_todo = subparsers.add_parser("todo", parents=[global_parent], help="Quick commands for 'todo' issues.")
+    todo_sub = p_todo.add_subparsers(dest="todo_action", metavar="<add|list>")
+    p_todo_add = todo_sub.add_parser("add", parents=[global_parent], help="Create a new 'todo' issue.")
+    _add_issue_create_args(p_todo_add, include_type=False)
+    p_todo_add.set_defaults(issue_type="todo", _handler="create")
+
+    p_todo_list = todo_sub.add_parser("list", parents=[global_parent], help="List 'todo' issues.")
+    _add_list_filter_args(p_todo_list, include_type=False)
+    p_todo_list.add_argument("--search", default=None, help="Full-text search query.")
+    p_todo_list.set_defaults(issue_type=["todo"], _handler="list")
+    p_todo.set_defaults(_handler="todo_help")
+
     # search
     p_search = subparsers.add_parser("search", parents=[global_parent], help="Full-text search issues with pagination.")
     p_search.add_argument("query", help="Search query string.")
@@ -307,6 +392,12 @@ def build_parser() -> _ITrackArgumentParser:
     p_bulk_upd.add_argument("issue_numbers", nargs="+", help="Issue numbers.")
     p_bulk_upd.add_argument("--status", default=None, help="Target status.")
     p_bulk_upd.add_argument("--priority", default=None, help="Target priority.")
+    p_bulk_upd.add_argument(
+        "--type",
+        dest="issue_type",
+        default=None,
+        help="Target issue type (bug|feature|task|improvement|todo).",
+    )
     p_bulk_upd.add_argument("--assignee", default=None, help="Target assignee.")
     p_bulk_upd.add_argument("--unassign", action="store_true", help="Clear assignee.")
     p_bulk_upd.add_argument("--add-label", action="append", default=None, help="Add label(s).")
@@ -323,18 +414,13 @@ def build_parser() -> _ITrackArgumentParser:
 
     # comment
     p_comment = subparsers.add_parser("comment", parents=[global_parent], help="Manage rich-text comments.")
-    cmt_sub = p_comment.add_subparsers(dest="comment_action", metavar="<add|list|show|edit|delete>")
+    cmt_sub = p_comment.add_subparsers(dest="comment_action", metavar="<add|list|show|edit|append|sync|delete>")
 
     p_cmt_add = cmt_sub.add_parser("add", parents=[global_parent], help="Add a rich-text comment.")
     p_cmt_add.add_argument("issue_number", help="Issue number.")
-    p_cmt_add.add_argument("--body", default=None, help="Comment body (HTML or Markdown).")
-    p_cmt_add.add_argument("--body-file", default=None, help="Read comment body from file.")
-    p_cmt_add.add_argument("--stdin", action="store_true", help="Read comment body from stdin.")
-    p_cmt_add.add_argument("--author", default=None, help="Comment author.")
-    p_cmt_add.add_argument("--image", action="append", default=None, help="Upload & embed local image file.")
-    p_cmt_add.add_argument("--image-alt", action="append", default=None, help="Alt text for embedded image.")
-    p_cmt_add.add_argument("--image-url", action="append", default=None, help="Embed image by URL or data URI.")
-    p_cmt_add.add_argument("--attach", action="append", default=None, help="Attach a local file to the comment (repeatable).")
+    _add_comment_body_and_media_args(p_cmt_add, include_remove_attachment=False)
+    p_cmt_add.add_argument("--sync-point", action="store_true", help="Prefix comment with [SYNC-POINT] handoff marker.")
+    p_cmt_add.add_argument("--status", default=None, help="Optionally transition issue status after posting.")
     p_cmt_add.set_defaults(_handler="comment_add")
 
     p_cmt_list = cmt_sub.add_parser("list", parents=[global_parent], help="List comments on an issue.")
@@ -349,16 +435,27 @@ def build_parser() -> _ITrackArgumentParser:
     p_cmt_edit = cmt_sub.add_parser("edit", parents=[global_parent], help="Edit an existing rich-text comment.")
     p_cmt_edit.add_argument("issue_number", help="Issue number.")
     p_cmt_edit.add_argument("comment_id", help="Comment ID.")
-    p_cmt_edit.add_argument("--body", default=None, help="Updated comment body (HTML or Markdown).")
-    p_cmt_edit.add_argument("--body-file", default=None, help="Read updated body from file.")
-    p_cmt_edit.add_argument("--stdin", action="store_true", help="Read updated body from stdin.")
-    p_cmt_edit.add_argument("--author", default=None, help="Editor/actor identity.")
-    p_cmt_edit.add_argument("--image", action="append", default=None, help="Upload & embed local image file.")
-    p_cmt_edit.add_argument("--image-alt", action="append", default=None, help="Alt text for embedded image.")
-    p_cmt_edit.add_argument("--image-url", action="append", default=None, help="Embed image by URL or data URI.")
-    p_cmt_edit.add_argument("--attach", action="append", default=None, help="Attach a local file to the comment (repeatable).")
-    p_cmt_edit.add_argument("--remove-attachment", action="append", default=None, help="Remove attachment ID from the comment (repeatable).")
+    _add_comment_body_and_media_args(p_cmt_edit, include_remove_attachment=True)
+    p_cmt_edit.add_argument("--append", action="store_true", help="Append content onto the existing comment instead of replacing it.")
+    p_cmt_edit.add_argument("--sync-point", action="store_true", help="Ensure [SYNC-POINT] handoff marker is present.")
+    p_cmt_edit.add_argument("--status", default=None, help="Optionally transition issue status after editing.")
     p_cmt_edit.set_defaults(_handler="comment_edit")
+
+    p_cmt_append = cmt_sub.add_parser("append", parents=[global_parent], help="Append rich-text or attachments onto an existing comment.")
+    p_cmt_append.add_argument("issue_number", help="Issue number.")
+    p_cmt_append.add_argument("comment_id", help="Comment ID.")
+    _add_comment_body_and_media_args(p_cmt_append, include_remove_attachment=False)
+    p_cmt_append.add_argument("--sync-point", action="store_true", help="Ensure [SYNC-POINT] handoff marker is present.")
+    p_cmt_append.add_argument("--status", default=None, help="Optionally transition issue status after appending.")
+    p_cmt_append.set_defaults(_handler="comment_append")
+
+    p_cmt_sync = cmt_sub.add_parser("sync", parents=[global_parent], help="Add or update a [SYNC-POINT] handoff comment.")
+    p_cmt_sync.add_argument("issue_number", help="Issue number.")
+    p_cmt_sync.add_argument("--comment-id", default=None, help="Target comment ID to update as a [SYNC-POINT].")
+    p_cmt_sync.add_argument("--replace-latest", action="store_true", help="Update the latest [SYNC-POINT] comment if one exists.")
+    p_cmt_sync.add_argument("--status", default=None, help="Optionally transition issue status after syncing.")
+    _add_comment_body_and_media_args(p_cmt_sync, include_remove_attachment=True)
+    p_cmt_sync.set_defaults(_handler="comment_sync")
 
     p_cmt_del = cmt_sub.add_parser("delete", parents=[global_parent], help="Delete a comment (requires --yes).")
     p_cmt_del.add_argument("issue_number", help="Issue number.")
@@ -650,6 +747,57 @@ def _print_issue_detail_human(issue: dict[str, Any]) -> None:
     sys.stdout.write("\n".join(lines) + "\n")
 
 
+def _print_issue_context_human(ctx: dict[str, Any]) -> None:
+    issue = ctx["issue"]
+    _print_issue_detail_human(issue)
+    sys.stdout.write(
+        f"\nSync Points: {ctx['sync_point_count']} | Comments: {ctx['comment_count']} | "
+        f"Attachments: {ctx['attachment_count']} | Relationships: {ctx['relationship_count']}\n"
+    )
+    latest = ctx.get("latest_sync_point")
+    if latest:
+        sys.stdout.write(
+            f"Latest [SYNC-POINT] (Comment #{latest['id']} by {latest['author']} at {latest['updated_at']}):\n"
+        )
+        for line in render_rich_html_for_cli(latest.get("body", "")).splitlines() or [""]:
+            sys.stdout.write(f"  {line}\n")
+    else:
+        sys.stdout.write("Latest [SYNC-POINT]: (none)\n")
+
+
+def _finalize_comment_attachments_and_status(
+    store: IssueStore,
+    issue_number: int | str,
+    cmt: dict[str, Any],
+    *,
+    rem_att_ids: Sequence[int],
+    preloaded_atts: Sequence[tuple[Path, bytes]],
+    eff_actor: str,
+    target_status: str | None,
+) -> dict[str, Any]:
+    for att_id in rem_att_ids:
+        store.remove_attachment(
+            issue_number,
+            att_id,
+            comment_id=cmt["id"],
+            actor=eff_actor,
+        )
+    if preloaded_atts:
+        _attach_files_to_issue(
+            store,
+            cmt["issue_number"],
+            None,
+            comment_id=cmt["id"],
+            actor=eff_actor,
+            preloaded=preloaded_atts,
+        )
+    if rem_att_ids or preloaded_atts:
+        cmt = store.get_comment(issue_number, cmt["id"])
+    if target_status is not None:
+        store.update_issue(issue_number, status=target_status, actor=eff_actor)
+    return cmt
+
+
 def _print_paginated_list_human(res: dict[str, Any]) -> None:
     items = res["items"]
     sys.stdout.write(
@@ -875,7 +1023,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     sys.stdout.write(f"  UI:  {feat['ui_location']}\n")
             return 0
 
-        if handler in ("issue_help", "link_help", "label_help", "bulk_help", "comment_help", "attachment_help", "server_help"):
+        if handler in ("issue_help", "todo_help", "link_help", "label_help", "bulk_help", "comment_help", "attachment_help", "server_help"):
             raise ValidationError("Incomplete subcommand. Run with --help to see available subcommands.")
 
         if handler == "ui":
@@ -995,8 +1143,15 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     _print_issue_detail_human(issue)
                 return 0
 
-            if handler in ("list", "search"):
-                search_q = args.query if handler == "search" else args.search
+            if handler in ("list", "search", "find"):
+                if handler == "find":
+                    if args.query is not None and args.search is not None:
+                        raise ValidationError("Provide either positional <QUERY> or --search, not both.")
+                    search_q = args.query if args.query is not None else args.search
+                elif handler == "search":
+                    search_q = args.query
+                else:
+                    search_q = args.search
                 res = store.list_issues(
                     page=args.page,
                     per_page=args.per_page,
@@ -1029,6 +1184,14 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     _print_json(issue)
                 else:
                     _print_issue_detail_human(issue)
+                return 0
+
+            if handler == "context":
+                ctx = store.get_issue_context(args.issue_number)
+                if json_mode:
+                    _print_json(ctx)
+                else:
+                    _print_issue_context_human(ctx)
                 return 0
 
             if handler == "edit":
@@ -1117,6 +1280,14 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
 
             if handler == "status":
                 issue = store.update_issue(args.issue_number, status=args.status_value, actor=actor)
+                if json_mode:
+                    _print_json(issue)
+                else:
+                    _print_issue_detail_human(issue)
+                return 0
+
+            if handler == "type":
+                issue = store.update_issue(args.issue_number, issue_type=args.issue_type, actor=actor)
                 if json_mode:
                     _print_json(issue)
                 else:
@@ -1264,6 +1435,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     args.issue_numbers,
                     status=args.status,
                     priority=args.priority,
+                    issue_type=args.issue_type,
                     assignee=assignee_arg,
                     add_labels=args.add_label,
                     remove_labels=args.remove_label,
@@ -1291,6 +1463,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 return 0
 
             if handler == "comment_add":
+                target_status = _validate_optional_status(args.status)
                 raw_body = _read_text_source(args.body, args.body_file, args.stdin, "comment body")
                 preloaded_atts = _validate_readable_files(args.attach, label="Attachment")
                 store.get_issue(args.issue_number)
@@ -1299,22 +1472,30 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     store, args.image, args.image_url, args.image_alt, uploaded_asset_ids=uploaded_assets
                 )
                 full_body = _combine_rich_text_and_images(raw_body, imgs_html)
+                eff_actor = args.author or actor
                 try:
-                    cmt = store.add_comment(
-                        args.issue_number,
-                        full_body,  # type: ignore[arg-type]
-                        author=args.author or actor,
-                    )
-                    if preloaded_atts:
-                        _attach_files_to_issue(
-                            store,
-                            cmt["issue_number"],
-                            None,
-                            comment_id=cmt["id"],
-                            actor=args.author or actor,
-                            preloaded=preloaded_atts,
+                    if args.sync_point:
+                        cmt = store.sync_comment(
+                            args.issue_number,
+                            full_body,  # type: ignore[arg-type]
+                            replace_latest=False,
+                            author=eff_actor,
                         )
-                        cmt = store.get_comment(args.issue_number, cmt["id"])
+                    else:
+                        cmt = store.add_comment(
+                            args.issue_number,
+                            full_body,  # type: ignore[arg-type]
+                            author=eff_actor,
+                        )
+                    cmt = _finalize_comment_attachments_and_status(
+                        store,
+                        args.issue_number,
+                        cmt,
+                        rem_att_ids=[],
+                        preloaded_atts=preloaded_atts,
+                        eff_actor=eff_actor,
+                        target_status=target_status,
+                    )
                 except Exception:
                     store.delete_orphan_assets(uploaded_assets)
                     raise
@@ -1359,10 +1540,23 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         sys.stdout.write(f"  [Attachment #{catt['id']}] {catt['filename']}\n")
                 return 0
 
-            if handler == "comment_edit":
+            if handler in ("comment_edit", "comment_append"):
+                target_status = _validate_optional_status(args.status)
+                is_append = handler == "comment_append" or bool(getattr(args, "append", False))
                 raw_body = _read_text_source(args.body, args.body_file, args.stdin, "comment body")
                 preloaded_atts = _validate_readable_files(args.attach, label="Attachment")
-                rem_att_ids = [parse_positive_int(x, "attachment_id") for x in (args.remove_attachment or [])]
+                rem_att_ids = [
+                    parse_positive_int(x, "attachment_id")
+                    for x in (getattr(args, "remove_attachment", None) or [])
+                ]
+                if (
+                    handler == "comment_append"
+                    and raw_body is None
+                    and not args.image
+                    and not args.image_url
+                    and not preloaded_atts
+                ):
+                    raise ValidationError("Provide comment body, image, or attachment to append.")
                 existing_cmt = store.get_comment(args.issue_number, args.comment_id)
                 uploaded_assets = []
                 imgs_html = _build_embedded_images_html(
@@ -1370,42 +1564,74 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 )
                 eff_actor = args.author or actor
                 try:
-                    if raw_body is None and not imgs_html and (preloaded_atts or rem_att_ids):
-                        cmt = store.update_comment(
-                            args.issue_number,
-                            args.comment_id,
-                            existing_cmt["body"],
-                            actor=eff_actor,
-                        )
-                    else:
-                        if imgs_html and raw_body is None:
-                            body_arg: str | None = f"{existing_cmt['body']}\n\n{imgs_html}"
+                    if is_append:
+                        if raw_body is not None or imgs_html:
+                            append_body = _combine_rich_text_and_images(raw_body, imgs_html)
+                            cmt = store.append_comment(
+                                args.issue_number,
+                                args.comment_id,
+                                append_body,  # type: ignore[arg-type]
+                                actor=eff_actor,
+                                as_sync_point=bool(args.sync_point),
+                            )
+                        elif args.sync_point and SYNC_POINT_MARKER.lower() not in (existing_cmt.get("body_text") or "").lower():
+                            cmt = store.sync_comment(
+                                args.issue_number,
+                                existing_cmt["body"],
+                                comment_id=existing_cmt["id"],
+                                author=eff_actor,
+                            )
                         else:
-                            body_arg = _combine_rich_text_and_images(raw_body, imgs_html)
-                        cmt = store.update_comment(
-                            args.issue_number,
-                            args.comment_id,
-                            body_arg,  # type: ignore[arg-type]
-                            actor=eff_actor,
-                        )
-                    for att_id in rem_att_ids:
-                        store.remove_attachment(
-                            args.issue_number,
-                            att_id,
-                            comment_id=existing_cmt["id"],
-                            actor=eff_actor,
-                        )
-                    if preloaded_atts:
-                        _attach_files_to_issue(
-                            store,
-                            cmt["issue_number"],
-                            None,
-                            comment_id=existing_cmt["id"],
-                            actor=eff_actor,
-                            preloaded=preloaded_atts,
-                        )
-                    if rem_att_ids or preloaded_atts:
-                        cmt = store.get_comment(args.issue_number, existing_cmt["id"])
+                            cmt = store.update_comment(
+                                args.issue_number,
+                                args.comment_id,
+                                existing_cmt["body"],
+                                actor=eff_actor,
+                            )
+                    else:
+                        if raw_body is None and not imgs_html and (preloaded_atts or rem_att_ids or args.sync_point):
+                            if args.sync_point:
+                                cmt = store.sync_comment(
+                                    args.issue_number,
+                                    existing_cmt["body"],
+                                    comment_id=existing_cmt["id"],
+                                    author=eff_actor,
+                                )
+                            else:
+                                cmt = store.update_comment(
+                                    args.issue_number,
+                                    args.comment_id,
+                                    existing_cmt["body"],
+                                    actor=eff_actor,
+                                )
+                        else:
+                            if imgs_html and raw_body is None:
+                                body_arg: str | None = f"{existing_cmt['body']}\n\n{imgs_html}"
+                            else:
+                                body_arg = _combine_rich_text_and_images(raw_body, imgs_html)
+                            if args.sync_point:
+                                cmt = store.sync_comment(
+                                    args.issue_number,
+                                    body_arg,  # type: ignore[arg-type]
+                                    comment_id=existing_cmt["id"],
+                                    author=eff_actor,
+                                )
+                            else:
+                                cmt = store.update_comment(
+                                    args.issue_number,
+                                    args.comment_id,
+                                    body_arg,  # type: ignore[arg-type]
+                                    actor=eff_actor,
+                                )
+                    cmt = _finalize_comment_attachments_and_status(
+                        store,
+                        args.issue_number,
+                        cmt,
+                        rem_att_ids=rem_att_ids,
+                        preloaded_atts=preloaded_atts,
+                        eff_actor=eff_actor,
+                        target_status=target_status,
+                    )
                 except Exception:
                     store.delete_orphan_assets(uploaded_assets)
                     raise
@@ -1414,6 +1640,64 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 else:
                     sys.stdout.write(
                         f"Comment #{cmt['id']} on #{cmt['issue_number']} updated ({cmt['updated_at']}):\n"
+                        f"{render_rich_html_for_cli(cmt['body'])}\n"
+                    )
+                    for catt in cmt.get("attachments", []):
+                        sys.stdout.write(f"  [Attachment #{catt['id']}] {catt['filename']}\n")
+                return 0
+
+            if handler == "comment_sync":
+                if args.comment_id is not None and args.replace_latest:
+                    raise ValidationError("Cannot combine --comment-id and --replace-latest.")
+                target_status = _validate_optional_status(args.status)
+                raw_body = _read_text_source(args.body, args.body_file, args.stdin, "comment body")
+                preloaded_atts = _validate_readable_files(args.attach, label="Attachment")
+                rem_att_ids = [
+                    parse_positive_int(x, "attachment_id")
+                    for x in (args.remove_attachment or [])
+                ]
+                existing_cmt: dict[str, Any] | None = None
+                if args.comment_id is not None:
+                    existing_cmt = store.get_comment(args.issue_number, args.comment_id)
+                else:
+                    store.get_issue(args.issue_number)
+                uploaded_assets = []
+                imgs_html = _build_embedded_images_html(
+                    store, args.image, args.image_url, args.image_alt, uploaded_asset_ids=uploaded_assets
+                )
+                eff_actor = args.author or actor
+                try:
+                    if existing_cmt is not None and raw_body is None and not imgs_html:
+                        sync_body: str | None = existing_cmt["body"]
+                    elif existing_cmt is not None and raw_body is None and imgs_html:
+                        sync_body = f"{existing_cmt['body']}\n\n{imgs_html}"
+                    else:
+                        sync_body = _combine_rich_text_and_images(raw_body, imgs_html)
+                    cmt = store.sync_comment(
+                        args.issue_number,
+                        sync_body,  # type: ignore[arg-type]
+                        comment_id=args.comment_id,
+                        replace_latest=bool(args.replace_latest),
+                        author=eff_actor,
+                    )
+                    cmt = _finalize_comment_attachments_and_status(
+                        store,
+                        args.issue_number,
+                        cmt,
+                        rem_att_ids=rem_att_ids,
+                        preloaded_atts=preloaded_atts,
+                        eff_actor=eff_actor,
+                        target_status=target_status,
+                    )
+                except Exception:
+                    store.delete_orphan_assets(uploaded_assets)
+                    raise
+                if json_mode:
+                    _print_json(cmt)
+                else:
+                    action_word = "updated" if cmt.get("is_edited") else "added"
+                    sys.stdout.write(
+                        f"Sync-point comment #{cmt['id']} {action_word} on #{cmt['issue_number']}:\n"
                         f"{render_rich_html_for_cli(cmt['body'])}\n"
                     )
                     for catt in cmt.get("attachments", []):

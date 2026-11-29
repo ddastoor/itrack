@@ -52,7 +52,7 @@ async def _read_json_dict(request: Request, *, allow_empty: bool = False) -> dic
 def create_app(data_dir: str | Path | None = None) -> FastAPI:
     """Create and configure FastAPI app backed by IssueStore(data_dir)."""
     store = IssueStore(data_dir)
-    app = FastAPI(title="iTrack Issue Tracker", version="1.0.0")
+    app = FastAPI(title="iTrack Issue Tracker", version=VERSION)
     app.state.store = store
 
     @app.exception_handler(ITrackError)
@@ -193,10 +193,14 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
                 assignee_arg = None
             elif "assignee" in payload:
                 assignee_arg = payload.get("assignee")
+            issue_type_val = payload.get("issue_type")
+            if issue_type_val is None and "type" in payload:
+                issue_type_val = payload.get("type")
             return store.bulk_update(
                 issue_numbers,
                 status=payload.get("status"),
                 priority=payload.get("priority"),
+                issue_type=issue_type_val,
                 assignee=assignee_arg,
                 add_labels=payload.get("add_labels"),
                 remove_labels=payload.get("remove_labels"),
@@ -208,6 +212,10 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
     @app.get("/api/issues/{number}")
     async def get_issue_endpoint(number: str) -> dict[str, Any]:
         return store.get_issue(number)
+
+    @app.get("/api/issues/{number}/context")
+    async def get_issue_context_endpoint(number: str) -> dict[str, Any]:
+        return store.get_issue_context(number)
 
     @app.patch("/api/issues/{number}")
     async def update_issue_endpoint(number: str, request: Request) -> dict[str, Any]:
@@ -315,6 +323,18 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         payload = await _read_json_dict(request)
         return store.add_comment(number, payload.get("body"), author=payload.get("author"))
 
+    @app.post("/api/issues/{number}/comments/sync")
+    async def sync_comment_endpoint(number: str, request: Request) -> JSONResponse:
+        payload = await _read_json_dict(request)
+        cmt = store.sync_comment(
+            number,
+            payload.get("body"),
+            comment_id=payload.get("comment_id"),
+            replace_latest=bool(payload.get("replace_latest", False)),
+            author=payload.get("author") or payload.get("actor"),
+        )
+        return JSONResponse(content=cmt, status_code=200 if cmt["is_edited"] else 201)
+
     @app.get("/api/issues/{number}/comments/{comment_id}")
     async def get_comment_endpoint(number: str, comment_id: str) -> dict[str, Any]:
         return store.get_comment(number, comment_id)
@@ -327,6 +347,17 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             comment_id,
             payload.get("body"),
             actor=payload.get("actor"),
+        )
+
+    @app.post("/api/issues/{number}/comments/{comment_id}/append")
+    async def append_comment_endpoint(number: str, comment_id: str, request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request)
+        return store.append_comment(
+            number,
+            comment_id,
+            payload.get("body"),
+            actor=payload.get("actor"),
+            as_sync_point=bool(payload.get("as_sync_point", False)),
         )
 
     @app.delete("/api/issues/{number}/comments/{comment_id}")
