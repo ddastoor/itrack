@@ -1,0 +1,133 @@
+# iTrack v1.0.0 — Installation & Agent Bootstrap Instructions
+
+This bundle (`itrack-v1.0.0.zip`) provides a self-contained, local-first issue tracker (**iTrack**) with 100% feature parity between its headless CLI (`itrack.py`) and optional Web UI (`itrack-server.py`).
+
+If you are an **AI agent** setting up iTrack in another project, follow Steps 1–5 below in order. You do **not** need external databases, cloud APIs, or pre-existing documentation—iTrack teaches you its full command set via `itrack.py --self-learn`.
+
+---
+
+## Bundle Contents (`itrack/`)
+
+| Path | Purpose |
+| :--- | :--- |
+| `itrack/INSTALLATION-INSTRUCTIONS.md` | This agent & human bootstrap guide |
+| `itrack/itrack.py` | CLI entrypoint (zero-dependency stdlib self-discovery & headless CLI) |
+| `itrack/itrack-server.py` | Local Web UI & REST API HTTP server entrypoint |
+| `itrack/itrack-requirements.txt` | Optional runtime packages for Web UI / HTTP server mode |
+| `itrack/itrack_core/` | Shared storage, rich-text, export/import, CLI, API, server-control, and UI package |
+
+---
+
+## Prerequisites
+
+- **Python `3.10+`** (with standard-library `sqlite3` / FTS5 enabled).
+- Zero external databases, cloud credentials, or network access required.
+
+---
+
+## Agent & Human Bootstrap Procedure (5 Steps)
+
+### Step 1 — Unpack Into the Target Project
+Extract `itrack-v1.0.0.zip` in the target project's root directory (this creates `./itrack/`):
+
+```bash
+unzip itrack-v1.0.0.zip
+```
+
+*(Optional)* If you do not want generated issue data or the vendored `itrack/` folder tracked in the target project's Git repository, add `itrack-issues/` (and optionally `itrack/` and `.venv-itrack/`) to `.gitignore` or `.git/info/exclude`.
+
+---
+
+### Step 2 — Choose Python Environment (Headless CLI vs. Full Web UI)
+
+1. **Immediate Headless CLI Mode (Zero `pip install` Required):**
+   Self-discovery (`--help`, `--options`, `--self-learn`), workspace initialization (`--init`), and headless CLI issue operations run out-of-the-box on Python `3.10+` standard library alone. You can jump straight to **Step 3** using `python3 itrack/itrack.py`.
+
+2. **Full CLI + Web UI HTTP Server Mode (Recommended When Humans Need the Browser UI):**
+   Create a dedicated virtual environment (or reuse the target project's existing `.venv`) and install `itrack-requirements.txt` (`fastapi`, `uvicorn`, `pydantic`, `python-multipart`, `httpx`, `markdown-it-py`):
+
+   ```bash
+   python3 -m venv .venv-itrack
+   .venv-itrack/bin/pip install -r itrack/itrack-requirements.txt
+   ```
+
+   From this point onward, invoke `.venv-itrack/bin/python itrack/itrack.py ...` (or activate `.venv-itrack`).
+
+---
+
+### Step 3 — Run the Self-Discovery & Self-Learning Ladder (Mandatory)
+
+From the target project's root directory, walk the discovery ladder to learn all commands, JSON contracts, and rules:
+
+```bash
+# 1. Zero-argument check (prints next step, writes nothing to disk)
+python3 itrack/itrack.py
+# Output:
+#   Run:
+#       itrack.py --help
+
+# 2. Top-level help router
+python3 itrack/itrack.py --help
+# Output:
+#   Run
+#       - itrack.py --options      ;; if you are a human
+#       - itrack.py --self-learn   ;; if you are an agent.
+
+# 3A. AI Agents — read the complete autonomous operating prompt:
+python3 itrack/itrack.py --self-learn
+# (Or structured JSON for programmatic parsing:)
+python3 itrack/itrack.py --self-learn --json
+
+# 3B. Humans — view the exhaustive CLI reference manual:
+python3 itrack/itrack.py --options
+```
+
+---
+
+### Step 4 — Initialize & Verify the Project Issue Store (`--init`)
+
+Run `--init` from the target project's working directory to create and verify the backing store (defaults to `./itrack-issues`, or override via `--data-dir <PATH>` / `ITRACK_DATA_DIR=<PATH>`):
+
+```bash
+python3 itrack/itrack.py --init --json
+```
+
+Verify the JSON response reports `"ok": true`, `"initialized": true`, and `"verified": true`.
+
+- **Important:** `--init` is an **option flag** (`itrack.py --init`), **not** a positional subcommand (`itrack.py init` exits `1`).
+- **Ownership Provenance Guard:** `--init` writes `.itrack-marker.json` and SQLite `itrack_meta` ownership records. Re-running `--init` on an existing iTrack workspace is safe and idempotent (`"already_initialized": true`). If the target directory is already non-empty and was **not** created by iTrack, iTrack rejects it cleanly with `ConflictError` (`exit_code = 1`, `"error": "foreign_directory"`) without modifying files—pass a clean `--data-dir <PATH>` instead.
+
+---
+
+### Step 5 — Verify Readiness & Optional Background Web UI Server
+
+Verify headless issue listing works:
+
+```bash
+python3 itrack/itrack.py list --json
+```
+
+If Web UI dependencies were installed in Step 2, you can start, inspect, and stop the local Web UI server directly from `itrack.py`:
+
+```bash
+.venv-itrack/bin/python itrack/itrack.py server start --host 127.0.0.1 --port 8000 --json
+.venv-itrack/bin/python itrack/itrack.py server status --json
+.venv-itrack/bin/python itrack/itrack.py server stop --json
+```
+
+Use `--port 0` on `server start` to automatically bind an available ephemeral port and read the assigned `"url"` from the JSON output.
+
+---
+
+## Environment Variables & Agent Best Practices
+
+| Variable | Purpose | Default |
+| :--- | :--- | :--- |
+| `ITRACK_DATA_DIR` | Override backing workspace directory | `./itrack-issues` (in CWD) |
+| `ITRACK_USER` | Default actor/author identity in audit logs (`history`) | `anonymous` (or pass `--actor <NAME>`) |
+| `ITRACK_SERVER_SCRIPT` | Explicit path to `itrack-server.py` | `<dir of itrack.py>/itrack-server.py` |
+
+- **Always pass `--json`** in automated agent runs for deterministic structured output and error envelopes (`{"ok": false, "error": "...", "message": "...", "exit_code": 1|2}`).
+- **Exit codes:** `0` = success, `1` = validation / conflict / server error, `2` = resource not found.
+- **Non-interactive flags:** Pass `--yes` (`-y`) on `delete`, `comment delete`, `label delete`, and `bulk delete`. Pass `--description-file` / `--description-stdin` (`create`, `edit`) and `--body-file` / `--stdin` (`comment add`, `comment edit`) for multi-line rich text (Markdown or HTML).
+- **Subcommand help:** Run `python3 itrack/itrack.py <subcommand> --help` for exact flags on any individual command.
