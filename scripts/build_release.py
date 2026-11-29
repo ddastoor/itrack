@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""Automated release builder for iTrack: compiles itrack_core/*.py into a sourceless .egg
+inside dist/itrack-v<version>.zip, verifies the extracted bundle end-to-end, and optionally
+publishes/updates the GitHub Release via `gh`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import marshal
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import zipfile
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+FIXED_ZIP_DATE_TIME = (2026, 11, 29, 0, 0, 0)
+FIXED_PYC_MTIME = 1732838400  # 2024-11-29T00:00:00Z
+
+
+def read_version() -> str:
+    models_text = (REPO_ROOT / "itrack_core" / "models.py").read_text(encoding="utf-8")
+    match = re.search(r'^VERSION:\s*str\s*=\s*"([^"]+)"', models_text, flags=re.MULTILINE)
+    if not match:
+        raise RuntimeError("Could not locate VERSION in itrack_core/models.py")
+    return match.group(1)
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _write_zip_entry(zf: zipfile.ZipFile, arcname: str, data: bytes, mode: int = 0o644) -> None:
+    info = zipfile.ZipInfo(arcname, date_time=FIXED_ZIP_DATE_TIME)
+    info.create_system = 3  # Unix permissions
+    info.external_attr = (0o100000 | mode) << 16
+    zf.writestr(info, data)
+
+
+def build_compiled_egg(egg_path: Path, version: str) -> list[str]:
+    """Compile all itrack_core/*.py modules into sourceless .pyc entries inside an .egg archive."""
+    core_dir = REPO_ROOT / "itrack_core"
+    py_files = sorted(core_dir.glob("*.py"))
+    if not py_files:
+        raise RuntimeError(f"No Python files found in {core_dir}")
+
+    pyc_names: list[str] = []
+    sources_entries: list[str] = []
+
+    egg_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(egg_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for py_file in py_files:
+            src_bytes = py_file.read_bytes()
+            src_text = src_bytes.decode("utf-8")
+            rel_mod_path = f"itrack_core/{py_file.name}"
+            code_obj = compile(src_text, rel_mod_path, "exec", dont_inherit=True)
+            header = importlib.util.MAGIC_NUMBER + struct.pack(
+                "<III",
+                0,  # timestamp-based .pyc (portable & deterministic)
+                FIXED_PYC_MTIME,
+                len(src_bytes) & 0xFFFFFFFF,
+            )
+            pyc_bytes = header + marshal.dumps(code_obj)
+            pyc_arcname = f"itrack_core/{py_file.stem}.pyc"
+            _write_zip_entry(zf, pyc_arcname, pyc_bytes, mode=0o644)
+            pyc_names.append(pyc_arcname)
+            sources_entries.append(pyc_arcname)
+
+        pkg_info = (
+            "Metadata-Version: 2.1\n"
+            "Name: itrack-core\n"
+            f"Version: {version}\n"
+            "Summary: Compiled core package for the iTrack CLI and Web UI issue tracker\n"
+            f"Requires-Python: >={sys.version_info.major}.{sys.version_info.minor}\n"
+        ).encode("utf-8")
+        _write_zip_entry(zf, "EGG-INFO/PKG-INFO", pkg_info, mode=0o644)
+        _write_zip_entry(zf, "EGG-INFO/top_level.txt", b"itrack_core\n", mode=0o644)
+        _write_zip_entry(zf, "EGG-INFO/zip-safe", b"\n", mode=0o644)
+        _write_zip_entry(
+            zf,
+            "EGG-INFO/SOURCES.txt",
+            ("\n".join([*sources_entries, "EGG-INFO/PKG-INFO", "EGG-INFO/top_level.txt", "EGG-INFO/zip-safe"]) + "\n").encode("utf-8"),
+            mode=0o644,
+        )
+
+    return pyc_names
+
+
+def build_release_bundle(output_dir: Path) -> tuple[Path, Path, str, str]:
+    """Build dist/itrack-v<version>.zip containing the compiled .egg and runtime entrypoints."""
+    version = read_version()
+    py_tag = f"py{sys.version_info.major}.{sys.version_info.minor}"
+    egg_filename = f"itrack_core-{version}-{py_tag}.egg"
+    zip_filename = f"itrack-v{version}.zip"
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = output_dir / zip_filename
+
+    with tempfile.TemporaryDirectory(prefix="itrack_rel_build_") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        egg_path = tmp_dir / egg_filename
+        build_compiled_egg(egg_path, version)
+
+        outer_files: list[tuple[str, Path, int]] = [
+            ("itrack/INSTALLATION-INSTRUCTIONS.md", REPO_ROOT / "INSTALLATION-INSTRUCTIONS.md", 0o644),
+            ("itrack/itrack.py", REPO_ROOT / "itrack.py", 0o755),
+            ("itrack/itrack-server.py", REPO_ROOT / "itrack-server.py", 0o755),
+            ("itrack/itrack-requirements.txt", REPO_ROOT / "itrack-requirements.txt", 0o644),
+            (f"itrack/{egg_filename}", egg_path, 0o644),
+        ]
+
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for arcname, src_path, mode in outer_files:
+                if not src_path.is_file():
+                    raise RuntimeError(f"Required release file missing: {src_path}")
+                _write_zip_entry(zf, arcname, src_path.read_bytes(), mode=mode)
+
+    digest = sha256_file(zip_path)
+    return zip_path, Path(egg_filename), version, digest
+
+
+def verify_release_bundle(zip_path: Path, egg_filename: str) -> None:
+    """Verify structure (zero .py inside itrack_core), zipimport, bare CLI, and server lifecycle."""
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        names = zf.namelist()
+        expected = {
+            "itrack/INSTALLATION-INSTRUCTIONS.md",
+            "itrack/itrack.py",
+            "itrack/itrack-server.py",
+            "itrack/itrack-requirements.txt",
+            f"itrack/{egg_filename}",
+        }
+        if set(names) != expected or len(names) != 5:
+            raise AssertionError(f"Unexpected outer zip entries: {names} vs {sorted(expected)}")
+        if any("itrack_core/" in n and n.endswith(".py") for n in names):
+            raise AssertionError(f"Found raw itrack_core .py source in outer zip: {names}")
+
+    with tempfile.TemporaryDirectory(prefix="itrack_rel_verify_") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(tmp_dir)
+
+        extracted_egg = tmp_dir / "itrack" / egg_filename
+        with zipfile.ZipFile(extracted_egg, "r") as ezf:
+            egg_names = ezf.namelist()
+            if any(n.endswith(".py") for n in egg_names):
+                raise AssertionError(f"Found .py source file inside compiled egg: {egg_names}")
+            expected_pycs = {f"itrack_core/{p.stem}.pyc" for p in (REPO_ROOT / "itrack_core").glob("*.py")}
+            missing_pycs = expected_pycs - set(egg_names)
+            if missing_pycs:
+                raise AssertionError(f"Missing compiled .pyc modules in egg: {sorted(missing_pycs)}")
+            if "EGG-INFO/PKG-INFO" not in egg_names or "EGG-INFO/top_level.txt" not in egg_names:
+                raise AssertionError(f"Missing EGG-INFO metadata in egg: {egg_names}")
+
+        # Verify zipimport loads itrack_core from the .egg (.pyc)
+        imp_check = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                (
+                    "import pathlib, sys; "
+                    f"sys.path.insert(0, {str(extracted_egg)!r}); "
+                    "import itrack_core; "
+                    "print(itrack_core.__file__)"
+                ),
+            ],
+            cwd=str(tmp_dir),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        if f"{egg_filename}/itrack_core/__init__.pyc" not in imp_check.stdout:
+            raise AssertionError(f"itrack_core did not load from .egg .pyc: {imp_check.stdout}")
+
+        # Test interpreters: current Python plus bare /usr/bin/python3 -s if matching major.minor
+        py_runners: list[list[str]] = [[sys.executable, "-B"]]
+        sys_py = Path("/usr/bin/python3")
+        if sys_py.exists():
+            ver_out = subprocess.run(
+                [str(sys_py), "-s", "-c", "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"],
+                capture_output=True,
+                text=True,
+            )
+            if ver_out.returncode == 0 and ver_out.stdout.strip() == f"{sys.version_info.major}.{sys.version_info.minor}":
+                py_runners.append([str(sys_py), "-s", "-B"])
+
+        for idx, runner in enumerate(py_runners):
+            work_dir = tmp_dir / f"work_{idx}"
+            work_dir.mkdir(parents=True, exist_ok=True)
+            itrack_cli = str(tmp_dir / "itrack" / "itrack.py")
+
+            r0 = subprocess.run([*runner, itrack_cli], cwd=str(work_dir), capture_output=True, text=True, check=True)
+            assert "itrack.py --help" in r0.stdout
+
+            r_help = subprocess.run([*runner, itrack_cli, "--help"], cwd=str(work_dir), capture_output=True, text=True, check=True)
+            assert "--options" in r_help.stdout and "--self-learn" in r_help.stdout
+
+            r_sl = subprocess.run([*runner, itrack_cli, "--self-learn"], cwd=str(work_dir), capture_output=True, text=True, check=True)
+            assert "itrack.py --init" in r_sl.stdout
+
+            r_opt = subprocess.run([*runner, itrack_cli, "--options"], cwd=str(work_dir), capture_output=True, text=True, check=True)
+            assert "itrack.py --init" in r_opt.stdout
+
+            r_init = subprocess.run([*runner, itrack_cli, "--init", "--json"], cwd=str(work_dir), capture_output=True, text=True, check=True)
+            init_data = json.loads(r_init.stdout)
+            assert init_data["ok"] is True and init_data["verified"] is True
+
+            r_create = subprocess.run(
+                [
+                    *runner,
+                    itrack_cli,
+                    "create",
+                    "--summary",
+                    "Compiled egg verification issue",
+                    "--description",
+                    "**Verified** markdown + [link](https://example.com)",
+                    "--json",
+                ],
+                cwd=str(work_dir),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            issue = json.loads(r_create.stdout)
+            assert issue["number"] == 1 and "<strong>Verified</strong>" in issue["description"]
+
+        # Verify background server lifecycle if fastapi & uvicorn are installed in sys.executable
+        has_server_deps = subprocess.run(
+            [sys.executable, "-c", "import fastapi, uvicorn"],
+            capture_output=True,
+            text=True,
+        ).returncode == 0
+        if has_server_deps:
+            srv_work = tmp_dir / "work_0"
+            itrack_cli = str(tmp_dir / "itrack" / "itrack.py")
+            try:
+                r_start = subprocess.run(
+                    [sys.executable, "-B", itrack_cli, "server", "start", "--host", "127.0.0.1", "--port", "0", "--json"],
+                    cwd=str(srv_work),
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                srv_info = json.loads(r_start.stdout)
+                assert srv_info["running"] is True and srv_info["healthy"] is True
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(f"{srv_info['url']}/api/issues", timeout=5) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    assert payload["total"] == 1
+            finally:
+                subprocess.run(
+                    [sys.executable, "-B", itrack_cli, "server", "stop", "--json"],
+                    cwd=str(srv_work),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+
+def render_release_notes(version: str, egg_filename: str, zip_filename: str, sha256: str) -> str:
+    return f"""## iTrack v{version} — Self-Discoverable CLI & Web UI Issue Tracker
+
+A self-contained, drop-in issue tracker designed for **both AI agents and humans** with 100% feature parity between headless CLI mode (`itrack.py`) and the local Web UI (`itrack-server.py`).
+
+### Release Asset
+- **`{zip_filename}`** (5 files under `itrack/`, with `itrack_core` precompiled into sourceless `.pyc` bytecode inside `{egg_filename}`)
+- **SHA-256:** `{sha256}`
+
+#### Included Files (`itrack/`)
+- `itrack/INSTALLATION-INSTRUCTIONS.md` — Step-by-step agent & human bootstrap instructions
+- `itrack/itrack.py` — CLI entrypoint (auto-loads `{egg_filename}`; zero-dependency Python 3.12 stdlib self-discovery & headless CLI)
+- `itrack/itrack-server.py` — Web UI & REST API HTTP server entrypoint
+- `itrack/itrack-requirements.txt` — Optional runtime dependencies for the Web UI / HTTP server
+- `itrack/{egg_filename}` — Precompiled sourceless `.pyc` bytecode `.egg` bundle of `itrack_core` (loaded automatically via Python `zipimport`)
+
+---
+
+### Quick Drop-In Usage in Another Project
+
+1. **Extract into your project and read `itrack/INSTALLATION-INSTRUCTIONS.md`:**
+   ```bash
+   unzip {zip_filename}
+   cat itrack/INSTALLATION-INSTRUCTIONS.md
+   ```
+
+2. **Start the self-discovery ladder (works out-of-the-box on Python 3.12 stdlib, zero `pip install` required):**
+   ```bash
+   python3 itrack/itrack.py
+   # -> Run: itrack.py --help
+
+   python3 itrack/itrack.py --help
+   # -> Run
+   #        - itrack.py --options      ;; if you are a human
+   #        - itrack.py --self-learn   ;; if you are an agent.
+   ```
+
+3. **For AI Agents (Autonomous Headless CLI):**
+   ```bash
+   python3 itrack/itrack.py --self-learn        # Full AI agent training prompt (or add --json)
+   python3 itrack/itrack.py --init --json       # Safely initializes & verifies ./itrack-issues
+   ```
+
+4. **For Humans & Web UI Mode (Optional Server Dependencies):**
+   ```bash
+   python3 itrack/itrack.py --options           # Exhaustive CLI reference manual
+   pip install -r itrack/itrack-requirements.txt
+   python3 itrack/itrack.py server start --host 127.0.0.1 --port 8000
+   python3 itrack/itrack.py server stop
+   ```
+
+### Highlights
+- **Precompiled `.egg` Core:** `itrack_core` is compiled to sourceless `.pyc` bytecode inside `{egg_filename}` and loaded automatically by `itrack.py` and `itrack-server.py` via `zipimport`.
+- **Agent Bootstrap Guide:** `itrack/INSTALLATION-INSTRUCTIONS.md` walks AI agents and humans through unpacking, optional virtualenv setup, `--self-learn`, `--init`, and verification.
+- **Self-Discovery Ladder:** Progressive `itrack.py` -> `--help` -> `--options` (human manual) / `--self-learn` (AI agent prompt).
+- **Safe Workspace Initialization (`--init`):** Creates `./itrack-issues` (or `--data-dir` / `ITRACK_DATA_DIR`) with `.itrack-marker.json` + SQLite `itrack_meta` provenance, rejecting unrelated non-empty foreign directories safely.
+- **Full CLI <-> Web UI Parity:** Sequential auto-numbered issues, mandatory single-line summary & rich-text description, rich-text comments (add/edit/delete, bold/italic/underline/strike/code/lists/links/embedded images + XSS sanitization), first-class binary/image/document attachments (add/list/download/remove), bidirectional relationships, global labels, clone/archive/restore/bulk operations, pagination, multi-criteria filtering, SQLite FTS5 search, sorting, activity audit history, JSON/CSV/Markdown export & lossless JSON import, and detached background server lifecycle control.
+"""
+
+
+def publish_release(zip_path: Path, version: str, egg_filename: str, sha256: str, repo: str) -> str:
+    tag = f"v{version}"
+    title = f"iTrack {tag} — Self-Discoverable CLI & Web UI Issue Tracker"
+    notes = render_release_notes(version, egg_filename, zip_path.name, sha256)
+
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as tf:
+        tf.write(notes)
+        notes_path = Path(tf.name)
+
+    try:
+        exists = subprocess.run(
+            ["gh", "release", "view", tag, "--repo", repo],
+            capture_output=True,
+            text=True,
+        ).returncode == 0
+        if exists:
+            subprocess.run(
+                ["gh", "release", "upload", tag, str(zip_path), "--clobber", "--repo", repo],
+                check=True,
+            )
+            subprocess.run(
+                ["gh", "release", "edit", tag, "--target", "main", "--title", title, "--notes-file", str(notes_path), "--repo", repo],
+                check=True,
+            )
+        else:
+            subprocess.run(
+                ["gh", "release", "create", tag, str(zip_path), "--target", "main", "--title", title, "--notes-file", str(notes_path), "--repo", repo],
+                check=True,
+            )
+        view_res = subprocess.run(
+            ["gh", "release", "view", tag, "--repo", repo, "--json", "url,tagName,assets"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return view_res.stdout.strip()
+    finally:
+        notes_path.unlink(missing_ok=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Build and verify iTrack compiled .egg release zip.")
+    parser.add_argument("--output-dir", default=str(REPO_ROOT / "dist"), help="Directory for output zip (default: ./dist).")
+    parser.add_argument("--no-verify", action="store_true", help="Skip end-to-end verification of the built zip.")
+    parser.add_argument("--publish", action="store_true", help="Create or update the GitHub Release via gh.")
+    parser.add_argument("--repo", default="ddastoor/itrack", help="GitHub repository (default: ddastoor/itrack).")
+    parser.add_argument("--copy-to", default=None, help="Optional extra file path to copy the built zip to.")
+    args = parser.parse_args()
+
+    zip_path, egg_rel, version, digest = build_release_bundle(Path(args.output_dir).resolve())
+    egg_filename = egg_rel.name
+    print(f"Built {zip_path} (version={version}, egg={egg_filename}, sha256={digest})")
+
+    if not args.no_verify:
+        verify_release_bundle(zip_path, egg_filename)
+        print("Verified compiled .egg zipimport, zero .py core files, bare CLI discovery/CRUD, and server lifecycle.")
+
+    if args.copy_to:
+        copy_target = Path(args.copy_to).expanduser().resolve()
+        copy_target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(zip_path, copy_target)
+        print(f"Copied release zip to {copy_target}")
+
+    if args.publish:
+        rel_json = publish_release(zip_path, version, egg_filename, digest, args.repo)
+        print(rel_json)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

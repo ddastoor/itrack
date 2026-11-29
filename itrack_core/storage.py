@@ -49,7 +49,14 @@ from itrack_core.richtext import (
     validate_mandatory_rich_text,
 )
 
-DEFAULT_REPO_ROOT: Path = Path(__file__).resolve().parent.parent
+def _resolve_app_root() -> Path:
+    cur = Path(__file__).resolve().parent.parent
+    while not cur.is_dir() and cur.parent != cur:
+        cur = cur.parent
+    return cur
+
+
+DEFAULT_REPO_ROOT: Path = _resolve_app_root()
 DEFAULT_DATA_DIR_NAME: str = "itrack-issues"
 PROVENANCE_MARKER_FILENAME: str = ".itrack-marker.json"
 PROVENANCE_APP_ID: str = "itrack"

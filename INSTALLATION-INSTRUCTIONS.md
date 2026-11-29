@@ -11,16 +11,16 @@ If you are an **AI agent** setting up iTrack in another project, follow Steps 1â
 | Path | Purpose |
 | :--- | :--- |
 | `itrack/INSTALLATION-INSTRUCTIONS.md` | This agent & human bootstrap guide |
-| `itrack/itrack.py` | CLI entrypoint (zero-dependency stdlib self-discovery & headless CLI) |
+| `itrack/itrack.py` | CLI entrypoint (automatically loads `itrack_core-*.egg` and runs on Python stdlib) |
 | `itrack/itrack-server.py` | Local Web UI & REST API HTTP server entrypoint |
 | `itrack/itrack-requirements.txt` | Optional runtime packages for Web UI / HTTP server mode |
-| `itrack/itrack_core/` | Shared storage, rich-text, export/import, CLI, API, server-control, and UI package |
+| `itrack/itrack_core-<version>-py3.12.egg` | Precompiled sourceless `.pyc` bytecode `.egg` bundle of `itrack_core` (loaded automatically via Python `zipimport`) |
 
 ---
 
 ## Prerequisites
 
-- **Python `3.10+`** (with standard-library `sqlite3` / FTS5 enabled).
+- **Python `3.12`** (precompiled `.pyc` bytecode inside `itrack_core-1.0.0-py3.12.egg` requires Python 3.12, with standard-library `sqlite3` / FTS5 enabled).
 - Zero external databases, cloud credentials, or network access required.
 
 ---
@@ -131,3 +131,15 @@ Use `--port 0` on `server start` to automatically bind an available ephemeral po
 - **Exit codes:** `0` = success, `1` = validation / conflict / server error, `2` = resource not found.
 - **Non-interactive flags:** Pass `--yes` (`-y`) on `delete`, `comment delete`, `label delete`, and `bulk delete`. Pass `--description-file` / `--description-stdin` (`create`, `edit`) and `--body-file` / `--stdin` (`comment add`, `comment edit`) for multi-line rich text (Markdown or HTML).
 - **Subcommand help:** Run `python3 itrack/itrack.py <subcommand> --help` for exact flags on any individual command.
+
+---
+
+## Maintainer Release Build (From Source Repo)
+
+To regenerate the compiled `.egg` release archive from the source repository:
+
+```bash
+python3 scripts/build_release.py
+# Outputs dist/itrack-v1.0.0.zip with itrack_core compiled to sourceless .pyc inside itrack_core-1.0.0-py3.12.egg
+# Pass --publish --repo ddastoor/itrack to upload to GitHub Releases.
+```
