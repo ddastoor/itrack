@@ -15,11 +15,12 @@ from itrack_core.exporter import export_issues, import_issues_json
 from itrack_core.models import (
     FEATURES_CATALOG,
     ITrackError,
+    VALID_EXPORT_FORMATS,
+    VALID_STATUSES,
     VERSION,
     ValidationError,
     parse_issue_number,
     validate_enum,
-    VALID_EXPORT_FORMATS,
 )
 from itrack_core.storage import IssueStore
 from itrack_core.ui import render_spa_html
@@ -34,16 +35,38 @@ def _error_response(status_code: int, code: str, message: str) -> JSONResponse:
     )
 
 
+def _decode_json_bytes(raw: bytes, *, context: str = "Request body") -> Any:
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValidationError(f"{context} must be valid UTF-8 JSON.") from exc
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValidationError(f"Malformed JSON: {exc}") from exc
+    try:
+        json.dumps(parsed, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValidationError(f"{context} contains invalid Unicode surrogates.") from exc
+    return parsed
+
+
+def _opt_bool(payload: dict[str, Any], key: str, default: bool = False) -> bool:
+    if key not in payload or payload[key] is None:
+        return default
+    val = payload[key]
+    if not isinstance(val, bool):
+        raise ValidationError(f"'{key}' must be a boolean.")
+    return val
+
+
 async def _read_json_dict(request: Request, *, allow_empty: bool = False) -> dict[str, Any]:
     raw = await request.body()
     if not raw or not raw.strip():
         if allow_empty:
             return {}
         raise ValidationError("Request body must be a valid JSON object.")
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise ValidationError(f"Malformed JSON body: {exc}") from exc
+    parsed = _decode_json_bytes(raw, context="Request body")
     if not isinstance(parsed, dict):
         raise ValidationError("Request JSON body must be an object.")
     return parsed
@@ -110,6 +133,11 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             filename=meta["original_filename"],
         )
 
+    @app.delete("/api/assets/{asset_id}")
+    async def delete_asset_endpoint(asset_id: str) -> dict[str, Any]:
+        store.delete_orphan_assets([asset_id])
+        return {"deleted": True, "asset_id": asset_id}
+
     @app.get("/api/issues")
     async def list_issues_endpoint(
         page: int = Query(1),
@@ -161,12 +189,15 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
     @app.post("/api/issues", status_code=201)
     async def create_issue_endpoint(request: Request) -> dict[str, Any]:
         payload = await _read_json_dict(request)
+        raw_status = payload.get("status")
+        raw_priority = payload.get("priority")
+        raw_type = payload["issue_type"] if "issue_type" in payload else payload.get("type")
         return store.create_issue(
             summary=payload.get("summary"),
             description=payload.get("description"),
-            status=payload.get("status") or "open",
-            priority=payload.get("priority") or "medium",
-            issue_type=payload.get("issue_type") or payload.get("type") or "task",
+            status="open" if raw_status is None else raw_status,
+            priority="medium" if raw_priority is None else raw_priority,
+            issue_type="task" if raw_type is None else raw_type,
             labels=payload.get("labels"),
             assignee=payload.get("assignee"),
             reporter=payload.get("reporter"),
@@ -179,7 +210,10 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
     @app.post("/api/issues/bulk")
     async def bulk_issues_endpoint(request: Request) -> dict[str, Any]:
         payload = await _read_json_dict(request)
-        action = str(payload.get("action") or "").strip().lower()
+        raw_action = payload.get("action")
+        if not isinstance(raw_action, str):
+            raise ValidationError("Bulk action must be 'update' or 'delete'.")
+        action = raw_action.strip().lower()
         issue_numbers = payload.get("issue_numbers")
         if not isinstance(issue_numbers, list):
             raise ValidationError("'issue_numbers' must be a list of issue numbers.")
@@ -189,7 +223,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             return store.bulk_delete(issue_numbers, actor=actor)
         if action == "update":
             assignee_arg: Any = ...
-            if payload.get("unassign"):
+            if _opt_bool(payload, "unassign", False):
                 assignee_arg = None
             elif "assignee" in payload:
                 assignee_arg = payload.get("assignee")
@@ -220,33 +254,35 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
     @app.patch("/api/issues/{number}")
     async def update_issue_endpoint(number: str, request: Request) -> dict[str, Any]:
         payload = await _read_json_dict(request)
+        for req_field in ("summary", "description", "status", "priority", "issue_type", "type"):
+            if req_field in payload and payload[req_field] is None:
+                raise ValidationError(f"'{req_field}' cannot be null.")
+
         assignee_arg: Any = ...
-        if payload.get("unassign"):
+        if _opt_bool(payload, "unassign", False):
             assignee_arg = None
         elif "assignee" in payload:
             assignee_arg = payload.get("assignee")
 
         milestone_arg: Any = ...
-        if payload.get("clear_milestone"):
+        if _opt_bool(payload, "clear_milestone", False):
             milestone_arg = None
         elif "milestone" in payload:
             milestone_arg = payload.get("milestone")
 
         due_date_arg: Any = ...
-        if payload.get("clear_due_date"):
+        if _opt_bool(payload, "clear_due_date", False):
             due_date_arg = None
         elif "due_date" in payload:
             due_date_arg = payload.get("due_date")
 
         reporter_arg: Any = ...
-        if payload.get("clear_reporter"):
+        if _opt_bool(payload, "clear_reporter", False):
             reporter_arg = None
         elif "reporter" in payload:
             reporter_arg = payload.get("reporter")
 
-        issue_type_val = payload.get("issue_type")
-        if issue_type_val is None and "type" in payload:
-            issue_type_val = payload.get("type")
+        issue_type_val = payload["issue_type"] if "issue_type" in payload else payload.get("type")
 
         return store.update_issue(
             number,
@@ -321,18 +357,31 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
     @app.post("/api/issues/{number}/comments", status_code=201)
     async def add_comment_endpoint(number: str, request: Request) -> dict[str, Any]:
         payload = await _read_json_dict(request)
-        return store.add_comment(number, payload.get("body"), author=payload.get("author"))
+        raw_status = payload.get("status")
+        target_status = validate_enum(raw_status, VALID_STATUSES, "status") if raw_status is not None else None
+        store.get_issue(number)
+        cmt = store.add_comment(number, payload.get("body"), author=payload.get("author"))
+        if target_status is not None:
+            store.update_issue(number, status=target_status, actor=payload.get("actor") or payload.get("author"))
+        return cmt
 
     @app.post("/api/issues/{number}/comments/sync")
     async def sync_comment_endpoint(number: str, request: Request) -> JSONResponse:
         payload = await _read_json_dict(request)
+        raw_status = payload.get("status")
+        target_status = validate_enum(raw_status, VALID_STATUSES, "status") if raw_status is not None else None
+        replace_latest = _opt_bool(payload, "replace_latest", False)
+        store.get_issue(number)
+        eff_actor = payload.get("author") if payload.get("author") is not None else payload.get("actor")
         cmt = store.sync_comment(
             number,
             payload.get("body"),
             comment_id=payload.get("comment_id"),
-            replace_latest=bool(payload.get("replace_latest", False)),
-            author=payload.get("author") or payload.get("actor"),
+            replace_latest=replace_latest,
+            author=eff_actor,
         )
+        if target_status is not None:
+            store.update_issue(number, status=target_status, actor=eff_actor)
         return JSONResponse(content=cmt, status_code=200 if cmt["is_edited"] else 201)
 
     @app.get("/api/issues/{number}/comments/{comment_id}")
@@ -342,23 +391,36 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
     @app.patch("/api/issues/{number}/comments/{comment_id}")
     async def update_comment_endpoint(number: str, comment_id: str, request: Request) -> dict[str, Any]:
         payload = await _read_json_dict(request)
-        return store.update_comment(
+        raw_status = payload.get("status")
+        target_status = validate_enum(raw_status, VALID_STATUSES, "status") if raw_status is not None else None
+        eff_actor = payload.get("actor") if payload.get("actor") is not None else payload.get("author")
+        cmt = store.update_comment(
             number,
             comment_id,
             payload.get("body"),
-            actor=payload.get("actor"),
+            actor=eff_actor,
         )
+        if target_status is not None:
+            store.update_issue(number, status=target_status, actor=eff_actor)
+        return cmt
 
     @app.post("/api/issues/{number}/comments/{comment_id}/append")
     async def append_comment_endpoint(number: str, comment_id: str, request: Request) -> dict[str, Any]:
         payload = await _read_json_dict(request)
-        return store.append_comment(
+        raw_status = payload.get("status")
+        target_status = validate_enum(raw_status, VALID_STATUSES, "status") if raw_status is not None else None
+        as_sync = _opt_bool(payload, "as_sync_point", False)
+        eff_actor = payload.get("actor") if payload.get("actor") is not None else payload.get("author")
+        cmt = store.append_comment(
             number,
             comment_id,
             payload.get("body"),
-            actor=payload.get("actor"),
-            as_sync_point=bool(payload.get("as_sync_point", False)),
+            actor=eff_actor,
+            as_sync_point=as_sync,
         )
+        if target_status is not None:
+            store.update_issue(number, status=target_status, actor=eff_actor)
+        return cmt
 
     @app.delete("/api/issues/{number}/comments/{comment_id}")
     async def delete_comment_endpoint(number: str, comment_id: str) -> dict[str, Any]:
@@ -404,11 +466,11 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
     @app.get("/api/issues/{number}/attachments/{attachment_id}/download")
     async def download_attachment_endpoint(number: str, attachment_id: str) -> FileResponse:
         file_path, meta = store.get_attachment(number, attachment_id)
-        safe_name = meta["filename"].replace('"', "'")
         return FileResponse(
             path=str(file_path),
             media_type=meta["mime_type"],
-            headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+            filename=meta["filename"],
+            content_disposition_type="attachment",
         )
 
     @app.delete("/api/issues/{number}/attachments/{attachment_id}")
@@ -441,10 +503,11 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
     @app.post("/api/labels", status_code=201)
     async def create_label_endpoint(request: Request) -> dict[str, Any]:
         payload = await _read_json_dict(request)
-        return store.create_label(
-            name=str(payload.get("name") or ""),
-            color=str(payload.get("color") or "#3b82f6"),
-        )
+        raw_name = payload.get("name")
+        name = "" if raw_name is None else raw_name
+        raw_color = payload.get("color")
+        color = "#3b82f6" if raw_color is None else raw_color
+        return store.create_label(name=name, color=color)
 
     @app.patch("/api/labels/{label_name:path}")
     async def rename_label_endpoint(label_name: str, request: Request) -> dict[str, Any]:
@@ -453,7 +516,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             raw_new = payload.get("new_name")
             if raw_new is None:
                 raise ValidationError("Label name cannot be empty.")
-            new_name = str(raw_new)
+            new_name = raw_new
         else:
             new_name = label_name
         color = payload.get("color")
@@ -531,10 +594,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         raw = await request.body()
         if not raw or not raw.strip():
             raise ValidationError("Import JSON payload cannot be empty.")
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise ValidationError(f"Invalid import JSON: {exc}") from exc
+        parsed = _decode_json_bytes(raw, context="Import JSON")
         actor = parsed.get("actor") if isinstance(parsed, dict) else None
         return import_issues_json(store, parsed, actor=actor)
 

@@ -84,7 +84,7 @@ def build_compiled_egg(egg_path: Path, version: str) -> list[str]:
             "Name: itrack-core\n"
             f"Version: {version}\n"
             "Summary: Compiled core package for the iTrack CLI and Web UI issue tracker\n"
-            f"Requires-Python: >={sys.version_info.major}.{sys.version_info.minor}\n"
+            f"Requires-Python: =={sys.version_info.major}.{sys.version_info.minor}.*\n"
         ).encode("utf-8")
         _write_zip_entry(zf, "EGG-INFO/PKG-INFO", pkg_info, mode=0o644)
         _write_zip_entry(zf, "EGG-INFO/top_level.txt", b"itrack_core\n", mode=0o644)
@@ -260,9 +260,9 @@ def verify_release_bundle(zip_path: Path, egg_filename: str) -> None:
             todo_issue = json.loads(r_todo.stdout)
             assert todo_issue["number"] == 2 and todo_issue["issue_type"] == "todo"
 
-        # Verify background server lifecycle if fastapi & uvicorn are installed in sys.executable
+        # Verify background server lifecycle if fastapi, python-multipart & uvicorn are installed in sys.executable
         has_server_deps = subprocess.run(
-            [sys.executable, "-c", "import fastapi, uvicorn"],
+            [sys.executable, "-c", "import fastapi, multipart, uvicorn"],
             capture_output=True,
             text=True,
         ).returncode == 0
@@ -294,6 +294,7 @@ def verify_release_bundle(zip_path: Path, egg_filename: str) -> None:
 
 
 def render_release_notes(version: str, egg_filename: str, zip_filename: str, sha256: str) -> str:
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}"
     return f"""## iTrack v{version} — Self-Discoverable CLI & Web UI Issue Tracker
 
 A self-contained, drop-in issue tracker designed for **both AI agents and humans** with 100% feature parity between headless CLI mode (`itrack.py`) and the local Web UI (`itrack-server.py`).
@@ -304,7 +305,7 @@ A self-contained, drop-in issue tracker designed for **both AI agents and humans
 
 #### Included Files (`itrack/`)
 - `itrack/INSTALLATION-INSTRUCTIONS.md` — Step-by-step agent & human bootstrap instructions
-- `itrack/itrack.py` — CLI entrypoint (auto-loads `{egg_filename}`; zero-dependency Python 3.12 stdlib self-discovery & headless CLI)
+- `itrack/itrack.py` — CLI entrypoint (auto-loads `{egg_filename}`; zero-dependency Python {py_ver} stdlib self-discovery & headless CLI)
 - `itrack/itrack-server.py` — Web UI & REST API HTTP server entrypoint
 - `itrack/itrack-requirements.txt` — Optional runtime dependencies for the Web UI / HTTP server
 - `itrack/{egg_filename}` — Precompiled sourceless `.pyc` bytecode `.egg` bundle of `itrack_core` (loaded automatically via Python `zipimport`)
@@ -319,7 +320,7 @@ A self-contained, drop-in issue tracker designed for **both AI agents and humans
    cat itrack/INSTALLATION-INSTRUCTIONS.md
    ```
 
-2. **Start the self-discovery ladder (works out-of-the-box on Python 3.12 stdlib, zero `pip install` required):**
+2. **Start the self-discovery ladder (works out-of-the-box on Python {py_ver} stdlib, zero `pip install` required):**
    ```bash
    python3 itrack/itrack.py
    # -> Run: itrack.py --help
@@ -345,9 +346,13 @@ A self-contained, drop-in issue tracker designed for **both AI agents and humans
    ```
 
 ### What's New in v{version}
-- **New `'todo'` Issue Type (100% CLI <-> Web UI Parity):** Added `'todo'` alongside `bug`, `feature`, `task`, and `improvement` across core, CLI, REST API, Playwright-verified Web UI (`+ Todo` quick-create, inline & bulk type switching, type filter & badges), and export/import.
-- **New CLI Command Sets & Flags:** Added `todo add`, `todo list`, `find`, `type <N> <TYPE>`, `context <N>`, `bulk update --type`, `comment append`, `comment sync`, and `--sync-point` / `--append` / `--status` flags on `comment add|edit`.
-- **Enhanced AI Agent `--self-learn` & Bootstrap Protocol:** Explicitly guides AI agents to search/check existing issues before filing new ones, update progress via space-conscious comments/edits and attachments, maintain `[SYNC-POINT]` handoff comments for seamless multi-agent resumption, and **never modify any source code or packaged files of the iTrack system itself**.
+- **Reliability & Bug-Hunt Hardening Sweep:**
+  - Fixed multi-version `.egg` loading order in `itrack.py` and `itrack-server.py` (parsed semver + matching Python minor tag precedence).
+  - Hardened RichText/HTML/CommonMark sanitization (`<embed>` & self-closing drop tags no longer truncate content, `[SYNC-POINT]: <token>` preserved against CommonMark reference folding, Markdown `data:image/*` parity, control-char stripping, and `<pre><code>` preservation across `append_comment` & import).
+  - Hardened SQLite provenance & FTS5 search (`file:` URI encoding for `#`/`?`/`%` paths, fail-closed `server.json`, Unicode case-folded & punctuated query search, 64-bit integer & ASCII digit guards, inbound `duplicated_by` unlinking).
+  - Made JSON export/import atomic with strict payload/timestamp validation, single-issue `cloned_from` safety, and zero orphan asset leaks.
+  - Hardened REST API & CLI edge cases (UTF-8/surrogate JSON checks, strict boolean/type validation, UTF-8 attachment download headers, clean JSON error envelopes for file/stdin errors, IPv6 `[::1]` normalization, exact PID/workspace health verification, and Web UI async race/reset/state fixes).
+- **`'todo'` Issue Type, New CLI Commands & Enhanced `--self-learn` Rules (since v1.1.0):** Full CLI `<->` Web UI parity for `'todo'`, `find`, `type`, `context`, `bulk update --type`, `comment append`, `comment sync`, `[SYNC-POINT]` handoffs, and strict AI-agent source-immutability instructions.
 
 ### Highlights
 - **Precompiled `.egg` Core:** `itrack_core` is compiled to sourceless `.pyc` bytecode inside `{egg_filename}` and loaded automatically by `itrack.py` and `itrack-server.py` via `zipimport`.
@@ -418,7 +423,8 @@ def main() -> int:
     if args.copy_to:
         copy_target = Path(args.copy_to).expanduser().resolve()
         copy_target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(zip_path, copy_target)
+        if copy_target != zip_path.resolve():
+            shutil.copy2(zip_path, copy_target)
         print(f"Copied release zip to {copy_target}")
 
     if args.publish:

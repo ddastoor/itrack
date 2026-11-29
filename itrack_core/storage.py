@@ -20,6 +20,7 @@ from itrack_core.models import (
     DEFAULT_PRIORITY,
     DEFAULT_STATUS,
     INVERSE_RELATIONSHIP_MAP,
+    MAX_SQLITE_INT,
     NotFoundError,
     SORT_FIELD_ALIASES,
     SYNC_POINT_MARKER,
@@ -32,6 +33,7 @@ from itrack_core.models import (
     ValidationError,
     normalize_filter_bound,
     normalize_label_list,
+    normalize_timestamp_utc,
     parse_issue_number,
     parse_positive_int,
     sanitize_attachment_filename,
@@ -49,6 +51,11 @@ from itrack_core.richtext import (
     extract_visible_text_and_images,
     validate_mandatory_rich_text,
 )
+
+
+def _clean_actor(raw: Any, default: str = "anonymous") -> str:
+    """Validate optional actor/author string and normalize blanks to `default`."""
+    return validate_optional_text(raw) or default
 
 def _resolve_app_root() -> Path:
     cur = Path(__file__).resolve().parent.parent
@@ -201,7 +208,7 @@ def _inspect_sqlite_provenance(db_path: Path) -> dict[str, str] | None:
     for attempt in range(10):
         conn: sqlite3.Connection | None = None
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+            conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA busy_timeout=5000;")
             tables = {
@@ -333,15 +340,18 @@ def verify_itrack_directory(
         if server_json.is_file():
             try:
                 parsed_meta = json.loads(server_json.read_text(encoding="utf-8"))
-                if isinstance(parsed_meta, dict) and not any(
-                    k in parsed_meta for k in ("pid", "data_dir", "host", "port")
-                ):
-                    raise ConflictError(
-                        f"Refusing to use foreign directory '{target}': 'server.json' does not belong to iTrack.",
-                        code="foreign_directory",
-                    )
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                pass
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ConflictError(
+                    f"Refusing to use foreign directory '{target}': unreadable or invalid 'server.json'.",
+                    code="foreign_directory",
+                ) from exc
+            if not isinstance(parsed_meta, dict) or not any(
+                k in parsed_meta for k in ("pid", "data_dir", "host", "port")
+            ):
+                raise ConflictError(
+                    f"Refusing to use foreign directory '{target}': 'server.json' does not belong to iTrack.",
+                    code="foreign_directory",
+                )
         return {
             "exists": True,
             "empty": False,
@@ -478,10 +488,13 @@ def _normalize_multi_filter(
     tokens: list[str] = []
     if isinstance(raw, str):
         tokens = [p.strip() for p in raw.split(",") if p.strip()]
-    else:
+    elif isinstance(raw, (list, tuple, set)):
         for item in raw:
-            if isinstance(item, str):
-                tokens.extend(p.strip() for p in item.split(",") if p.strip())
+            if not isinstance(item, str):
+                raise ValidationError(f"Filter '{field_name}' values must be strings.")
+            tokens.extend(p.strip() for p in item.split(",") if p.strip())
+    else:
+        raise ValidationError(f"Filter '{field_name}' must be a string or list of strings.")
     result: list[str] = []
     seen: set[str] = set()
     for tok in tokens:
@@ -493,6 +506,8 @@ def _normalize_multi_filter(
 
 
 def _detect_image_mime(content: bytes, filename: str, declared_mime: str | None) -> tuple[str, str]:
+    if declared_mime is not None and not isinstance(declared_mime, str):
+        raise ValidationError("Image mime_type must be a string.")
     ext = Path(filename or "").suffix.lower()
     mime = (declared_mime or "").split(";")[0].strip().lower()
     if not mime or mime == "application/octet-stream":
@@ -522,6 +537,8 @@ def _detect_image_mime(content: bytes, filename: str, declared_mime: str | None)
 
 
 def _detect_attachment_mime(content: bytes, filename: str, declared_mime: str | None) -> tuple[str, str]:
+    if declared_mime is not None and not isinstance(declared_mime, str):
+        raise ValidationError("Attachment mime_type must be a string.")
     ext = Path(filename or "").suffix.lower()
     mime = (declared_mime or "").split(";")[0].strip().lower()
     if not mime or mime == "application/octet-stream":
@@ -565,10 +582,10 @@ def _escape_like(term: str) -> str:
 
 
 def _build_fts_query(query: str) -> str | None:
-    raw_tokens = re.findall(r"[A-Za-z0-9_]+", query)
+    raw_tokens = re.findall(r"\w+", query)
     if not raw_tokens:
         return None
-    parts = [f'"{tok}"*' for tok in raw_tokens[:12]]
+    parts = [f'"{tok}"*' for tok in raw_tokens]
     return " ".join(parts)
 
 
@@ -815,10 +832,11 @@ class IssueStore:
 
     def _get_issue_labels(self, cur: sqlite3.Cursor, issue_number: int) -> list[str]:
         rows = cur.execute(
-            "SELECT label_name FROM issue_labels WHERE issue_number = ? ORDER BY LOWER(label_name) ASC, label_name ASC;",
+            "SELECT label_name FROM issue_labels WHERE issue_number = ?;",
             (issue_number,),
         ).fetchall()
-        return [r["label_name"] for r in rows]
+        names = [r["label_name"] for r in rows]
+        return sorted(names, key=lambda s: (s.lower(), s))
 
     def _log_activity(
         self,
@@ -830,7 +848,7 @@ class IssueStore:
         changes: list[dict[str, Any]] | None = None,
         created_at: str | None = None,
     ) -> None:
-        actor_clean = (actor or "").strip() or "anonymous"
+        actor_clean = _clean_actor(actor)
         ts = created_at or utc_now_iso()
         cur.execute(
             """
@@ -1228,8 +1246,8 @@ class IssueStore:
         if not content:
             raise ValidationError("Attachment content cannot be empty.")
         cid = parse_positive_int(comment_id, "comment_id") if comment_id is not None else None
-        actor_clean = (actor or "").strip() or "anonymous"
-        clean_desc = (description or "").strip()
+        actor_clean = _clean_actor(actor)
+        clean_desc = validate_optional_text(description) or ""
         mime, safe_ext = _detect_attachment_mime(content, clean_filename, mime_type)
         sha256 = hashlib.sha256(content).hexdigest()
         size_bytes = len(content)
@@ -1349,7 +1367,7 @@ class IssueStore:
         num = parse_issue_number(issue_number)
         att_id = parse_positive_int(attachment_id, "attachment_id")
         cid = parse_positive_int(comment_id, "comment_id") if comment_id is not None else None
-        actor_clean = (actor or "").strip() or "anonymous"
+        actor_clean = _clean_actor(actor)
         now = utc_now_iso()
         paths_to_unlink: list[Path] = []
         with self._lock:
@@ -1444,24 +1462,29 @@ class IssueStore:
         desc_html, desc_text, desc_images = validate_mandatory_rich_text(
             description, field_label="Description"
         )
-        clean_status = validate_enum(status or DEFAULT_STATUS, VALID_STATUSES, "status")
-        clean_priority = validate_enum(priority or DEFAULT_PRIORITY, VALID_PRIORITIES, "priority")
-        clean_type = validate_enum(issue_type or DEFAULT_ISSUE_TYPE, VALID_ISSUE_TYPES, "issue_type")
+        clean_status = validate_enum(DEFAULT_STATUS if status is None else status, VALID_STATUSES, "status")
+        clean_priority = validate_enum(DEFAULT_PRIORITY if priority is None else priority, VALID_PRIORITIES, "priority")
+        clean_type = validate_enum(DEFAULT_ISSUE_TYPE if issue_type is None else issue_type, VALID_ISSUE_TYPES, "issue_type")
         clean_labels = normalize_label_list(labels)
         clean_assignee = validate_optional_text(assignee)
         clean_reporter = validate_optional_text(reporter) or validate_optional_text(actor)
         clean_milestone = validate_optional_text(milestone)
         clean_due_date = validate_iso_date(due_date, "due_date")
-        actor_clean = (actor or clean_reporter or "anonymous").strip() or "anonymous"
+        actor_clean = _clean_actor(actor, default=clean_reporter or "anonymous")
 
         parsed_rels: list[tuple[str, int]] = []
-        if relationships:
+        if relationships is not None:
+            if not isinstance(relationships, (list, tuple)):
+                raise ValidationError("'relationships' must be a list of objects.")
             seen_rels: set[tuple[str, int]] = set()
             for rel in relationships:
                 if not isinstance(rel, dict):
                     raise ValidationError("Each relationship must be an object with relation_type and target_number.")
+                rt_raw = rel.get("relation_type")
+                if not isinstance(rt_raw, str):
+                    raise ValidationError("Each relationship's relation_type must be a string.")
                 rt = validate_enum(
-                    str(rel.get("relation_type", "")),
+                    rt_raw,
                     VALID_RELATIONSHIP_TYPES,
                     "relation_type",
                 )
@@ -1687,7 +1710,7 @@ class IssueStore:
             where_clauses.append("i.updated_at <= ?")
             params.append(u_to)
 
-        clean_search = (search or "").strip()
+        clean_search = validate_optional_text(search) or ""
         if clean_search:
             sub_clauses: list[str] = []
             fts_q = _build_fts_query(clean_search)
@@ -1699,11 +1722,16 @@ class IssueStore:
 
             # Fallback per-word substring match across number, summary, description_text, comments, and attachments
             words = [w for w in clean_search.split() if w]
+            punctuated_ands: list[str] = []
+            punctuated_params: list[Any] = []
             if words:
                 word_ands: list[str] = []
                 for w in words:
                     like_pat = f"%{_escape_like(w)}%"
                     w_clean_num = w[1:] if w.startswith("#") else w
+                    is_pure_word = bool(re.fullmatch(r"\w+", w)) or (
+                        w.startswith("#") and w_clean_num.isascii() and w_clean_num.isdigit()
+                    )
                     att_clause = (
                         "EXISTS (SELECT 1 FROM issue_attachments ia WHERE ia.issue_number = i.number "
                         "AND (ia.filename LIKE ? ESCAPE '\\' OR ia.description LIKE ? ESCAPE '\\')) OR "
@@ -1711,24 +1739,32 @@ class IssueStore:
                         "OR EXISTS (SELECT 1 FROM comments c2 WHERE c2.issue_number = i.number AND instr(c2.images_json, a.asset_id) > 0)) "
                         "AND a.original_filename LIKE ? ESCAPE '\\')"
                     )
-                    if w_clean_num.isdigit():
-                        word_ands.append(
+                    if w_clean_num.isascii() and w_clean_num.isdigit() and 1 <= int(w_clean_num) <= MAX_SQLITE_INT:
+                        clause = (
                             f"(i.number = ? OR i.summary LIKE ? ESCAPE '\\' OR i.description_text LIKE ? ESCAPE '\\' OR "
                             f"EXISTS (SELECT 1 FROM comments c WHERE c.issue_number = i.number AND c.body_text LIKE ? ESCAPE '\\') OR "
                             f"{att_clause})"
                         )
-                        params.extend([int(w_clean_num), like_pat, like_pat, like_pat, like_pat, like_pat, like_pat])
+                        clause_params: list[Any] = [int(w_clean_num), like_pat, like_pat, like_pat, like_pat, like_pat, like_pat]
                     else:
-                        word_ands.append(
+                        clause = (
                             f"(i.summary LIKE ? ESCAPE '\\' OR i.description_text LIKE ? ESCAPE '\\' OR "
                             f"EXISTS (SELECT 1 FROM comments c WHERE c.issue_number = i.number AND c.body_text LIKE ? ESCAPE '\\') OR "
                             f"{att_clause})"
                         )
-                        params.extend([like_pat, like_pat, like_pat, like_pat, like_pat, like_pat])
+                        clause_params = [like_pat, like_pat, like_pat, like_pat, like_pat, like_pat]
+                    word_ands.append(clause)
+                    params.extend(clause_params)
+                    if not is_pure_word:
+                        punctuated_ands.append(clause)
+                        punctuated_params.extend(clause_params)
                 sub_clauses.append("(" + " AND ".join(word_ands) + ")")
 
             if sub_clauses:
                 where_clauses.append("(" + " OR ".join(sub_clauses) + ")")
+            if punctuated_ands:
+                where_clauses.append("(" + " AND ".join(punctuated_ands) + ")")
+                params.extend(punctuated_params)
 
         where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
 
@@ -1805,7 +1841,7 @@ class IssueStore:
         actor: str | None = None,
     ) -> dict[str, Any]:
         num = parse_issue_number(number)
-        actor_clean = (actor or "").strip() or "anonymous"
+        actor_clean = _clean_actor(actor)
         paths_to_unlink: list[Path] = []
 
         with self._lock:
@@ -1948,7 +1984,7 @@ class IssueStore:
 
     def close_issue(self, number: int | str, *, actor: str | None = None) -> dict[str, Any]:
         num = parse_issue_number(number)
-        actor_clean = (actor or "").strip() or "anonymous"
+        actor_clean = _clean_actor(actor)
         with self._lock:
             cur = self._begin_immediate()
             try:
@@ -1980,7 +2016,7 @@ class IssueStore:
 
     def reopen_issue(self, number: int | str, *, actor: str | None = None) -> dict[str, Any]:
         num = parse_issue_number(number)
-        actor_clean = (actor or "").strip() or "anonymous"
+        actor_clean = _clean_actor(actor)
         with self._lock:
             cur = self._begin_immediate()
             try:
@@ -2017,7 +2053,7 @@ class IssueStore:
         actor: str | None = None,
     ) -> dict[str, Any]:
         num = parse_issue_number(number)
-        actor_clean = (actor or "").strip() or "anonymous"
+        actor_clean = _clean_actor(actor)
         with self._lock:
             cur = self._begin_immediate()
             try:
@@ -2106,7 +2142,7 @@ class IssueStore:
 
     def archive_issue(self, number: int | str, *, actor: str | None = None) -> dict[str, Any]:
         num = parse_issue_number(number)
-        actor_clean = (actor or "").strip() or "anonymous"
+        actor_clean = _clean_actor(actor)
         with self._lock:
             cur = self._begin_immediate()
             try:
@@ -2136,7 +2172,7 @@ class IssueStore:
 
     def restore_issue(self, number: int | str, *, actor: str | None = None) -> dict[str, Any]:
         num = parse_issue_number(number)
-        actor_clean = (actor or "").strip() or "anonymous"
+        actor_clean = _clean_actor(actor)
         with self._lock:
             cur = self._begin_immediate()
             try:
@@ -2198,7 +2234,7 @@ class IssueStore:
         rt = validate_enum(relation_type, VALID_RELATIONSHIP_TYPES, "relation_type")
         if num == target_num:
             raise ConflictError("An issue cannot have a relationship with itself.")
-        actor_clean = (actor or "").strip() or "anonymous"
+        actor_clean = _clean_actor(actor)
 
         with self._lock:
             cur = self._begin_immediate()
@@ -2282,7 +2318,7 @@ class IssueStore:
         actor: str | None = None,
     ) -> dict[str, Any]:
         num = parse_issue_number(number)
-        actor_clean = (actor or "").strip() or "anonymous"
+        actor_clean = _clean_actor(actor)
 
         with self._lock:
             cur = self._begin_immediate()
@@ -2299,7 +2335,11 @@ class IssueStore:
                         (rid, num, num),
                     ).fetchone()
                 elif relation_type is not None and target_number is not None:
-                    rt = validate_enum(relation_type, VALID_RELATIONSHIP_TYPES, "relation_type")
+                    rt = validate_enum(
+                        relation_type,
+                        (*VALID_RELATIONSHIP_TYPES, "duplicated_by"),
+                        "relation_type",
+                    )
                     t_num = parse_issue_number(target_number)
                     inv_rt = INVERSE_RELATIONSHIP_MAP.get(rt, rt)
                     row = cur.execute(
@@ -2418,7 +2458,7 @@ class IssueStore:
     ) -> dict[str, Any]:
         clean_old = validate_label_name(old_name)
         clean_new = validate_label_name(new_name)
-        actor_clean = (actor or "").strip() or "anonymous"
+        actor_clean = _clean_actor(actor)
         with self._lock:
             cur = self._begin_immediate()
             try:
@@ -2471,7 +2511,7 @@ class IssueStore:
 
     def delete_label(self, name: str, *, actor: str | None = None) -> dict[str, Any]:
         clean_name = validate_label_name(name)
-        actor_clean = (actor or "").strip() or "anonymous"
+        actor_clean = _clean_actor(actor)
         with self._lock:
             cur = self._begin_immediate()
             try:
@@ -2549,7 +2589,7 @@ class IssueStore:
         norm_set = normalize_label_list(set_labels) if set_labels is not None else None
         norm_add = normalize_label_list(add_labels) if add_labels is not None else []
         norm_rem = set(normalize_label_list(remove_labels)) if remove_labels is not None else set()
-        actor_clean = (actor or "").strip() or "anonymous"
+        actor_clean = _clean_actor(actor)
 
         with self._lock:
             cur = self._begin_immediate()
@@ -2663,7 +2703,7 @@ class IssueStore:
     def add_comment(self, issue_number: int | str, body: str, *, author: str | None = None) -> dict[str, Any]:
         num = parse_issue_number(issue_number)
         body_html, body_text, images = validate_mandatory_rich_text(body, field_label="Comment")
-        author_clean = (author or "").strip() or "anonymous"
+        author_clean = _clean_actor(author)
         now = utc_now_iso()
         with self._lock:
             cur = self._begin_immediate()
@@ -2717,12 +2757,16 @@ class IssueStore:
                 raise NotFoundError(f"Comment #{cid} on issue #{num} not found.")
             return self._row_to_comment(crow, cur=cur)
 
-    def _ensure_sync_point_body(self, body: str) -> tuple[str, str, list[dict[str, Any]]]:
+    def _ensure_sync_point_body(self, body: str, *, allow_markdown: bool = True) -> tuple[str, str, list[dict[str, Any]]]:
         """Validate comment body and prepend [SYNC-POINT] marker if not already present."""
-        body_html, body_text, images = validate_mandatory_rich_text(body, field_label="Comment")
+        body_html, body_text, images = validate_mandatory_rich_text(
+            body, field_label="Comment", allow_markdown=allow_markdown
+        )
         if SYNC_POINT_MARKER.lower() not in body_text.lower():
             tagged_html = f"<p><strong>{SYNC_POINT_MARKER}</strong></p>\n{body_html}"
-            body_html, body_text, images = validate_mandatory_rich_text(tagged_html, field_label="Comment")
+            body_html, body_text, images = validate_mandatory_rich_text(
+                tagged_html, field_label="Comment", allow_markdown=False
+            )
         return body_html, body_text, images
 
     def _update_comment_in_tx(
@@ -2780,7 +2824,7 @@ class IssueStore:
         num = parse_issue_number(issue_number)
         cid = parse_positive_int(comment_id, "comment_id")
         body_html, body_text, images = validate_mandatory_rich_text(body, field_label="Comment")
-        actor_clean = (actor or "").strip() or "anonymous"
+        actor_clean = _clean_actor(actor)
         now = utc_now_iso()
         paths_to_unlink: list[Path] = []
         with self._lock:
@@ -2828,7 +2872,7 @@ class IssueStore:
         num = parse_issue_number(issue_number)
         cid = parse_positive_int(comment_id, "comment_id")
         append_html, append_text, _ = validate_mandatory_rich_text(body, field_label="Comment")
-        actor_clean = (actor or "").strip() or "anonymous"
+        actor_clean = _clean_actor(actor)
         now = utc_now_iso()
         paths_to_unlink: list[Path] = []
         with self._lock:
@@ -2847,7 +2891,9 @@ class IssueStore:
                 append_has_marker = marker_lower in append_text.lower()
                 if as_sync_point and not existing_has_marker and not append_has_marker:
                     combined = f"<p><strong>{SYNC_POINT_MARKER}</strong></p>\n{combined}"
-                body_html, body_text, images = validate_mandatory_rich_text(combined, field_label="Comment")
+                body_html, body_text, images = validate_mandatory_rich_text(
+                    combined, field_label="Comment", allow_markdown=False
+                )
                 result, candidate_assets = self._update_comment_in_tx(
                     cur,
                     num,
@@ -2872,7 +2918,7 @@ class IssueStore:
     def sync_comment(
         self,
         issue_number: int | str,
-        body: str,
+        body: str | None = None,
         *,
         comment_id: int | str | None = None,
         replace_latest: bool = False,
@@ -2882,8 +2928,12 @@ class IssueStore:
         num = parse_issue_number(issue_number)
         if comment_id is not None and replace_latest:
             raise ValidationError("Cannot combine comment_id and replace_latest when syncing a comment.")
-        body_html, body_text, images = self._ensure_sync_point_body(body)
-        author_clean = (author or "").strip() or "anonymous"
+        if body is None and comment_id is None:
+            raise ValidationError("Comment is required and cannot be empty.")
+        precomputed: tuple[str, str, list[dict[str, Any]]] | None = None
+        if body is not None:
+            precomputed = self._ensure_sync_point_body(body)
+        author_clean = _clean_actor(author)
         now = utc_now_iso()
         paths_to_unlink: list[Path] = []
         with self._lock:
@@ -2908,6 +2958,14 @@ class IssueStore:
                         """,
                         (num,),
                     ).fetchone()
+
+                if precomputed is not None:
+                    body_html, body_text, images = precomputed
+                else:
+                    assert target_row is not None
+                    body_html, body_text, images = self._ensure_sync_point_body(
+                        target_row["body"], allow_markdown=False
+                    )
 
                 if target_row is not None:
                     result, candidate_assets = self._update_comment_in_tx(
@@ -2962,7 +3020,7 @@ class IssueStore:
     ) -> dict[str, Any]:
         num = parse_issue_number(issue_number)
         cid = parse_positive_int(comment_id, "comment_id")
-        actor_clean = (actor or "").strip() or "anonymous"
+        actor_clean = _clean_actor(actor)
         now = utc_now_iso()
         paths_to_unlink: list[Path] = []
         with self._lock:
@@ -3074,22 +3132,37 @@ class IssueStore:
         }
 
     # ------------------------------------------------------------------
-    # Import Restoration Helpers
+    # Import Restoration Helpers & Atomic Bundle Import
     # ------------------------------------------------------------------
-    def restore_imported_labels(self, labels: Sequence[dict[str, Any]]) -> None:
-        """Restore exported label catalog names and colors without overwriting pre-existing labels."""
+    @staticmethod
+    def _validate_import_labels(labels: Sequence[dict[str, Any]], now: str) -> list[tuple[str, str, str]]:
         cleaned_entries: list[tuple[str, str, str]] = []
-        now = utc_now_iso()
         for entry in labels:
             if not isinstance(entry, dict):
-                continue
+                raise ValidationError("Each imported label must be an object.")
             raw_name = entry.get("name")
             if not isinstance(raw_name, str) or not raw_name.strip():
-                continue
+                raise ValidationError("Imported label 'name' must be a non-empty string.")
             name = validate_label_name(raw_name)
             color = validate_hex_color(entry.get("color"))
-            created_at = str(entry.get("created_at") or "").strip() or now
+            created_at = normalize_timestamp_utc(entry.get("created_at"), "label.created_at", default=now)
             cleaned_entries.append((name, color, created_at))
+        return cleaned_entries
+
+    def _restore_imported_labels_cur(self, cur: sqlite3.Cursor, labels: Sequence[dict[str, Any]]) -> None:
+        now = utc_now_iso()
+        for name, color, created_at in self._validate_import_labels(labels, now):
+            cur.execute(
+                "INSERT OR IGNORE INTO labels (name, color, created_at) VALUES (?, ?, ?);",
+                (name, color, created_at),
+            )
+
+    def restore_imported_labels(self, labels: Sequence[dict[str, Any]]) -> None:
+        """Restore exported label catalog names and colors without overwriting pre-existing labels."""
+        if not labels:
+            return
+        now = utc_now_iso()
+        cleaned_entries = self._validate_import_labels(labels, now)
         if not cleaned_entries:
             return
         with self._lock:
@@ -3119,6 +3192,279 @@ class IssueStore:
                 cur.execute("ROLLBACK;")
                 raise
 
+    def _restore_imported_issue_cur(
+        self,
+        cur: sqlite3.Cursor,
+        item: dict[str, Any],
+        *,
+        desc_html: str,
+        asset_map: dict[str, str],
+        comment_bodies: Sequence[tuple[dict[str, Any], str]],
+        cloned_from_mapped: int | None = None,
+        actor: str | None = None,
+    ) -> tuple[int, bool]:
+        """Insert a validated imported issue into an active transaction cursor."""
+        clean_summary = validate_summary(item.get("summary"))
+        clean_desc_html, desc_text, desc_images = validate_mandatory_rich_text(
+            desc_html, field_label="Description"
+        )
+        clean_status = validate_enum(item.get("status") if item.get("status") is not None else DEFAULT_STATUS, VALID_STATUSES, "status")
+        clean_priority = validate_enum(item.get("priority") if item.get("priority") is not None else DEFAULT_PRIORITY, VALID_PRIORITIES, "priority")
+        clean_type = validate_enum(item.get("issue_type") if item.get("issue_type") is not None else DEFAULT_ISSUE_TYPE, VALID_ISSUE_TYPES, "issue_type")
+        clean_labels = normalize_label_list(item.get("labels"))
+        clean_assignee = validate_optional_text(item.get("assignee"))
+        clean_reporter = validate_optional_text(item.get("reporter")) or validate_optional_text(actor)
+        clean_milestone = validate_optional_text(item.get("milestone"))
+        clean_due_date = validate_iso_date(item.get("due_date"), "due_date")
+        actor_clean = _clean_actor(actor, default=clean_reporter or "anonymous")
+
+        raw_archived = item.get("archived", False)
+        if raw_archived is not None and not isinstance(raw_archived, bool):
+            raise ValidationError("Imported issue 'archived' must be a boolean.")
+        archived_flag = 1 if raw_archived else 0
+
+        now = utc_now_iso()
+        created_at = normalize_timestamp_utc(item.get("created_at"), "created_at", default=now)
+        updated_at = normalize_timestamp_utc(item.get("updated_at"), "updated_at", default=created_at)
+        if clean_status == "closed":
+            closed_at: str | None = normalize_timestamp_utc(item.get("closed_at"), "closed_at", default=updated_at)
+        else:
+            closed_at = None
+
+        validated_comments: list[tuple[dict[str, Any], str, str, list[dict[str, Any]]]] = []
+        for c_obj, rewritten_body in comment_bodies:
+            if not isinstance(c_obj, dict):
+                raise ValidationError("Each imported comment must be an object.")
+            c_html, c_text, c_imgs = validate_mandatory_rich_text(rewritten_body, field_label="Comment")
+            c_atts = c_obj.get("attachments")
+            if c_atts is not None and not isinstance(c_atts, list):
+                raise ValidationError("Imported comment 'attachments' must be a list.")
+            validated_comments.append((c_obj, c_html, c_text, c_imgs))
+
+        raw_issue_atts = item.get("attachments")
+        if raw_issue_atts is not None and not isinstance(raw_issue_atts, list):
+            raise ValidationError("Imported issue 'attachments' must be a list.")
+
+        raw_activity = item.get("activity")
+        if raw_activity is not None and not isinstance(raw_activity, list):
+            raise ValidationError("Imported issue 'activity' must be a list.")
+
+        row_cnt = cur.execute("SELECT value FROM counters WHERE name = 'issue_number';").fetchone()
+        next_num = int(row_cnt["value"]) + 1 if row_cnt else 1
+        cur.execute(
+            "INSERT OR REPLACE INTO counters (name, value) VALUES ('issue_number', ?);",
+            (next_num,),
+        )
+        cur.execute(
+            """
+            INSERT INTO issues (
+                number, summary, description, description_text, description_images_json,
+                status, priority, issue_type, assignee, reporter, milestone, due_date,
+                archived, cloned_from, created_at, updated_at, closed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                next_num,
+                clean_summary,
+                clean_desc_html,
+                desc_text,
+                json.dumps(desc_images),
+                clean_status,
+                clean_priority,
+                clean_type,
+                clean_assignee,
+                clean_reporter,
+                clean_milestone,
+                clean_due_date,
+                archived_flag,
+                cloned_from_mapped,
+                created_at,
+                updated_at,
+                closed_at,
+            ),
+        )
+        if clean_labels:
+            self._set_issue_labels(cur, next_num, clean_labels, created_at)
+
+        comment_id_map: dict[int, int] = {}
+        comment_objs_with_new_id: list[tuple[dict[str, Any], int]] = []
+        for c_obj, c_html, c_text, c_imgs in validated_comments:
+            c_author = validate_optional_text(c_obj.get("author")) or actor_clean
+            c_created = normalize_timestamp_utc(c_obj.get("created_at"), "comment.created_at", default=created_at)
+            c_updated = normalize_timestamp_utc(c_obj.get("updated_at"), "comment.updated_at", default=c_created)
+            raw_edited = c_obj.get("is_edited", False)
+            if raw_edited is not None and not isinstance(raw_edited, bool):
+                raise ValidationError("Imported comment 'is_edited' must be a boolean.")
+            c_edited = 1 if raw_edited else 0
+            cur.execute(
+                """
+                INSERT INTO comments (issue_number, author, body, body_text, images_json, is_edited, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (next_num, c_author, c_html, c_text, json.dumps(c_imgs), c_edited, c_created, c_updated),
+            )
+            new_cid = int(cur.lastrowid)
+            raw_cid = c_obj.get("id")
+            if isinstance(raw_cid, int) and not isinstance(raw_cid, bool) and raw_cid > 0:
+                comment_id_map[raw_cid] = new_cid
+            comment_objs_with_new_id.append((c_obj, new_cid))
+
+        seen_restored_atts: set[tuple[str, int]] = set()
+        for att in raw_issue_atts or []:
+            if not isinstance(att, dict):
+                raise ValidationError("Each imported attachment must be an object.")
+            raw_aid = att.get("asset_id")
+            if raw_aid is not None and not isinstance(raw_aid, str):
+                raise ValidationError("Imported attachment 'asset_id' must be a string.")
+            old_aid = (raw_aid or "").strip()
+            new_aid = asset_map.get(old_aid, old_aid)
+            if not new_aid:
+                continue
+            old_cid = att.get("comment_id")
+            if old_cid is not None and (isinstance(old_cid, bool) or not isinstance(old_cid, int)):
+                raise ValidationError("Imported attachment 'comment_id' must be an integer or null.")
+            mapped_cid = comment_id_map.get(old_cid) if isinstance(old_cid, int) else None
+            if old_cid is not None and mapped_cid is None:
+                continue
+            asset_row = cur.execute(
+                "SELECT * FROM assets WHERE asset_id = ?;",
+                (new_aid,),
+            ).fetchone()
+            if asset_row is None:
+                continue
+            fname = sanitize_attachment_filename(
+                att.get("filename") if att.get("filename") is not None else asset_row["original_filename"]
+            )
+            att_mime = att.get("mime_type")
+            if att_mime is not None and not isinstance(att_mime, str):
+                raise ValidationError("Imported attachment 'mime_type' must be a string.")
+            att_desc = att.get("description")
+            if att_desc is not None and not isinstance(att_desc, str):
+                raise ValidationError("Imported attachment 'description' must be a string.")
+            att_created = normalize_timestamp_utc(att.get("created_at"), "attachment.created_at", default=created_at)
+            cur.execute(
+                """
+                INSERT INTO issue_attachments (
+                    issue_number, comment_id, asset_id, filename, mime_type,
+                    size_bytes, sha256, description, uploaded_by, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    next_num,
+                    mapped_cid,
+                    new_aid,
+                    fname,
+                    att_mime or asset_row["mime_type"],
+                    int(asset_row["size_bytes"]),
+                    asset_row["sha256"],
+                    att_desc or "",
+                    validate_optional_text(att.get("uploaded_by")) or actor_clean,
+                    att_created,
+                ),
+            )
+            raw_att_id = att.get("id")
+            if isinstance(raw_att_id, int) and not isinstance(raw_att_id, bool) and raw_att_id > 0:
+                seen_restored_atts.add((new_aid, raw_att_id))
+
+        for c_obj, new_cid in comment_objs_with_new_id:
+            c_author = validate_optional_text(c_obj.get("author")) or actor_clean
+            c_created = normalize_timestamp_utc(c_obj.get("created_at"), "comment.created_at", default=created_at)
+            for catt in c_obj.get("attachments") or []:
+                if not isinstance(catt, dict):
+                    raise ValidationError("Each imported comment attachment must be an object.")
+                raw_aid = catt.get("asset_id")
+                if raw_aid is not None and not isinstance(raw_aid, str):
+                    raise ValidationError("Imported comment attachment 'asset_id' must be a string.")
+                old_aid = (raw_aid or "").strip()
+                new_aid = asset_map.get(old_aid, old_aid)
+                if not new_aid:
+                    continue
+                raw_catt_id = catt.get("id")
+                if (
+                    isinstance(raw_catt_id, int)
+                    and not isinstance(raw_catt_id, bool)
+                    and raw_catt_id > 0
+                    and (new_aid, raw_catt_id) in seen_restored_atts
+                ):
+                    continue
+                asset_row = cur.execute(
+                    "SELECT * FROM assets WHERE asset_id = ?;",
+                    (new_aid,),
+                ).fetchone()
+                if asset_row is None:
+                    continue
+                fname = sanitize_attachment_filename(
+                    catt.get("filename") if catt.get("filename") is not None else asset_row["original_filename"]
+                )
+                catt_mime = catt.get("mime_type")
+                if catt_mime is not None and not isinstance(catt_mime, str):
+                    raise ValidationError("Imported attachment 'mime_type' must be a string.")
+                catt_desc = catt.get("description")
+                if catt_desc is not None and not isinstance(catt_desc, str):
+                    raise ValidationError("Imported attachment 'description' must be a string.")
+                catt_created = normalize_timestamp_utc(catt.get("created_at"), "attachment.created_at", default=c_created)
+                cur.execute(
+                    """
+                    INSERT INTO issue_attachments (
+                        issue_number, comment_id, asset_id, filename, mime_type,
+                        size_bytes, sha256, description, uploaded_by, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        next_num,
+                        new_cid,
+                        new_aid,
+                        fname,
+                        catt_mime or asset_row["mime_type"],
+                        int(asset_row["size_bytes"]),
+                        asset_row["sha256"],
+                        catt_desc or "",
+                        validate_optional_text(catt.get("uploaded_by")) or c_author,
+                        catt_created,
+                    ),
+                )
+                if isinstance(raw_catt_id, int) and not isinstance(raw_catt_id, bool) and raw_catt_id > 0:
+                    seen_restored_atts.add((new_aid, raw_catt_id))
+
+        has_restored_activity = isinstance(raw_activity, list) and len(raw_activity) > 0
+        if has_restored_activity:
+            for ev in raw_activity:
+                if not isinstance(ev, dict):
+                    raise ValidationError("Each imported activity event must be an object.")
+                ev_type = ev.get("event_type") if ev.get("event_type") is not None else "issue_updated"
+                if not isinstance(ev_type, str):
+                    raise ValidationError("Imported activity 'event_type' must be a string.")
+                ev_actor = validate_optional_text(ev.get("actor")) or actor_clean
+                ev_summary = ev.get("summary") if ev.get("summary") is not None else ""
+                if not isinstance(ev_summary, str):
+                    raise ValidationError("Imported activity 'summary' must be a string.")
+                ev_changes = ev.get("changes")
+                if ev_changes is not None and not isinstance(ev_changes, list):
+                    raise ValidationError("Imported activity 'changes' must be a list.")
+                ev_created = normalize_timestamp_utc(ev.get("created_at"), "activity.created_at", default=created_at)
+                self._log_activity(
+                    cur,
+                    next_num,
+                    ev_type,
+                    ev_actor,
+                    ev_summary,
+                    ev_changes if isinstance(ev_changes, list) else [],
+                    created_at=ev_created,
+                )
+        else:
+            self._log_activity(
+                cur,
+                next_num,
+                "issue_created",
+                actor_clean,
+                f"Issue #{next_num} created",
+                [{"field": "status", "old": None, "new": clean_status}],
+                created_at=created_at,
+            )
+
+        self._sync_fts(cur, next_num)
+        return next_num, has_restored_activity
+
     def restore_imported_issue(
         self,
         item: dict[str, Any],
@@ -3130,213 +3476,86 @@ class IssueStore:
         actor: str | None = None,
     ) -> tuple[int, bool]:
         """Transactionally restore an imported issue with attachments, comments, timestamps, and activity."""
-        clean_summary = validate_summary(item.get("summary"))
-        clean_desc_html, desc_text, desc_images = validate_mandatory_rich_text(
-            desc_html, field_label="Description"
-        )
-        clean_status = validate_enum(item.get("status") or DEFAULT_STATUS, VALID_STATUSES, "status")
-        clean_priority = validate_enum(item.get("priority") or DEFAULT_PRIORITY, VALID_PRIORITIES, "priority")
-        clean_type = validate_enum(item.get("issue_type") or DEFAULT_ISSUE_TYPE, VALID_ISSUE_TYPES, "issue_type")
-        clean_labels = normalize_label_list(item.get("labels"))
-        clean_assignee = validate_optional_text(item.get("assignee"))
-        clean_reporter = validate_optional_text(item.get("reporter")) or validate_optional_text(actor)
-        clean_milestone = validate_optional_text(item.get("milestone"))
-        clean_due_date = validate_iso_date(item.get("due_date"), "due_date")
-        actor_clean = (actor or clean_reporter or "anonymous").strip() or "anonymous"
-
-        now = utc_now_iso()
-        created_at = str(item.get("created_at") or "").strip() or now
-        updated_at = str(item.get("updated_at") or "").strip() or created_at
-        if clean_status == "closed":
-            closed_at = str(item.get("closed_at") or "").strip() or updated_at
-        else:
-            closed_at = None
-        archived_flag = 1 if item.get("archived") else 0
-
-        validated_comments: list[tuple[dict[str, Any], str, str, list[dict[str, Any]]]] = []
-        for c_obj, rewritten_body in comment_bodies:
-            c_html, c_text, c_imgs = validate_mandatory_rich_text(rewritten_body, field_label="Comment")
-            validated_comments.append((c_obj, c_html, c_text, c_imgs))
-
         with self._lock:
             cur = self._begin_immediate()
             try:
-                row_cnt = cur.execute("SELECT value FROM counters WHERE name = 'issue_number';").fetchone()
-                next_num = int(row_cnt["value"]) + 1 if row_cnt else 1
-                cur.execute(
-                    "INSERT OR REPLACE INTO counters (name, value) VALUES ('issue_number', ?);",
-                    (next_num,),
+                res = self._restore_imported_issue_cur(
+                    cur,
+                    item,
+                    desc_html=desc_html,
+                    asset_map=asset_map,
+                    comment_bodies=comment_bodies,
+                    cloned_from_mapped=cloned_from_mapped,
+                    actor=actor,
                 )
-                cur.execute(
-                    """
-                    INSERT INTO issues (
-                        number, summary, description, description_text, description_images_json,
-                        status, priority, issue_type, assignee, reporter, milestone, due_date,
-                        archived, cloned_from, created_at, updated_at, closed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                    """,
-                    (
-                        next_num,
-                        clean_summary,
-                        clean_desc_html,
-                        desc_text,
-                        json.dumps(desc_images),
-                        clean_status,
-                        clean_priority,
-                        clean_type,
-                        clean_assignee,
-                        clean_reporter,
-                        clean_milestone,
-                        clean_due_date,
-                        archived_flag,
-                        cloned_from_mapped,
-                        created_at,
-                        updated_at,
-                        closed_at,
-                    ),
-                )
-                if clean_labels:
-                    self._set_issue_labels(cur, next_num, clean_labels, created_at)
-
-                comment_id_map: dict[int, int] = {}
-                comment_objs_with_new_id: list[tuple[dict[str, Any], int]] = []
-                for c_obj, c_html, c_text, c_imgs in validated_comments:
-                    c_author = validate_optional_text(c_obj.get("author")) or actor_clean
-                    c_created = str(c_obj.get("created_at") or "").strip() or created_at
-                    c_updated = str(c_obj.get("updated_at") or "").strip() or c_created
-                    c_edited = 1 if c_obj.get("is_edited") else 0
-                    cur.execute(
-                        """
-                        INSERT INTO comments (issue_number, author, body, body_text, images_json, is_edited, created_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?);
-                        """,
-                        (next_num, c_author, c_html, c_text, json.dumps(c_imgs), c_edited, c_created, c_updated),
-                    )
-                    new_cid = int(cur.lastrowid)
-                    if isinstance(c_obj.get("id"), int):
-                        comment_id_map[int(c_obj["id"])] = new_cid
-                    comment_objs_with_new_id.append((c_obj, new_cid))
-
-                seen_restored_atts: set[tuple[str, int]] = set()
-                for att in item.get("attachments") or []:
-                    if not isinstance(att, dict):
-                        continue
-                    old_aid = str(att.get("asset_id") or "").strip()
-                    new_aid = asset_map.get(old_aid, old_aid)
-                    if not new_aid:
-                        continue
-                    old_cid = att.get("comment_id")
-                    mapped_cid = comment_id_map.get(int(old_cid)) if isinstance(old_cid, int) else None
-                    if old_cid is not None and mapped_cid is None:
-                        continue
-                    asset_row = cur.execute(
-                        "SELECT * FROM assets WHERE asset_id = ?;",
-                        (new_aid,),
-                    ).fetchone()
-                    if asset_row is None:
-                        continue
-                    fname = sanitize_attachment_filename(
-                        att.get("filename") or asset_row["original_filename"]
-                    )
-                    cur.execute(
-                        """
-                        INSERT INTO issue_attachments (
-                            issue_number, comment_id, asset_id, filename, mime_type,
-                            size_bytes, sha256, description, uploaded_by, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                        """,
-                        (
-                            next_num,
-                            mapped_cid,
-                            new_aid,
-                            fname,
-                            att.get("mime_type") or asset_row["mime_type"],
-                            int(asset_row["size_bytes"]),
-                            asset_row["sha256"],
-                            str(att.get("description") or ""),
-                            validate_optional_text(att.get("uploaded_by")) or actor_clean,
-                            str(att.get("created_at") or "").strip() or created_at,
-                        ),
-                    )
-                    if isinstance(att.get("id"), int):
-                        seen_restored_atts.add((new_aid, int(att["id"])))
-
-                for c_obj, new_cid in comment_objs_with_new_id:
-                    c_author = validate_optional_text(c_obj.get("author")) or actor_clean
-                    c_created = str(c_obj.get("created_at") or "").strip() or created_at
-                    for catt in c_obj.get("attachments") or []:
-                        if not isinstance(catt, dict):
-                            continue
-                        old_aid = str(catt.get("asset_id") or "").strip()
-                        new_aid = asset_map.get(old_aid, old_aid)
-                        if not new_aid:
-                            continue
-                        if isinstance(catt.get("id"), int) and (new_aid, int(catt["id"])) in seen_restored_atts:
-                            continue
-                        asset_row = cur.execute(
-                            "SELECT * FROM assets WHERE asset_id = ?;",
-                            (new_aid,),
-                        ).fetchone()
-                        if asset_row is None:
-                            continue
-                        fname = sanitize_attachment_filename(
-                            catt.get("filename") or asset_row["original_filename"]
-                        )
-                        cur.execute(
-                            """
-                            INSERT INTO issue_attachments (
-                                issue_number, comment_id, asset_id, filename, mime_type,
-                                size_bytes, sha256, description, uploaded_by, created_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                            """,
-                            (
-                                next_num,
-                                new_cid,
-                                new_aid,
-                                fname,
-                                catt.get("mime_type") or asset_row["mime_type"],
-                                int(asset_row["size_bytes"]),
-                                asset_row["sha256"],
-                                str(catt.get("description") or ""),
-                                validate_optional_text(catt.get("uploaded_by")) or c_author,
-                                str(catt.get("created_at") or "").strip() or c_created,
-                            ),
-                        )
-                        if isinstance(catt.get("id"), int):
-                            seen_restored_atts.add((new_aid, int(catt["id"])))
-
-                raw_activity = item.get("activity")
-                has_restored_activity = isinstance(raw_activity, list) and len(raw_activity) > 0
-                if has_restored_activity:
-                    for ev in raw_activity:
-                        if not isinstance(ev, dict):
-                            continue
-                        self._log_activity(
-                            cur,
-                            next_num,
-                            str(ev.get("event_type") or "issue_updated"),
-                            ev.get("actor") or actor_clean,
-                            str(ev.get("summary") or ""),
-                            ev.get("changes") if isinstance(ev.get("changes"), list) else [],
-                            created_at=str(ev.get("created_at") or "").strip() or created_at,
-                        )
-                else:
-                    self._log_activity(
-                        cur,
-                        next_num,
-                        "issue_created",
-                        actor_clean,
-                        f"Issue #{next_num} created",
-                        [{"field": "status", "old": None, "new": clean_status}],
-                        created_at=created_at,
-                    )
-
-                self._sync_fts(cur, next_num)
                 cur.execute("COMMIT;")
-                return next_num, has_restored_activity
+                return res
             except Exception:
                 cur.execute("ROLLBACK;")
                 raise
+
+    def _restore_imported_relationship_cur(
+        self,
+        cur: sqlite3.Cursor,
+        source_number: int,
+        relation_type: str,
+        target_number: int,
+        *,
+        created_at: str | None = None,
+        log_source_activity: bool = False,
+        log_target_activity: bool = False,
+        actor: str | None = None,
+    ) -> None:
+        num = parse_issue_number(source_number)
+        t_num = parse_issue_number(target_number)
+        rt = validate_enum(relation_type, VALID_RELATIONSHIP_TYPES, "relation_type")
+        if num == t_num:
+            return
+        actor_clean = _clean_actor(actor)
+        self._ensure_issue_exists(cur, num)
+        self._ensure_issue_exists(cur, t_num)
+        inv_rt = INVERSE_RELATIONSHIP_MAP.get(rt)
+        dup = cur.execute(
+            "SELECT id FROM issue_relationships WHERE source_number = ? AND relation_type = ? AND target_number = ?;",
+            (num, rt, t_num),
+        ).fetchone()
+        inv_dup = (
+            cur.execute(
+                "SELECT id FROM issue_relationships WHERE source_number = ? AND relation_type = ? AND target_number = ?;",
+                (t_num, inv_rt, num),
+            ).fetchone()
+            if inv_rt
+            else None
+        )
+        if dup is None and inv_dup is None:
+            ts = normalize_timestamp_utc(created_at, "relationship.created_at", default=utc_now_iso())
+            cur.execute(
+                """
+                INSERT INTO issue_relationships (source_number, relation_type, target_number, created_at)
+                VALUES (?, ?, ?, ?);
+                """,
+                (num, rt, t_num, ts),
+            )
+            if log_source_activity:
+                self._log_activity(
+                    cur,
+                    num,
+                    "relationship_added",
+                    actor_clean,
+                    f"Linked #{num} {rt} #{t_num}",
+                    [{"field": "relationship", "old": None, "new": f"{rt} #{t_num}"}],
+                    created_at=ts,
+                )
+            if log_target_activity:
+                self._log_activity(
+                    cur,
+                    t_num,
+                    "relationship_added",
+                    actor_clean,
+                    f"Linked #{t_num} {inv_rt or rt} #{num}",
+                    [{"field": "relationship", "old": None, "new": f"{inv_rt or rt} #{num}"}],
+                    created_at=ts,
+                )
 
     def restore_imported_relationship(
         self,
@@ -3344,63 +3563,150 @@ class IssueStore:
         relation_type: str,
         target_number: int,
         *,
+        created_at: str | None = None,
         log_activity: bool = False,
+        log_source_activity: bool | None = None,
+        log_target_activity: bool | None = None,
         actor: str | None = None,
     ) -> None:
         """Restore a relationship between imported issues without clobbering restored timestamps/activity."""
         num = parse_issue_number(source_number)
         t_num = parse_issue_number(target_number)
-        rt = validate_enum(relation_type, VALID_RELATIONSHIP_TYPES, "relation_type")
         if num == t_num:
             return
-        actor_clean = (actor or "").strip() or "anonymous"
+        eff_src = log_activity if log_source_activity is None else log_source_activity
+        eff_tgt = log_activity if log_target_activity is None else log_target_activity
         with self._lock:
             cur = self._begin_immediate()
             try:
-                self._ensure_issue_exists(cur, num)
-                self._ensure_issue_exists(cur, t_num)
-                inv_rt = INVERSE_RELATIONSHIP_MAP.get(rt)
-                dup = cur.execute(
-                    "SELECT id FROM issue_relationships WHERE source_number = ? AND relation_type = ? AND target_number = ?;",
-                    (num, rt, t_num),
-                ).fetchone()
-                inv_dup = (
-                    cur.execute(
-                        "SELECT id FROM issue_relationships WHERE source_number = ? AND relation_type = ? AND target_number = ?;",
-                        (t_num, inv_rt, num),
-                    ).fetchone()
-                    if inv_rt
-                    else None
+                self._restore_imported_relationship_cur(
+                    cur,
+                    num,
+                    relation_type,
+                    t_num,
+                    created_at=created_at,
+                    log_source_activity=eff_src,
+                    log_target_activity=eff_tgt,
+                    actor=actor,
                 )
-                if dup is None and inv_dup is None:
-                    now = utc_now_iso()
-                    cur.execute(
-                        """
-                        INSERT INTO issue_relationships (source_number, relation_type, target_number, created_at)
-                        VALUES (?, ?, ?, ?);
-                        """,
-                        (num, rt, t_num, now),
-                    )
-                    if log_activity:
-                        self._log_activity(
-                            cur,
-                            num,
-                            "relationship_added",
-                            actor_clean,
-                            f"Linked #{num} {rt} #{t_num}",
-                            [{"field": "relationship", "old": None, "new": f"{rt} #{t_num}"}],
-                            created_at=now,
-                        )
-                        self._log_activity(
-                            cur,
-                            t_num,
-                            "relationship_added",
-                            actor_clean,
-                            f"Linked #{t_num} {inv_rt or rt} #{num}",
-                            [{"field": "relationship", "old": None, "new": f"{inv_rt or rt} #{num}"}],
-                            created_at=now,
-                        )
                 cur.execute("COMMIT;")
             except Exception:
                 cur.execute("ROLLBACK;")
+                raise
+
+    def import_issues_bundle(
+        self,
+        *,
+        labels: Sequence[dict[str, Any]],
+        assets: Sequence[dict[str, Any]],
+        issues: Sequence[dict[str, Any]],
+        rewrite_html: Any,
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically import labels, assets, issues, cloned_from links, and relationships in one transaction."""
+        clean_actor = validate_optional_text(actor)
+        written_asset_paths: list[Path] = []
+        now = utc_now_iso()
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                if labels:
+                    self._restore_imported_labels_cur(cur, labels)
+
+                asset_map: dict[str, str] = {}
+                for asset in assets:
+                    old_id = asset["old_id"]
+                    raw_bytes = asset["raw_bytes"]
+                    clean_filename = asset["filename"]
+                    mime = asset["mime"]
+                    safe_ext = asset["safe_ext"]
+                    alt = asset["alt"]
+                    new_id = f"{uuid.uuid4().hex}{safe_ext}"
+                    sha256 = hashlib.sha256(raw_bytes).hexdigest()
+                    size_bytes = len(raw_bytes)
+                    dest = self._assets_dir / new_id
+                    dest.write_bytes(raw_bytes)
+                    written_asset_paths.append(dest)
+                    cur.execute(
+                        """
+                        INSERT INTO assets (asset_id, original_filename, mime_type, size_bytes, sha256, alt, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?);
+                        """,
+                        (new_id, clean_filename, mime, size_bytes, sha256, alt, now),
+                    )
+                    asset_map[old_id] = new_id
+
+                old_to_new_number: dict[int, int] = {}
+                created_numbers: list[int] = []
+                pending_relationships: list[tuple[int, str, int, str | None]] = []
+                pending_cloned_from: list[tuple[int, int]] = []
+                issue_has_activity: dict[int, bool] = {}
+
+                for entry in issues:
+                    item = entry["item"]
+                    desc_raw = entry["desc_raw"]
+                    if isinstance(desc_raw, str):
+                        desc_raw = rewrite_html(desc_raw, asset_map)
+                    comment_bodies: list[tuple[dict[str, Any], str]] = []
+                    for comment, body_raw in entry["comment_entries"]:
+                        rewritten = rewrite_html(body_raw, asset_map) if isinstance(body_raw, str) else body_raw
+                        comment_bodies.append((comment, rewritten))
+
+                    old_cf = entry["old_cf"]
+                    cloned_from_mapped = old_to_new_number.get(old_cf) if old_cf is not None else None
+
+                    new_num, has_restored_activity = self._restore_imported_issue_cur(
+                        cur,
+                        item,
+                        desc_html=desc_raw,
+                        asset_map=asset_map,
+                        comment_bodies=comment_bodies,
+                        cloned_from_mapped=cloned_from_mapped,
+                        actor=clean_actor,
+                    )
+                    created_numbers.append(new_num)
+                    issue_has_activity[new_num] = has_restored_activity
+                    old_num = entry["old_num"]
+                    if old_num is not None:
+                        old_to_new_number[old_num] = new_num
+                    if old_cf is not None and old_cf not in old_to_new_number:
+                        pending_cloned_from.append((new_num, old_cf))
+                    for rt, tgt, rel_created_at in entry["outbound_rels"]:
+                        pending_relationships.append((new_num, rt, tgt, rel_created_at))
+
+                for new_num, old_cf in pending_cloned_from:
+                    mapped_cf = old_to_new_number.get(old_cf)
+                    if mapped_cf is not None and mapped_cf != new_num:
+                        cur.execute(
+                            "UPDATE issues SET cloned_from = ? WHERE number = ?;",
+                            (mapped_cf, new_num),
+                        )
+
+                for src_new, rt, old_tgt, rel_created_at in pending_relationships:
+                    tgt_new = old_to_new_number.get(old_tgt)
+                    if tgt_new and tgt_new != src_new:
+                        self._restore_imported_relationship_cur(
+                            cur,
+                            src_new,
+                            rt,
+                            tgt_new,
+                            created_at=rel_created_at,
+                            log_source_activity=not issue_has_activity.get(src_new, False),
+                            log_target_activity=not issue_has_activity.get(tgt_new, False),
+                            actor=clean_actor,
+                        )
+
+                imported_issues = [
+                    self._build_issue_detail(cur, self._ensure_issue_exists(cur, num))
+                    for num in created_numbers
+                ]
+                cur.execute("COMMIT;")
+                return {
+                    "imported_count": len(created_numbers),
+                    "imported_numbers": created_numbers,
+                    "issues": imported_issues,
+                }
+            except Exception:
+                cur.execute("ROLLBACK;")
+                self._unlink_paths(written_asset_paths)
                 raise

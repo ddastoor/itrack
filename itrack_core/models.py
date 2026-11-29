@@ -7,7 +7,8 @@ from pathlib import Path
 import re
 from typing import Any
 
-VERSION: str = "1.1.0"
+VERSION: str = "1.1.1"
+MAX_SQLITE_INT: int = (1 << 63) - 1
 
 VALID_STATUSES: tuple[str, ...] = ("open", "in_progress", "blocked", "resolved", "closed")
 DEFAULT_STATUS: str = "open"
@@ -119,11 +120,11 @@ def utc_now_iso() -> str:
 
 
 def parse_issue_number(raw: int | str) -> int:
-    """Accept positive int or '#<int>' string; raise ValidationError otherwise."""
+    """Accept positive int or '#<int>' string within SQLite 64-bit integer range; raise ValidationError otherwise."""
     if isinstance(raw, bool):
         raise ValidationError("Issue number must be a positive integer.")
     if isinstance(raw, int):
-        if raw <= 0:
+        if raw <= 0 or raw > MAX_SQLITE_INT:
             raise ValidationError(f"Invalid issue number '{raw}': must be a positive integer.")
         return raw
     if not isinstance(raw, str):
@@ -131,27 +132,27 @@ def parse_issue_number(raw: int | str) -> int:
     cleaned = raw.strip()
     if cleaned.startswith("#"):
         cleaned = cleaned[1:].strip()
-    if not cleaned or not cleaned.isdigit():
+    if not cleaned or not (cleaned.isascii() and cleaned.isdigit()):
         raise ValidationError(f"Invalid issue number '{raw}': expected positive integer or '#N'.")
     val = int(cleaned)
-    if val <= 0:
+    if val <= 0 or val > MAX_SQLITE_INT:
         raise ValidationError(f"Invalid issue number '{raw}': must be greater than zero.")
     return val
 
 
 def parse_positive_int(raw: int | str, field_name: str = "id") -> int:
-    """Parse a positive integer identifier or raise ValidationError."""
+    """Parse a positive integer identifier within SQLite 64-bit range or raise ValidationError."""
     if isinstance(raw, bool):
         raise ValidationError(f"Invalid {field_name}: must be a positive integer.")
     if isinstance(raw, int):
-        if raw <= 0:
+        if raw <= 0 or raw > MAX_SQLITE_INT:
             raise ValidationError(f"Invalid {field_name} '{raw}': must be a positive integer.")
         return raw
     if isinstance(raw, str):
         cleaned = raw.strip()
-        if cleaned.isdigit():
+        if cleaned and cleaned.isascii() and cleaned.isdigit():
             val = int(cleaned)
-            if val > 0:
+            if 0 < val <= MAX_SQLITE_INT:
                 return val
     raise ValidationError(f"Invalid {field_name} '{raw}': must be a positive integer.")
 
@@ -184,6 +185,27 @@ def validate_iso_date(raw: str | None, field_name: str = "due_date") -> str | No
     except ValueError as exc:
         raise ValidationError(f"Invalid {field_name} '{raw}': {exc}") from exc
     return cleaned
+
+
+def normalize_timestamp_utc(raw: Any, field_name: str = "timestamp", default: str | None = None) -> str:
+    """Validate and normalize an ISO-8601 timestamp string to UTC `%Y-%m-%dT%H:%M:%S.%fZ`."""
+    if raw is None:
+        return default if default is not None else utc_now_iso()
+    if not isinstance(raw, str):
+        raise ValidationError(f"Invalid {field_name}: expected an ISO-8601 timestamp string.")
+    cleaned = raw.strip()
+    if not cleaned:
+        return default if default is not None else utc_now_iso()
+    iso_candidate = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
+    try:
+        parsed = dt.datetime.fromisoformat(iso_candidate)
+    except ValueError as exc:
+        raise ValidationError(f"Invalid {field_name} '{raw}': expected ISO-8601 timestamp.") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    else:
+        parsed = parsed.astimezone(dt.timezone.utc)
+    return parsed.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def normalize_filter_bound(raw: str | None, *, is_upper: bool, field_name: str) -> str | None:
@@ -272,9 +294,13 @@ def validate_label_name(raw: str) -> str:
 
 def validate_hex_color(raw: str | None, default: str = "#3b82f6") -> str:
     """Validate CSS hex color string."""
-    if raw is None or not str(raw).strip():
+    if raw is None:
         return default
-    cleaned = str(raw).strip()
+    if not isinstance(raw, str):
+        raise ValidationError("Invalid color: expected a #RGB or #RRGGBB hex color string.")
+    cleaned = raw.strip()
+    if not cleaned:
+        return default
     if not _HEX_COLOR_RE.match(cleaned):
         raise ValidationError(f"Invalid color '{raw}': expected #RGB or #RRGGBB hex color.")
     return cleaned.lower()
@@ -287,13 +313,19 @@ def normalize_label_list(raw: Any) -> list[str]:
     items: list[str] = []
     if isinstance(raw, str):
         candidates = [part.strip() for part in raw.split(",")]
-    else:
+    elif isinstance(raw, (list, tuple, set)):
         candidates = []
         for entry in raw:
-            if isinstance(entry, str) and "," in entry:
+            if entry is None:
+                continue
+            if not isinstance(entry, str):
+                raise ValidationError("Each label must be a string.")
+            if "," in entry:
                 candidates.extend(part.strip() for part in entry.split(","))
-            elif entry is not None:
-                candidates.append(str(entry).strip())
+            else:
+                candidates.append(entry.strip())
+    else:
+        raise ValidationError("Labels must be a comma-separated string or list of strings.")
     seen: set[str] = set()
     for cand in candidates:
         if not cand:
@@ -346,7 +378,7 @@ FEATURES_CATALOG: list[dict[str, str]] = [
     {
         "slug": "full-text-search",
         "title": "Full-Text Search",
-        "description": "Searches across issue number, summary, rich-text description text, image alt text, and comments while preserving pagination.",
+        "description": "Searches across issue number, summary, rich-text description text, image alt text, attachment filenames, and comments while preserving pagination.",
         "ui_location": "Search bar at top of Issues list",
         "cli_command": "itrack.py search <QUERY> [--page N] [--per-page N]",
     },

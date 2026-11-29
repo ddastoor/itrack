@@ -65,8 +65,13 @@ def _validate_host(host: str) -> str:
     if not isinstance(host, str):
         raise ValidationError("Host must be a non-empty string.")
     cleaned = host.strip()
-    if not cleaned or any(ch.isspace() for ch in cleaned):
-        raise ValidationError(f"Invalid host '{host}': must be a non-empty hostname or IP without whitespace.")
+    if not cleaned or any(ch.isspace() for ch in cleaned) or "/" in cleaned:
+        raise ValidationError(f"Invalid host '{host}': must be a non-empty hostname or IP without whitespace or '/'.")
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        inner = cleaned[1:-1].strip()
+        if not inner or ":" not in inner:
+            raise ValidationError(f"Invalid IPv6 host literal '{host}'.")
+        return inner
     return cleaned
 
 
@@ -284,11 +289,11 @@ def _check_health(
                 payload = json.loads(resp.read().decode("utf-8"))
         if not isinstance(payload, dict) or payload.get("status") != "ok":
             return False
-        if expected_data_dir is not None and "data_dir" in payload:
-            if Path(str(payload["data_dir"])).resolve() != expected_data_dir.resolve():
+        if expected_data_dir is not None:
+            if "data_dir" not in payload or Path(str(payload["data_dir"])).resolve() != expected_data_dir.resolve():
                 return False
-        if expected_pid is not None and "pid" in payload:
-            if payload["pid"] != expected_pid:
+        if expected_pid is not None:
+            if payload.get("pid") != expected_pid:
                 return False
         return True
     except Exception:
@@ -749,12 +754,20 @@ def restart_server(
         prev_host = prev_meta.get("host") if isinstance(prev_meta, dict) else None
         prev_port = prev_meta.get("port") if isinstance(prev_meta, dict) else None
 
-        eff_host = host if host is not None else (prev_host if isinstance(prev_host, str) and prev_host.strip() else DEFAULT_SERVER_HOST)
-        eff_port = (
-            port
-            if port is not None
-            else (prev_port if isinstance(prev_port, int) and not isinstance(prev_port, bool) and prev_port > 0 else DEFAULT_SERVER_PORT)
+        valid_prev_host = DEFAULT_SERVER_HOST
+        if isinstance(prev_host, str):
+            try:
+                valid_prev_host = _validate_host(prev_host)
+            except ValidationError:
+                valid_prev_host = DEFAULT_SERVER_HOST
+        valid_prev_port = (
+            prev_port
+            if isinstance(prev_port, int) and not isinstance(prev_port, bool) and 0 < prev_port <= 65535
+            else DEFAULT_SERVER_PORT
         )
+
+        eff_host = _validate_host(host) if host is not None else valid_prev_host
+        eff_port = port if port is not None else valid_prev_port
 
         stop_res = _stop_server_unlocked(paths, timeout=stop_timeout)
         start_res = _start_server_unlocked(

@@ -54,13 +54,17 @@ _CANONICAL_TAG_MAP: dict[str, str] = {
 }
 
 _VOID_TAGS: frozenset[str] = frozenset({"br", "hr", "img"})
+_HTML_VOID_TAGS: frozenset[str] = frozenset(
+    {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+)
 _DROP_CONTENT_TAGS: frozenset[str] = frozenset(
-    {"script", "style", "iframe", "object", "embed", "svg", "math", "noscript", "template"}
+    {"script", "style", "iframe", "object", "svg", "math", "noscript", "template"}
 )
 _BLOCK_TAGS: frozenset[str] = frozenset(
     {"p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "ul", "ol", "li", "pre", "hr"}
 )
 _CTRL_WS_RE = re.compile(r"[\x00-\x20]+")
+_CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _ASSET_PATH_RE = re.compile(r"^/api/assets/[A-Za-z0-9._-]+$")
 _DATA_IMG_RE = re.compile(
     r"^data:image/(?:png|jpeg|jpg|gif|webp|bmp|svg\+xml);base64,[A-Za-z0-9+/=\s]+$",
@@ -71,14 +75,14 @@ _ASSET_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _HTML_HINT_RE = re.compile(r"<\s*/?\s*[a-zA-Z][a-zA-Z0-9-]*\b[^>]*>")
 
 _MD_ENGINE = (
-    MarkdownIt("commonmark", {"html": True, "breaks": True}).enable("strikethrough").disable("code")
+    MarkdownIt("commonmark", {"html": True, "breaks": True}).enable("strikethrough").disable(["code", "reference"])
     if MarkdownIt is not None
     else None
 )
 
 
 def _is_safe_link_href(raw_href: str) -> str | None:
-    cleaned = raw_href.strip()
+    cleaned = _CTRL_CHAR_RE.sub("", raw_href).strip()
     if not cleaned:
         return None
     normalized = _CTRL_WS_RE.sub("", cleaned).lower()
@@ -88,7 +92,7 @@ def _is_safe_link_href(raw_href: str) -> str | None:
 
 
 def _is_safe_img_src(raw_src: str) -> str | None:
-    cleaned = raw_src.strip()
+    cleaned = _CTRL_CHAR_RE.sub("", raw_src).strip()
     if not cleaned:
         return None
     normalized = _CTRL_WS_RE.sub("", cleaned)
@@ -102,6 +106,10 @@ def _is_safe_img_src(raw_src: str) -> str | None:
     return None
 
 
+if _MD_ENGINE is not None:
+    _MD_ENGINE.validateLink = lambda url: bool(_is_safe_link_href(url) or _is_safe_img_src(url))  # type: ignore[method-assign]
+
+
 class _SanitizingHTMLParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -112,7 +120,7 @@ class _SanitizingHTMLParser(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag_l = _CANONICAL_TAG_MAP.get(tag.lower(), tag.lower())
         if self._drop_stack:
-            if tag_l not in _VOID_TAGS:
+            if tag_l not in _HTML_VOID_TAGS:
                 self._drop_stack.append(tag_l)
             return
         if tag_l in _DROP_CONTENT_TAGS:
@@ -170,9 +178,11 @@ class _SanitizingHTMLParser(HTMLParser):
         self._open_tags.append(tag_l)
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        self.handle_starttag(tag, attrs)
         tag_l = _CANONICAL_TAG_MAP.get(tag.lower(), tag.lower())
-        if not self._drop_stack and tag_l in ALLOWED_TAGS and tag_l not in _VOID_TAGS:
+        if self._drop_stack or tag_l in _DROP_CONTENT_TAGS:
+            return
+        self.handle_starttag(tag, attrs)
+        if tag_l in ALLOWED_TAGS and tag_l not in _VOID_TAGS:
             if self._open_tags and self._open_tags[-1] == tag_l:
                 self._open_tags.pop()
                 self.parts.append(f"</{tag_l}>")
@@ -221,7 +231,32 @@ def sanitize_rich_html(raw_html: str) -> str:
 
 def _looks_like_full_html(raw: str) -> bool:
     stripped = raw.lstrip()
-    if stripped.startswith(("<p>", "<p ", "<div>", "<div ", "<h1", "<h2", "<h3", "<h4", "<h5", "<h6", "<ul>", "<ol>", "<blockquote>", "<pre>")):
+    if stripped.startswith(
+        (
+            "<p>",
+            "<p ",
+            "<div>",
+            "<div ",
+            "<h1",
+            "<h2",
+            "<h3",
+            "<h4",
+            "<h5",
+            "<h6",
+            "<ul>",
+            "<ul ",
+            "<ol>",
+            "<ol ",
+            "<blockquote>",
+            "<blockquote ",
+            "<pre>",
+            "<pre ",
+            "<hr",
+            "<img ",
+            "<img>",
+            "<br",
+        )
+    ):
         return True
     return False
 
@@ -354,9 +389,10 @@ class _TextAndImageExtractor(HTMLParser):
             src = attr_map.get("src", "").strip()
             alt = attr_map.get("alt", "")
             asset_id = attr_map.get("data-asset-id", "").strip() or None
-            if src.startswith("/api/assets/"):
+            m_asset = re.search(r"/api/assets/([A-Za-z0-9._-]+)$", src)
+            if m_asset:
                 kind = "asset"
-                asset_id = asset_id or src[len("/api/assets/") :]
+                asset_id = m_asset.group(1)
             elif src.lower().startswith("data:image/"):
                 kind = "data_uri"
             else:
@@ -386,7 +422,7 @@ def extract_visible_text_and_images(sanitized_html: str) -> tuple[str, list[dict
     parser = _TextAndImageExtractor()
     parser.feed(sanitized_html or "")
     parser.close()
-    raw_text = "".join(parser.chunks).replace("\xa0", " ")
+    raw_text = "".join(parser.chunks).replace("\xa0", " ").replace("\u200b", "")
     lines = [" ".join(line.split()) for line in raw_text.splitlines()]
     visible_text = "\n".join(line for line in lines if line).strip()
     return visible_text, parser.images
@@ -395,17 +431,19 @@ def extract_visible_text_and_images(sanitized_html: str) -> tuple[str, list[dict
 def has_meaningful_rich_content(sanitized_html: str) -> bool:
     """Return True iff visible plain text is non-empty or at least one valid image is present."""
     visible_text, images = extract_visible_text_and_images(sanitized_html)
-    return bool(visible_text.replace("\xa0", " ").strip() or len(images) > 0)
+    return bool(visible_text.replace("\xa0", " ").replace("\u200b", "").strip() or len(images) > 0)
 
 
 def validate_mandatory_rich_text(
     raw: str | None,
     field_label: str = "Description",
+    *,
+    allow_markdown: bool = True,
 ) -> tuple[str, str, list[dict[str, Any]]]:
     """Normalize, sanitize, and validate non-empty rich text; return (html, search_text, images)."""
     if raw is None or not isinstance(raw, str):
         raise ValidationError(f"{field_label} is required and cannot be empty.")
-    sanitized = markdown_or_html_to_safe_html(raw)
+    sanitized = markdown_or_html_to_safe_html(raw) if allow_markdown else sanitize_rich_html(raw)
     if not has_meaningful_rich_content(sanitized):
         raise ValidationError(
             f"{field_label} cannot be empty, whitespace-only, or empty markup without text or images."
@@ -424,6 +462,7 @@ class _CliRichRenderer(HTMLParser):
         self._in_pre = False
         self._link_href: str | None = None
         self._in_blockquote = False
+        self._blockquote_started = False
 
     def _ensure_blank_line(self) -> None:
         joined = "".join(self.out)
@@ -448,11 +487,20 @@ class _CliRichRenderer(HTMLParser):
             level = int(tag_l[1])
             self.out.append("#" * level + " ")
         elif tag_l in ("p", "div"):
-            if self._list_stack or self._in_blockquote:
+            if self._list_stack:
+                return
+            if self._in_blockquote:
+                if self._blockquote_started:
+                    self._ensure_newline()
+                    self.out.append("> ")
                 return
             self._ensure_blank_line()
         elif tag_l == "br":
-            self.out.append("\n")
+            if self._in_blockquote:
+                self.out.append("\n> ")
+                self._blockquote_started = True
+            else:
+                self.out.append("\n")
         elif tag_l == "hr":
             self._ensure_blank_line()
             self.out.append("---\n\n")
@@ -474,6 +522,7 @@ class _CliRichRenderer(HTMLParser):
         elif tag_l == "blockquote":
             self._ensure_blank_line()
             self._in_blockquote = True
+            self._blockquote_started = False
             self.out.append("> ")
         elif tag_l == "ul":
             self._ensure_newline()
@@ -510,6 +559,8 @@ class _CliRichRenderer(HTMLParser):
         if tag_l in ("h1", "h2", "h3", "h4", "h5", "h6", "p", "div"):
             if not self._list_stack and not self._in_blockquote:
                 self._ensure_blank_line()
+            elif self._in_blockquote and not self._list_stack:
+                self._blockquote_started = True
         elif tag_l in ("strong", "b"):
             self.out.append("**")
         elif tag_l in ("em", "i"):
@@ -528,6 +579,7 @@ class _CliRichRenderer(HTMLParser):
                 self.out.append("`")
         elif tag_l == "blockquote":
             self._in_blockquote = False
+            self._blockquote_started = False
             self._ensure_blank_line()
         elif tag_l in ("ul", "ol"):
             if self._list_stack:
@@ -544,6 +596,8 @@ class _CliRichRenderer(HTMLParser):
         if self._in_pre:
             self.out.append(data)
         elif self._in_blockquote:
+            if data:
+                self._blockquote_started = True
             self.out.append(data.replace("\n", "\n> "))
         else:
             self.out.append(data)

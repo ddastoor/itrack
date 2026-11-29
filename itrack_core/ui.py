@@ -1096,6 +1096,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
     stagedCommentAttachments: [],
     editMarkedRemoveAttachmentIds: new Set(),
     editCommentMarkedRemoveIds: new Set(),
+    listReqSeq: 0,
+    detailReqSeq: 0,
   };
 
   const editors = {};
@@ -1194,6 +1196,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
     if (editAttInput) editAttInput.value = "";
     const editAttList = byTestId("edit-attachments-list");
     if (editAttList) editAttList.innerHTML = "";
+    if (editors["edit-desc"]) editors["edit-desc"].discardUploads();
 
     clearModalError("attachment-upload-error");
     const attFileInput = byTestId("attachment-file-input");
@@ -1202,13 +1205,25 @@ _SPA_HTML = r"""<!DOCTYPE html>
     if (attDescInput) attDescInput.value = "";
 
     byTestId("detail-add-label-input").value = "";
+    const relTypeSel = byTestId("relationship-type-select");
+    if (relTypeSel) relTypeSel.value = "blocks";
     byTestId("relationship-target-input").value = "";
+    if (state.editingCommentId !== null) {
+      const edKey = `edit-comment-${state.editingCommentId}`;
+      if (editors[edKey]) {
+        editors[edKey].discardUploads();
+        delete editors[edKey];
+      }
+    }
     state.editingCommentId = null;
     state.editCommentMarkedRemoveIds.clear();
 
     if (clearComposer) {
       byTestId("comment-author-input").value = "";
-      if (editors["new-comment"]) editors["new-comment"].clear();
+      if (editors["new-comment"]) {
+        editors["new-comment"].discardUploads();
+        editors["new-comment"].clear();
+      }
       const syncCb = byTestId("comment-sync-point-checkbox");
       if (syncCb) syncCb.checked = false;
       const cmtErr = byTestId("comment-validation-error");
@@ -1268,7 +1283,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
   ]);
 
   function isSafeClientHref(rawHref) {
-    const cleaned = String(rawHref || "").trim();
+    const cleaned = String(rawHref || "").replace(/[\x00-\x1f\x7f]+/g, "").trim();
     if (!cleaned) return null;
     const normalized = cleaned.replace(/[\x00-\x20]+/g, "").toLowerCase();
     if (
@@ -1282,7 +1297,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
   }
 
   function isSafeClientImgSrc(rawSrc) {
-    const cleaned = String(rawSrc || "").trim();
+    const cleaned = String(rawSrc || "").replace(/[\x00-\x1f\x7f]+/g, "").trim();
     if (!cleaned) return null;
     const normalized = cleaned.replace(/[\x00-\x20]+/g, "");
     const low = normalized.toLowerCase();
@@ -1367,7 +1382,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
   }
 
   function normalizeWysiwygHtml(rawHtml) {
-    const raw = String(rawHtml || "");
+    const raw = String(rawHtml || "").replace(/\u200b/g, "");
     if (!raw || !raw.includes("<")) {
       return raw;
     }
@@ -1824,6 +1839,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
       imagePopover.classList.toggle("hidden");
     });
 
+    const uploadedAssetIds = new Set();
     const imageFileInput = byTestId(`${prefix}-image-file`, wrapper);
     imageFileInput.addEventListener("change", async () => {
       const file = imageFileInput.files && imageFileInput.files[0];
@@ -1835,6 +1851,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
       fd.append("alt", altVal);
       try {
         const asset = await apiFetch("/api/assets", { method: "POST", body: fd });
+        if (asset && asset.asset_id) uploadedAssetIds.add(String(asset.asset_id));
         insertHtmlAtCaret(
           `<img src="${esc(asset.url)}" alt="${esc(asset.alt || altVal)}" data-asset-id="${esc(asset.asset_id)}" />`
         );
@@ -1884,6 +1901,18 @@ _SPA_HTML = r"""<!DOCTYPE html>
         editorEl.classList.remove("hidden");
         linkPopover.classList.add("hidden");
         imagePopover.classList.add("hidden");
+        const lt = byTestId(`${prefix}-link-text`, wrapper);
+        const lu = byTestId(`${prefix}-link-url`, wrapper);
+        const isrc = byTestId(`${prefix}-image-src`, wrapper);
+        const ialt = byTestId(`${prefix}-image-alt`, wrapper);
+        const ifile = byTestId(`${prefix}-image-file`, wrapper);
+        const hSel = byTestId(`${prefix}-heading-level`, wrapper);
+        if (lt) lt.value = "";
+        if (lu) lu.value = "";
+        if (isrc) isrc.value = "";
+        if (ialt) ialt.value = "";
+        if (ifile) ifile.value = "";
+        if (hSel) hSel.value = "h2";
       },
       getValue() {
         if (sourceMode || lastSurface === "html") {
@@ -1893,6 +1922,27 @@ _SPA_HTML = r"""<!DOCTYPE html>
       },
       clear() {
         this.setValue("");
+      },
+      async commitUploads(finalHtml) {
+        if (uploadedAssetIds.size === 0) return;
+        const bodyStr = String(finalHtml ?? this.getValue());
+        const unused = Array.from(uploadedAssetIds).filter((aid) => !bodyStr.includes(aid));
+        uploadedAssetIds.clear();
+        for (const aid of unused) {
+          try {
+            await fetch(`/api/assets/${encodeURIComponent(aid)}`, { method: "DELETE" });
+          } catch (_) {}
+        }
+      },
+      async discardUploads() {
+        if (uploadedAssetIds.size === 0) return;
+        const toDelete = Array.from(uploadedAssetIds);
+        uploadedAssetIds.clear();
+        for (const aid of toDelete) {
+          try {
+            await fetch(`/api/assets/${encodeURIComponent(aid)}`, { method: "DELETE" });
+          } catch (_) {}
+        }
       },
     };
     editors[prefix] = api;
@@ -1971,9 +2021,11 @@ _SPA_HTML = r"""<!DOCTYPE html>
 
   async function loadIssues() {
     clearGlobalError();
+    const seq = ++state.listReqSeq;
     const params = buildFilterQueryParams(true);
     try {
       const data = await apiFetch(`/api/issues?${params.toString()}`);
+      if (seq !== state.listReqSeq) return;
       state.page = data.page;
       state.currentItems = data.items || [];
       if (data.total === 0) {
@@ -2026,11 +2078,14 @@ _SPA_HTML = r"""<!DOCTYPE html>
       state.lastTotalPages = data.total_pages;
       updateBulkBar();
     } catch (err) {
+      if (seq !== state.listReqSeq) return;
       showGlobalError(err.message);
     }
   }
 
   function showListView() {
+    state.detailReqSeq += 1;
+    clearNotFoundError();
     resetDetailTransientState(true);
     qs("#detail-view").classList.add("hidden");
     qs("#list-view").classList.remove("hidden");
@@ -2049,8 +2104,10 @@ _SPA_HTML = r"""<!DOCTYPE html>
       showNotFoundError("Enter an issue number to look up.");
       return;
     }
+    const seq = ++state.detailReqSeq;
     try {
       const issue = await apiFetch(`/api/issues/${encodeURIComponent(raw)}`);
+      if (seq !== state.detailReqSeq) return;
       const isDifferentIssue = state.currentIssue !== null && state.currentIssue.number !== issue.number;
       if (isDifferentIssue && !opts.preserveTransient) {
         resetDetailTransientState(true);
@@ -2059,6 +2116,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
       qs("#list-view").classList.add("hidden");
       qs("#detail-view").classList.remove("hidden");
     } catch (err) {
+      if (seq !== state.detailReqSeq) return;
       showNotFoundError(err.message);
     }
   }
@@ -2089,7 +2147,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
 
     const syncBanner = byTestId("detail-sync-point-banner");
     const syncPoints = (issue.comments || []).filter((c) => {
-      const txt = String(c.body_text || c.body || "").toLowerCase();
+      const txt = String(c.body_text ?? "").toLowerCase();
       return txt.includes("[sync-point]");
     });
     if (syncPoints.length > 0) {
@@ -2204,10 +2262,18 @@ _SPA_HTML = r"""<!DOCTYPE html>
     }
 
     // Comments
+    let preservedCommentDraft = null;
+    let preservedCommentSync = null;
+    if (state.editingCommentId !== null) {
+      const activeEd = editors[`edit-comment-${state.editingCommentId}`];
+      if (activeEd) preservedCommentDraft = activeEd.getValue();
+      const activeSyncCb = byTestId(`edit-comment-sync-checkbox-${state.editingCommentId}`);
+      if (activeSyncCb) preservedCommentSync = activeSyncCb.checked;
+    }
     const cmtHost = byTestId("comments-list");
     cmtHost.innerHTML = "";
     for (const c of issue.comments || []) {
-      const isSync = String(c.body_text || c.body || "").toLowerCase().includes("[sync-point]");
+      const isSync = String(c.body_text ?? "").toLowerCase().includes("[sync-point]");
       const card = document.createElement("div");
       card.className = isSync ? "comment-card comment-sync" : "comment-card";
       card.setAttribute("data-testid", `comment-item-${c.id}`);
@@ -2233,6 +2299,12 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <div data-testid="edit-comment-attachments-list-${c.id}" style="margin-top:8px;"></div>
           <div style="margin-top:6px;">
             <input type="file" multiple data-testid="edit-comment-attachments-input-${c.id}" />
+          </div>
+          <div style="margin-top:6px;">
+            <label style="display:inline-flex; align-items:center; gap:6px; font-weight:normal;">
+              <input type="checkbox" data-testid="edit-comment-sync-checkbox-${c.id}" ${(isEditing && preservedCommentSync !== null ? preservedCommentSync : isSync) ? "checked" : ""} />
+              Mark as [SYNC-POINT] handoff comment
+            </label>
           </div>
           <div class="error-banner hidden" data-testid="edit-comment-error-${c.id}" style="margin-top:8px;"></div>
           <div style="display:flex; gap:8px; margin-top:8px;">
@@ -2267,7 +2339,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
 
       if (isEditing) {
         const host = qs(`#edit-comment-host-${c.id}`, card);
-        const ed = createRichEditor(`edit-comment-${c.id}`, c.body || "");
+        const initDraft = preservedCommentDraft !== null ? preservedCommentDraft : (c.body || "");
+        const ed = createRichEditor(`edit-comment-${c.id}`, initDraft);
         host.appendChild(ed.el);
 
         const editCmtAttHost = byTestId(`edit-comment-attachments-list-${c.id}`, card);
@@ -2297,11 +2370,20 @@ _SPA_HTML = r"""<!DOCTYPE html>
       }
 
       byTestId(`btn-edit-comment-${c.id}`, card).addEventListener("click", () => {
+        if (state.editingCommentId !== null && editors[`edit-comment-${state.editingCommentId}`]) {
+          editors[`edit-comment-${state.editingCommentId}`].discardUploads();
+          delete editors[`edit-comment-${state.editingCommentId}`];
+        }
         state.editCommentMarkedRemoveIds.clear();
         state.editingCommentId = c.id;
+        delete editors[`edit-comment-${c.id}`];
         renderIssueDetail(state.currentIssue);
       });
       byTestId(`btn-cancel-comment-${c.id}`, card).addEventListener("click", () => {
+        if (editors[`edit-comment-${c.id}`]) {
+          editors[`edit-comment-${c.id}`].discardUploads();
+          delete editors[`edit-comment-${c.id}`];
+        }
         state.editCommentMarkedRemoveIds.clear();
         state.editingCommentId = null;
         renderIssueDetail(state.currentIssue);
@@ -2311,6 +2393,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
         errBox.classList.add("hidden");
         const ed = editors[`edit-comment-${c.id}`];
         const bodyVal = ed ? ed.getValue() : "";
+        const syncEditCb = byTestId(`edit-comment-sync-checkbox-${c.id}`, card);
+        const wantSync = Boolean(syncEditCb && syncEditCb.checked);
         const editAttInput = byTestId(`edit-comment-attachments-input-${c.id}`, card);
         const newFiles = Array.from((editAttInput && editAttInput.files) || []);
         if (newFiles.some((f) => f.size === 0)) {
@@ -2319,17 +2403,27 @@ _SPA_HTML = r"""<!DOCTYPE html>
           return;
         }
         try {
-          await apiFetch(`/api/issues/${issue.number}/comments/${c.id}`, {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ body: bodyVal }),
-          });
+          if (wantSync) {
+            await apiFetch(`/api/issues/${issue.number}/comments/sync`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ comment_id: c.id, body: bodyVal }),
+            });
+          } else {
+            await apiFetch(`/api/issues/${issue.number}/comments/${c.id}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ body: bodyVal }),
+            });
+          }
+          if (ed) await ed.commitUploads(bodyVal);
           for (const attId of Array.from(state.editCommentMarkedRemoveIds)) {
             await deleteIssueAttachment(issue.number, attId, c.id);
           }
           for (const file of newFiles) {
             await uploadIssueAttachment(issue.number, file, "", c.id);
           }
+          delete editors[`edit-comment-${c.id}`];
           state.editCommentMarkedRemoveIds.clear();
           state.editingCommentId = null;
           await openIssueDetail(issue.number);
@@ -2341,6 +2435,10 @@ _SPA_HTML = r"""<!DOCTYPE html>
       byTestId(`btn-delete-comment-${c.id}`, card).addEventListener("click", async () => {
         try {
           await apiFetch(`/api/issues/${issue.number}/comments/${c.id}`, { method: "DELETE" });
+          if (state.editingCommentId === c.id) {
+            delete editors[`edit-comment-${c.id}`];
+            state.editingCommentId = null;
+          }
           await openIssueDetail(issue.number);
         } catch (err) {
           showGlobalError(err.message);
@@ -2371,6 +2469,14 @@ _SPA_HTML = r"""<!DOCTYPE html>
   // ------------------------------------------------------------------
   // Labels Manager, Export/Import, Features
   // ------------------------------------------------------------------
+  function normalizeSafeHexColor(rawColor) {
+    const cleaned = String(rawColor || "").trim();
+    if (/^#[0-9a-fA-F]{6}$/.test(cleaned)) return cleaned.toLowerCase();
+    const m3 = cleaned.match(/^#([0-9a-fA-F])([0-9a-fA-F])([0-9a-fA-F])$/);
+    if (m3) return `#${m3[1]}${m3[1]}${m3[2]}${m3[2]}${m3[3]}${m3[3]}`.toLowerCase();
+    return "#3b82f6";
+  }
+
   function syncLabelFilterOnMutation(oldName, newName) {
     if (!state.label) return;
     const tokens = state.label.split(",").map((s) => s.trim()).filter(Boolean);
@@ -2393,15 +2499,17 @@ _SPA_HTML = r"""<!DOCTYPE html>
       const list = qs("#labels-manager-list");
       list.innerHTML = "";
       for (const lbl of data.labels || []) {
+        const safeHex = normalizeSafeHexColor(lbl.color);
         const row = document.createElement("div");
         row.className = "rel-row";
         row.setAttribute("data-testid", `label-item-${lbl.name}`);
         row.innerHTML = `
           <span style="display:flex; align-items:center; gap:8px;">
-            <span class="label-chip" style="background:${esc(lbl.color)}; color:#fff;">${esc(lbl.name)}</span>
+            <span class="label-chip" style="background:${safeHex}; color:#fff;">${esc(lbl.name)}</span>
             <span style="color:var(--muted); font-size:12px;">${lbl.issue_count} issues</span>
           </span>
           <span style="display:flex; gap:6px; align-items:center;">
+            <input type="color" data-testid="label-color-input-${esc(lbl.name)}" value="${safeHex}" />
             <input type="text" data-testid="label-rename-input-${esc(lbl.name)}" value="${esc(lbl.name)}" style="width:130px;" />
             <button type="button" class="btn btn-sm" data-testid="btn-label-rename-${esc(lbl.name)}">Rename</button>
             <button type="button" class="btn btn-danger btn-sm" data-testid="btn-label-delete-${esc(lbl.name)}">Delete</button>
@@ -2410,11 +2518,12 @@ _SPA_HTML = r"""<!DOCTYPE html>
         byTestId(`btn-label-rename-${lbl.name}`, row).addEventListener("click", async () => {
           clearModalError("labels-error-banner");
           const newName = byTestId(`label-rename-input-${lbl.name}`, row).value.trim();
+          const newColor = byTestId(`label-color-input-${lbl.name}`, row).value;
           try {
             await apiFetch(`/api/labels/${encodeURIComponent(lbl.name)}`, {
               method: "PATCH",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ new_name: newName }),
+              body: JSON.stringify({ new_name: newName, color: newColor }),
             });
             syncLabelFilterOnMutation(lbl.name, newName);
             await loadLabelsManager();
@@ -2503,6 +2612,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
 
     byTestId("nav-labels").addEventListener("click", () => {
       clearModalError("labels-error-banner");
+      byTestId("label-create-name").value = "";
+      byTestId("label-create-color").value = "#3b82f6";
       qs("#labels-manager-list").innerHTML = "";
       byTestId("labels-manager").classList.remove("hidden");
       loadLabelsManager();
@@ -2521,6 +2632,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           body: JSON.stringify({ name, color }),
         });
         byTestId("label-create-name").value = "";
+        byTestId("label-create-color").value = "#3b82f6";
         await loadLabelsManager();
       } catch (err) {
         showModalError("labels-error-banner", err.message);
@@ -2529,6 +2641,13 @@ _SPA_HTML = r"""<!DOCTYPE html>
 
     byTestId("nav-export-import").addEventListener("click", () => {
       clearModalError("export-error-banner");
+      const importMsg = byTestId("import-result-message");
+      if (importMsg) {
+        importMsg.textContent = "";
+        importMsg.className = "hidden";
+      }
+      const importInput = byTestId("import-file-input");
+      if (importInput) importInput.value = "";
       byTestId("export-import-panel").classList.remove("hidden");
     });
     qs("#btn-close-export-import").addEventListener("click", () => {
@@ -2705,6 +2824,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
       );
     });
     function openCreateModal(defaultType = "task") {
+      clearNotFoundError();
       byTestId("create-summary-input").value = "";
       byTestId("create-status-select").value = "open";
       byTestId("create-priority-select").value = "medium";
@@ -2714,7 +2834,10 @@ _SPA_HTML = r"""<!DOCTYPE html>
       byTestId("create-reporter-input").value = "";
       byTestId("create-milestone-input").value = "";
       byTestId("create-due-date-input").value = "";
+      const cRelType = byTestId("create-rel-type-select");
+      if (cRelType) cRelType.value = "blocks";
       byTestId("create-rel-target-input").value = "";
+      editors["create-desc"].discardUploads();
       editors["create-desc"].clear();
       state.stagedCreateAttachments = [];
       byTestId("create-attachments-input").value = "";
@@ -2730,6 +2853,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
     byTestId("btn-new-issue").addEventListener("click", () => openCreateModal("task"));
     byTestId("btn-new-todo").addEventListener("click", () => openCreateModal("todo"));
     byTestId("btn-create-cancel").addEventListener("click", () => {
+      editors["create-desc"].discardUploads();
+      editors["create-desc"].clear();
       byTestId("create-issue-modal").classList.add("hidden");
     });
     byTestId("btn-create-submit").addEventListener("click", async () => {
@@ -2758,15 +2883,19 @@ _SPA_HTML = r"""<!DOCTYPE html>
         due_date: byTestId("create-due-date-input").value || null,
         relationships: rels,
       };
+      let created = null;
       try {
-        let created = await apiFetch("/api/issues", {
+        created = await apiFetch("/api/issues", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         });
+        await editors["create-desc"].commitUploads(payload.description);
         if (state.stagedCreateAttachments.length > 0) {
-          for (const file of state.stagedCreateAttachments) {
+          while (state.stagedCreateAttachments.length > 0) {
+            const file = state.stagedCreateAttachments[0];
             await uploadIssueAttachment(created.number, file);
+            state.stagedCreateAttachments.shift();
           }
           created = await apiFetch(`/api/issues/${created.number}`);
         }
@@ -2778,10 +2907,30 @@ _SPA_HTML = r"""<!DOCTYPE html>
         qs("#list-view").classList.add("hidden");
         qs("#detail-view").classList.remove("hidden");
       } catch (err) {
-        errBox.textContent = err.message;
-        errBox.classList.remove("hidden");
+        if (created !== null) {
+          state.stagedCreateAttachments = [];
+          byTestId("create-issue-modal").classList.add("hidden");
+          await loadIssues();
+          resetDetailTransientState(true);
+          renderIssueDetail(created);
+          qs("#list-view").classList.add("hidden");
+          qs("#detail-view").classList.remove("hidden");
+          showModalError("attachment-upload-error", err.message);
+        } else {
+          errBox.textContent = err.message;
+          errBox.classList.remove("hidden");
+        }
       }
     });
+
+    function syncOpenEditForm(iss) {
+      const form = byTestId("edit-issue-form");
+      if (!form || form.classList.contains("hidden")) return;
+      byTestId("edit-status-select").value = iss.status;
+      byTestId("edit-type-select").value = iss.issue_type;
+      byTestId("edit-labels-input").value = (iss.labels || []).join(", ");
+      renderEditFormAttachments(iss);
+    }
 
     // Detail Workflow & Edit Actions
     byTestId("detail-status-select").addEventListener("change", async () => {
@@ -2794,6 +2943,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           body: JSON.stringify({ status: byTestId("detail-status-select").value }),
         });
         renderIssueDetail(updated);
+        syncOpenEditForm(updated);
       } catch (err) {
         byTestId("detail-status-select").value = prevStatus;
         showGlobalError(err.message);
@@ -2809,6 +2959,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           body: JSON.stringify({ issue_type: byTestId("detail-type-select").value }),
         });
         renderIssueDetail(updated);
+        syncOpenEditForm(updated);
       } catch (err) {
         byTestId("detail-type-select").value = prevType;
         showGlobalError(err.message);
@@ -2819,6 +2970,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
       try {
         const updated = await apiFetch(`/api/issues/${state.currentIssue.number}/close`, { method: "POST" });
         renderIssueDetail(updated);
+        syncOpenEditForm(updated);
       } catch (err) {
         showGlobalError(err.message);
       }
@@ -2828,6 +2980,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
       try {
         const updated = await apiFetch(`/api/issues/${state.currentIssue.number}/reopen`, { method: "POST" });
         renderIssueDetail(updated);
+        syncOpenEditForm(updated);
       } catch (err) {
         showGlobalError(err.message);
       }
@@ -2846,7 +2999,11 @@ _SPA_HTML = r"""<!DOCTYPE html>
       if (!state.currentIssue) return;
       try {
         const updated = await apiFetch(`/api/issues/${state.currentIssue.number}/archive`, { method: "POST" });
+        if (state.archived === "exclude") {
+          state.selectedNumbers.delete(updated.number);
+        }
         renderIssueDetail(updated);
+        syncOpenEditForm(updated);
       } catch (err) {
         showGlobalError(err.message);
       }
@@ -2855,7 +3012,11 @@ _SPA_HTML = r"""<!DOCTYPE html>
       if (!state.currentIssue) return;
       try {
         const updated = await apiFetch(`/api/issues/${state.currentIssue.number}/restore`, { method: "POST" });
+        if (state.archived === "only") {
+          state.selectedNumbers.delete(updated.number);
+        }
         renderIssueDetail(updated);
+        syncOpenEditForm(updated);
       } catch (err) {
         showGlobalError(err.message);
       }
@@ -2883,6 +3044,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         });
         byTestId("detail-add-label-input").value = "";
         renderIssueDetail(updated);
+        syncOpenEditForm(updated);
       } catch (err) {
         showGlobalError(err.message);
       }
@@ -2927,6 +3089,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
       byTestId("edit-milestone-input").value = iss.milestone || "";
       byTestId("edit-due-date-input").value = iss.due_date || "";
       byTestId("edit-labels-input").value = (iss.labels || []).join(", ");
+      editors["edit-desc"].discardUploads();
       editors["edit-desc"].setValue(iss.description || "");
       state.editMarkedRemoveAttachmentIds.clear();
       byTestId("edit-attachments-input").value = "";
@@ -2935,6 +3098,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
       byTestId("edit-issue-form").classList.remove("hidden");
     });
     byTestId("btn-edit-cancel").addEventListener("click", () => {
+      editors["edit-desc"].discardUploads();
       state.editMarkedRemoveAttachmentIds.clear();
       byTestId("edit-attachments-input").value = "";
       byTestId("edit-issue-form").classList.add("hidden");
@@ -2970,6 +3134,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         });
+        await editors["edit-desc"].commitUploads(payload.description);
         for (const attId of Array.from(state.editMarkedRemoveAttachmentIds)) {
           await deleteIssueAttachment(num, attId);
         }
@@ -3049,7 +3214,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
     byTestId("btn-insert-sync-template").addEventListener("click", () => {
       const existing = editors["new-comment"].getValue().trim();
       const tpl = "<p><strong>[SYNC-POINT]</strong></p><p><strong>Current State:</strong> </p><p><strong>Completed:</strong> </p><p><strong>Next Steps:</strong> </p>";
-      editors["new-comment"].setValue(existing ? `${tpl}\n${existing}` : tpl);
+      if (!existing.toLowerCase().includes("[sync-point]")) {
+        editors["new-comment"].setValue(existing ? `${tpl}\n${existing}` : tpl);
+      }
       const syncCb = byTestId("comment-sync-point-checkbox");
       if (syncCb) syncCb.checked = true;
     });
@@ -3069,14 +3236,18 @@ _SPA_HTML = r"""<!DOCTYPE html>
       const endpoint = isSyncPoint
         ? `/api/issues/${state.currentIssue.number}/comments/sync`
         : `/api/issues/${state.currentIssue.number}/comments`;
+      let createdComment = null;
       try {
-        const createdComment = await apiFetch(endpoint, {
+        createdComment = await apiFetch(endpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ body, author }),
         });
-        for (const file of state.stagedCommentAttachments) {
+        await editors["new-comment"].commitUploads(body);
+        while (state.stagedCommentAttachments.length > 0) {
+          const file = state.stagedCommentAttachments[0];
           await uploadIssueAttachment(state.currentIssue.number, file, "", createdComment.id, author || null);
+          state.stagedCommentAttachments.shift();
         }
         state.stagedCommentAttachments = [];
         renderStagedAttachments(
@@ -3089,6 +3260,18 @@ _SPA_HTML = r"""<!DOCTYPE html>
         if (syncCb) syncCb.checked = false;
         await openIssueDetail(state.currentIssue.number);
       } catch (err) {
+        if (createdComment !== null) {
+          state.stagedCommentAttachments = [];
+          renderStagedAttachments(
+            "comment-attachments-staged",
+            state.stagedCommentAttachments,
+            "btn-remove-comment-staged-attachment",
+            "comment-staged-attachment"
+          );
+          editors["new-comment"].clear();
+          if (syncCb) syncCb.checked = false;
+          await openIssueDetail(state.currentIssue.number);
+        }
         errBox.textContent = err.message;
         errBox.classList.remove("hidden");
       }
@@ -3158,6 +3341,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
       const reader = new FileReader();
       reader.onload = () => {
         byTestId("import-json-textarea").value = String(reader.result || "");
+        importFileInput.value = "";
       };
       reader.readAsText(f);
     });

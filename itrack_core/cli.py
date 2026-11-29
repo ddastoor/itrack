@@ -23,6 +23,7 @@ from itrack_core.exporter import export_issues, import_issues_json
 from itrack_core.models import (
     FEATURES_CATALOG,
     ITrackError,
+    NotFoundError,
     SYNC_POINT_MARKER,
     ServerError,
     VALID_ISSUE_TYPES,
@@ -40,8 +41,11 @@ from itrack_core.server_ctl import (
     DEFAULT_SERVER_PORT,
     DEFAULT_START_TIMEOUT,
     DEFAULT_STOP_TIMEOUT,
+    _allocate_free_port,
+    _format_url,
     _validate_host,
     _validate_port,
+    _validate_timeout,
     get_server_status,
     restart_server,
     start_server,
@@ -51,7 +55,11 @@ from itrack_core.storage import IssueStore, init_workspace, resolve_data_dir
 
 
 class _ITrackArgumentParser(argparse.ArgumentParser):
-    """ArgumentParser that raises ValidationError (exit code 1) instead of argparse's exit code 2."""
+    """ArgumentParser that disables flag abbreviations and raises ValidationError (exit code 1)."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
 
     def error(self, message: str) -> NoReturn:
         raise ValidationError(message, code="usage_error")
@@ -570,11 +578,25 @@ def _read_text_source(
         raise ValidationError(f"Specify only one {label} source (inline, file, or stdin).")
     if file_path is not None:
         p = Path(file_path)
-        if not p.is_file():
-            raise ValidationError(f"{label.capitalize()} file not found: {file_path}")
-        return p.read_text(encoding="utf-8")
+        try:
+            if p.is_dir():
+                raise ValidationError(f"{label.capitalize()} path is a directory, expected a file: {file_path}")
+            if not p.is_file():
+                raise ValidationError(f"{label.capitalize()} file not found: {file_path}")
+            return p.read_text(encoding="utf-8")
+        except ValidationError:
+            raise
+        except UnicodeDecodeError as exc:
+            raise ValidationError(f"{label.capitalize()} file is not valid UTF-8: {file_path}") from exc
+        except OSError as exc:
+            raise ValidationError(f"Failed to read {label} file '{file_path}': {exc}") from exc
     if from_stdin:
-        return sys.stdin.read()
+        try:
+            return sys.stdin.read()
+        except UnicodeDecodeError as exc:
+            raise ValidationError(f"{label.capitalize()} stdin input is not valid UTF-8.") from exc
+        except OSError as exc:
+            raise ValidationError(f"Failed to read {label} from stdin: {exc}") from exc
     return inline_text
 
 
@@ -582,9 +604,16 @@ def _validate_readable_files(file_paths: Sequence[str] | None, label: str = "Att
     loaded: list[tuple[Path, bytes]] = []
     for path_str in file_paths or []:
         p = Path(path_str)
-        if not p.is_file():
-            raise ValidationError(f"{label} file not found: {path_str}")
-        data = p.read_bytes()
+        try:
+            if p.is_dir():
+                raise ValidationError(f"{label} path is a directory, expected a file: {path_str}")
+            if not p.is_file():
+                raise ValidationError(f"{label} file not found: {path_str}")
+            data = p.read_bytes()
+        except ValidationError:
+            raise
+        except OSError as exc:
+            raise ValidationError(f"Failed to read {label.lower()} file '{path_str}': {exc}") from exc
         if not data:
             raise ValidationError(f"{label} file cannot be empty: {path_str}")
         loaded.append((p, data))
@@ -628,24 +657,33 @@ def _build_embedded_images_html(
     snippets: list[str] = []
 
     preloaded_images = _validate_readable_files(image_files, label="Image")
-    for p, data in preloaded_images:
-        alt_text = alts[alt_idx] if alt_idx < len(alts) else p.name
-        alt_idx += 1
-        saved = store.save_asset(data, filename=p.name, alt=alt_text)
-        if uploaded_asset_ids is not None:
-            uploaded_asset_ids.append(saved["asset_id"])
-        snippets.append(
-            f'<p><img src="{html.escape(saved["url"], quote=True)}" '
-            f'alt="{html.escape(alt_text, quote=True)}" '
-            f'data-asset-id="{html.escape(saved["asset_id"], quote=True)}" /></p>'
-        )
+    total_imgs = len(preloaded_images) + len(image_urls or [])
+    if len(alts) > total_imgs:
+        raise ValidationError("--image-alt count cannot exceed total --image and --image-url arguments.")
+    local_uploaded: list[str] = []
+    try:
+        for p, data in preloaded_images:
+            alt_text = alts[alt_idx] if alt_idx < len(alts) else p.name
+            alt_idx += 1
+            saved = store.save_asset(data, filename=p.name, alt=alt_text)
+            local_uploaded.append(saved["asset_id"])
+            if uploaded_asset_ids is not None:
+                uploaded_asset_ids.append(saved["asset_id"])
+            snippets.append(
+                f'<p><img src="{html.escape(saved["url"], quote=True)}" '
+                f'alt="{html.escape(alt_text, quote=True)}" '
+                f'data-asset-id="{html.escape(saved["asset_id"], quote=True)}" /></p>'
+            )
 
-    for url_str in image_urls or []:
-        alt_text = alts[alt_idx] if alt_idx < len(alts) else ""
-        alt_idx += 1
-        snippets.append(
-            f'<p><img src="{html.escape(url_str, quote=True)}" alt="{html.escape(alt_text, quote=True)}" /></p>'
-        )
+        for url_str in image_urls or []:
+            alt_text = alts[alt_idx] if alt_idx < len(alts) else ""
+            alt_idx += 1
+            snippets.append(
+                f'<p><img src="{html.escape(url_str, quote=True)}" alt="{html.escape(alt_text, quote=True)}" /></p>'
+            )
+    except Exception:
+        store.delete_orphan_assets(local_uploaded)
+        raise
 
     return "\n".join(snippets)
 
@@ -858,6 +896,7 @@ def _print_server_result_human(res: dict[str, Any], action: str) -> None:
 
 def _run_foreground_server(data_dir_arg: str | None, host: str, port: int, open_browser: bool) -> int:
     try:
+        import multipart  # noqa: F401
         import uvicorn
 
         from itrack_core.api import create_app
@@ -868,13 +907,94 @@ def _run_foreground_server(data_dir_arg: str | None, host: str, port: int, open_
         ) from exc
     eff_host = _validate_host(host)
     eff_port = _validate_port(port)
+    if eff_port == 0 and open_browser:
+        eff_port = _allocate_free_port(eff_host)
     resolved = resolve_data_dir(data_dir_arg)
     app = create_app(resolved)
-    url = f"http://{eff_host}:{eff_port}/"
+    url = f"{_format_url(eff_host, eff_port)}/"
     if open_browser:
         webbrowser.open(url)
     uvicorn.run(app, host=eff_host, port=eff_port, log_level="info")
     return 0
+
+
+def _initial_json_hint(argv_list: Sequence[str]) -> bool:
+    for tok in argv_list:
+        if tok == "--":
+            break
+        if tok == "--json":
+            return True
+    return False
+
+
+def _rewrite_leading_help(parser: argparse.ArgumentParser, argv_list: Sequence[str]) -> list[str] | None:
+    """If -h/--help appears before a subcommand (without conflicting discovery flags), return `[subcmd..., '--help']`."""
+    if any(tok in ("--init", "--options", "--self-learn", "-V", "--version") for tok in argv_list if tok != "--"):
+        return None
+    before_dd: list[str] = []
+    for tok in argv_list:
+        if tok == "--":
+            break
+        before_dd.append(tok)
+    if "-h" not in before_dd and "--help" not in before_dd:
+        return None
+    help_pos = min(
+        [idx for idx, tok in enumerate(before_dd) if tok in ("-h", "--help")],
+    )
+    sub_action = parser._subparsers._group_actions[0] if parser._subparsers and parser._subparsers._group_actions else None
+    if sub_action is None or not hasattr(sub_action, "choices"):
+        return None
+    choices: dict[str, argparse.ArgumentParser] = dict(sub_action.choices)
+
+    cmd_path: list[str] = []
+    first_cmd_pos: int | None = None
+    i = 0
+    while i < len(before_dd):
+        tok = before_dd[i]
+        if tok in ("--data-dir", "--actor"):
+            i += 2
+            continue
+        if tok.startswith(("--data-dir=", "--actor=")) or tok in ("--json", "-h", "--help"):
+            i += 1
+            continue
+        if tok.startswith("-"):
+            break
+        if tok in choices:
+            if first_cmd_pos is None:
+                first_cmd_pos = i
+            cmd_path.append(tok)
+            subp = choices[tok]
+            nested_action = (
+                subp._subparsers._group_actions[0]
+                if getattr(subp, "_subparsers", None) and subp._subparsers._group_actions
+                else None
+            )
+            choices = dict(nested_action.choices) if nested_action and hasattr(nested_action, "choices") else {}
+            i += 1
+            continue
+        break
+    if first_cmd_pos is not None and help_pos < first_cmd_pos and cmd_path:
+        return [*cmd_path, "--help"]
+    return None
+
+
+def _subcommand_help_tokens(args: argparse.Namespace) -> list[str]:
+    tokens = [args.command]
+    for attr in (
+        "issue_subcommand",
+        "todo_action",
+        "link_action",
+        "label_action",
+        "bulk_action",
+        "comment_action",
+        "attachment_action",
+        "server_action",
+    ):
+        sub_val = getattr(args, attr, None)
+        if isinstance(sub_val, str) and sub_val:
+            tokens.append(sub_val)
+            break
+    return tokens
 
 
 def run_cli(argv: Sequence[str] | None = None) -> int:
@@ -884,11 +1004,16 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
         sys.stdout.write(ZERO_ARG_TEXT + "\n")
         return 0
 
-    wants_json_hint = "--json" in argv_list
+    wants_json_hint = _initial_json_hint(argv_list)
     parser = build_parser()
 
     try:
+        rewritten_help = _rewrite_leading_help(parser, argv_list)
+        if rewritten_help is not None:
+            parser.parse_args(rewritten_help)
+            return 0
         args = parser.parse_args(argv_list)
+        wants_json_hint = bool(getattr(args, "json_output", False))
         has_options = bool(getattr(args, "options", False))
         has_self_learn = bool(getattr(args, "self_learn", False))
         has_init = bool(getattr(args, "init", False))
@@ -900,12 +1025,21 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             raise ValidationError("Cannot combine --options and --self-learn.")
         if (has_options or has_self_learn) and has_command:
             raise ValidationError("--options and --self-learn cannot be combined with a subcommand.")
+        if (has_options or has_self_learn) and (has_version or has_top_help):
+            raise ValidationError("--options and --self-learn cannot be combined with --version or --help.")
+        if has_version and has_command:
+            raise ValidationError("--version cannot be combined with a subcommand.")
+        if has_version and has_top_help:
+            raise ValidationError("--version cannot be combined with --help.")
         if has_init and (has_options or has_self_learn):
             raise ValidationError("Cannot combine --init with --options or --self-learn.")
         if has_init and has_command:
             raise ValidationError("--init cannot be combined with a subcommand.")
         if has_init and (has_version or has_top_help):
             raise ValidationError("--init cannot be combined with --version or --help.")
+
+        if hasattr(args, "data_dir") and args.data_dir is not None and not str(args.data_dir).strip():
+            raise ValidationError("--data-dir cannot be empty or whitespace-only.")
 
         json_mode = bool(getattr(args, "json_output", False))
 
@@ -946,8 +1080,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 else:
                     sys.stdout.write(TOP_LEVEL_HELP_TEXT + "\n")
                 return 0
-            sub_tokens = [tok for tok in argv_list if tok not in ("-h", "--help")] + ["--help"]
-            parser.parse_args(sub_tokens)
+            parser.parse_args([*_subcommand_help_tokens(args), "--help"])
             return 0
 
         data_dir_arg = getattr(args, "data_dir", None)
@@ -1027,6 +1160,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             raise ValidationError("Incomplete subcommand. Run with --help to see available subcommands.")
 
         if handler == "ui":
+            _validate_timeout(args.timeout, "timeout")
             if args.background:
                 res = start_server(
                     data_dir_arg,
@@ -1044,6 +1178,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             return _run_foreground_server(data_dir_arg, args.host, args.port, args.open_browser)
 
         if handler == "server_start":
+            _validate_timeout(args.timeout, "timeout")
             if args.foreground:
                 return _run_foreground_server(data_dir_arg, args.host, args.port, args.open_browser)
             res = start_server(
@@ -1106,11 +1241,11 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 all_labels = normalize_label_list([*(args.label_list or []), *([args.labels_csv] if args.labels_csv else [])])
                 rels = _parse_link_specs(args.link)
                 uploaded_assets: list[str] = []
-                imgs_html = _build_embedded_images_html(
-                    store, args.image, args.image_url, args.image_alt, uploaded_asset_ids=uploaded_assets
-                )
-                full_desc = _combine_rich_text_and_images(raw_desc, imgs_html)
                 try:
+                    imgs_html = _build_embedded_images_html(
+                        store, args.image, args.image_url, args.image_alt, uploaded_asset_ids=uploaded_assets
+                    )
+                    full_desc = _combine_rich_text_and_images(raw_desc, imgs_html)
                     issue = store.create_issue(
                         summary=args.summary,
                         description=full_desc,  # type: ignore[arg-type]
@@ -1195,52 +1330,65 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 return 0
 
             if handler == "edit":
+                if args.unassign and args.assignee is not None:
+                    raise ValidationError("Cannot combine --assignee and --unassign.")
+                if args.clear_reporter and args.reporter is not None:
+                    raise ValidationError("Cannot combine --reporter and --clear-reporter.")
+                if args.clear_milestone and args.milestone is not None:
+                    raise ValidationError("Cannot combine --milestone and --clear-milestone.")
+                if args.clear_due_date and args.due_date is not None:
+                    raise ValidationError("Cannot combine --due-date and --clear-due-date.")
+                if args.clear_labels and args.set_labels is not None:
+                    raise ValidationError("Cannot combine --set-labels and --clear-labels.")
+
                 raw_desc = _read_text_source(
                     args.description, args.description_file, args.description_stdin, "description"
                 )
                 preloaded_atts = _validate_readable_files(args.attach, label="Attachment")
                 rem_att_ids = [parse_positive_int(x, "attachment_id") for x in (args.remove_attachment or [])]
                 existing = store.get_issue(args.issue_number)
+                for att_id in rem_att_ids:
+                    store.get_attachment(args.issue_number, att_id)
                 uploaded_assets = []
-                imgs_html = _build_embedded_images_html(
-                    store, args.image, args.image_url, args.image_alt, uploaded_asset_ids=uploaded_assets
-                )
-                if imgs_html and raw_desc is None:
-                    desc_arg: str | None = f"{existing['description']}\n\n{imgs_html}"
-                else:
-                    desc_arg = _combine_rich_text_and_images(raw_desc, imgs_html)
-
-                assignee_arg: Any = ...
-                if args.unassign:
-                    assignee_arg = None
-                elif args.assignee is not None:
-                    assignee_arg = args.assignee
-
-                reporter_arg: Any = ...
-                if args.clear_reporter:
-                    reporter_arg = None
-                elif args.reporter is not None:
-                    reporter_arg = args.reporter
-
-                milestone_arg: Any = ...
-                if args.clear_milestone:
-                    milestone_arg = None
-                elif args.milestone is not None:
-                    milestone_arg = args.milestone
-
-                due_arg: Any = ...
-                if args.clear_due_date:
-                    due_arg = None
-                elif args.due_date is not None:
-                    due_arg = args.due_date
-
-                set_labels_arg: list[str] | None = None
-                if args.clear_labels:
-                    set_labels_arg = []
-                elif args.set_labels is not None:
-                    set_labels_arg = normalize_label_list(args.set_labels)
-
                 try:
+                    imgs_html = _build_embedded_images_html(
+                        store, args.image, args.image_url, args.image_alt, uploaded_asset_ids=uploaded_assets
+                    )
+                    if imgs_html and raw_desc is None:
+                        desc_arg: str | None = f"{existing['description']}\n\n{imgs_html}"
+                    else:
+                        desc_arg = _combine_rich_text_and_images(raw_desc, imgs_html)
+
+                    assignee_arg: Any = ...
+                    if args.unassign:
+                        assignee_arg = None
+                    elif args.assignee is not None:
+                        assignee_arg = args.assignee
+
+                    reporter_arg: Any = ...
+                    if args.clear_reporter:
+                        reporter_arg = None
+                    elif args.reporter is not None:
+                        reporter_arg = args.reporter
+
+                    milestone_arg: Any = ...
+                    if args.clear_milestone:
+                        milestone_arg = None
+                    elif args.milestone is not None:
+                        milestone_arg = args.milestone
+
+                    due_arg: Any = ...
+                    if args.clear_due_date:
+                        due_arg = None
+                    elif args.due_date is not None:
+                        due_arg = args.due_date
+
+                    set_labels_arg: list[str] | None = None
+                    if args.clear_labels:
+                        set_labels_arg = []
+                    elif args.set_labels is not None:
+                        set_labels_arg = normalize_label_list(args.set_labels)
+
                     issue = store.update_issue(
                         args.issue_number,
                         summary=args.summary,
@@ -1421,6 +1569,10 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 return 0
 
             if handler == "bulk_update":
+                if args.unassign and args.assignee is not None:
+                    raise ValidationError("Cannot combine --assignee and --unassign.")
+                if args.clear_labels and args.set_labels is not None:
+                    raise ValidationError("Cannot combine --set-labels and --clear-labels.")
                 assignee_arg = ...
                 if args.unassign:
                     assignee_arg = None
@@ -1468,12 +1620,12 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 preloaded_atts = _validate_readable_files(args.attach, label="Attachment")
                 store.get_issue(args.issue_number)
                 uploaded_assets = []
-                imgs_html = _build_embedded_images_html(
-                    store, args.image, args.image_url, args.image_alt, uploaded_asset_ids=uploaded_assets
-                )
-                full_body = _combine_rich_text_and_images(raw_body, imgs_html)
                 eff_actor = args.author or actor
                 try:
+                    imgs_html = _build_embedded_images_html(
+                        store, args.image, args.image_url, args.image_alt, uploaded_asset_ids=uploaded_assets
+                    )
+                    full_body = _combine_rich_text_and_images(raw_body, imgs_html)
                     if args.sync_point:
                         cmt = store.sync_comment(
                             args.issue_number,
@@ -1549,23 +1701,38 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     parse_positive_int(x, "attachment_id")
                     for x in (getattr(args, "remove_attachment", None) or [])
                 ]
-                if (
-                    handler == "comment_append"
-                    and raw_body is None
-                    and not args.image
-                    and not args.image_url
-                    and not preloaded_atts
-                ):
-                    raise ValidationError("Provide comment body, image, or attachment to append.")
-                existing_cmt = store.get_comment(args.issue_number, args.comment_id)
-                uploaded_assets = []
-                imgs_html = _build_embedded_images_html(
-                    store, args.image, args.image_url, args.image_alt, uploaded_asset_ids=uploaded_assets
+                has_media_inputs = bool(args.image or args.image_url or preloaded_atts)
+                has_any_change = bool(
+                    raw_body is not None
+                    or has_media_inputs
+                    or rem_att_ids
+                    or args.sync_point
+                    or target_status is not None
                 )
+                if is_append and not has_any_change:
+                    raise ValidationError(
+                        "Provide comment body, image, attachment, sync-point, or status update to append."
+                    )
+                if handler == "comment_edit" and not has_any_change:
+                    raise ValidationError(
+                        "Provide comment body, image, attachment changes, sync-point, or status update."
+                    )
+                existing_cmt = store.get_comment(args.issue_number, args.comment_id)
+                existing_cmt_att_ids = {int(a["id"]) for a in existing_cmt.get("attachments", [])}
+                for att_id in rem_att_ids:
+                    if att_id not in existing_cmt_att_ids:
+                        raise NotFoundError(
+                            f"Attachment #{att_id} not found on comment #{existing_cmt['id']} of issue #{existing_cmt['issue_number']}."
+                        )
+                uploaded_assets = []
                 eff_actor = args.author or actor
                 try:
+                    imgs_html = _build_embedded_images_html(
+                        store, args.image, args.image_url, args.image_alt, uploaded_asset_ids=uploaded_assets
+                    )
+                    has_text_or_img = raw_body is not None or bool(imgs_html)
                     if is_append:
-                        if raw_body is not None or imgs_html:
+                        if has_text_or_img:
                             append_body = _combine_rich_text_and_images(raw_body, imgs_html)
                             cmt = store.append_comment(
                                 args.issue_number,
@@ -1574,36 +1741,40 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                                 actor=eff_actor,
                                 as_sync_point=bool(args.sync_point),
                             )
-                        elif args.sync_point and SYNC_POINT_MARKER.lower() not in (existing_cmt.get("body_text") or "").lower():
+                        elif args.sync_point:
                             cmt = store.sync_comment(
                                 args.issue_number,
-                                existing_cmt["body"],
+                                None,
                                 comment_id=existing_cmt["id"],
                                 author=eff_actor,
                             )
-                        else:
+                        elif preloaded_atts or rem_att_ids:
                             cmt = store.update_comment(
                                 args.issue_number,
                                 args.comment_id,
                                 existing_cmt["body"],
                                 actor=eff_actor,
                             )
+                        else:
+                            cmt = existing_cmt
                     else:
-                        if raw_body is None and not imgs_html and (preloaded_atts or rem_att_ids or args.sync_point):
+                        if not has_text_or_img:
                             if args.sync_point:
                                 cmt = store.sync_comment(
                                     args.issue_number,
-                                    existing_cmt["body"],
+                                    None,
                                     comment_id=existing_cmt["id"],
                                     author=eff_actor,
                                 )
-                            else:
+                            elif preloaded_atts or rem_att_ids:
                                 cmt = store.update_comment(
                                     args.issue_number,
                                     args.comment_id,
                                     existing_cmt["body"],
                                     actor=eff_actor,
                                 )
+                            else:
+                                cmt = existing_cmt
                         else:
                             if imgs_html and raw_body is None:
                                 body_arg: str | None = f"{existing_cmt['body']}\n\n{imgs_html}"
@@ -1612,7 +1783,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                             if args.sync_point:
                                 cmt = store.sync_comment(
                                     args.issue_number,
-                                    body_arg,  # type: ignore[arg-type]
+                                    body_arg,
                                     comment_id=existing_cmt["id"],
                                     author=eff_actor,
                                 )
@@ -1659,23 +1830,41 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 existing_cmt: dict[str, Any] | None = None
                 if args.comment_id is not None:
                     existing_cmt = store.get_comment(args.issue_number, args.comment_id)
+                elif args.replace_latest:
+                    ctx = store.get_issue_context(args.issue_number)
+                    existing_cmt = ctx.get("latest_sync_point")
+                    if rem_att_ids and existing_cmt is None:
+                        raise ValidationError(
+                            "--remove-attachment with --replace-latest requires an existing [SYNC-POINT] comment."
+                        )
                 else:
                     store.get_issue(args.issue_number)
+                    if rem_att_ids:
+                        raise ValidationError(
+                            "--remove-attachment with `comment sync` requires --comment-id or --replace-latest."
+                        )
+                if rem_att_ids and existing_cmt is not None:
+                    existing_sync_att_ids = {int(a["id"]) for a in existing_cmt.get("attachments", [])}
+                    for att_id in rem_att_ids:
+                        if att_id not in existing_sync_att_ids:
+                            raise NotFoundError(
+                                f"Attachment #{att_id} not found on comment #{existing_cmt['id']} of issue #{existing_cmt['issue_number']}."
+                            )
                 uploaded_assets = []
-                imgs_html = _build_embedded_images_html(
-                    store, args.image, args.image_url, args.image_alt, uploaded_asset_ids=uploaded_assets
-                )
                 eff_actor = args.author or actor
                 try:
-                    if existing_cmt is not None and raw_body is None and not imgs_html:
-                        sync_body: str | None = existing_cmt["body"]
+                    imgs_html = _build_embedded_images_html(
+                        store, args.image, args.image_url, args.image_alt, uploaded_asset_ids=uploaded_assets
+                    )
+                    if args.comment_id is not None and raw_body is None and not imgs_html:
+                        sync_body: str | None = None
                     elif existing_cmt is not None and raw_body is None and imgs_html:
                         sync_body = f"{existing_cmt['body']}\n\n{imgs_html}"
                     else:
                         sync_body = _combine_rich_text_and_images(raw_body, imgs_html)
                     cmt = store.sync_comment(
                         args.issue_number,
-                        sync_body,  # type: ignore[arg-type]
+                        sync_body,
                         comment_id=args.comment_id,
                         replace_latest=bool(args.replace_latest),
                         author=eff_actor,
@@ -1752,16 +1941,26 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
 
             if handler == "attachment_download":
                 file_path, meta = store.get_attachment(args.issue_number, args.attachment_id)
-                if args.output:
+                if args.output is not None:
+                    if not str(args.output).strip():
+                        raise ValidationError("--output path cannot be empty or whitespace-only.")
                     out_p = Path(args.output)
-                    if (out_p.exists() and out_p.is_dir()) or str(args.output).endswith(("/", "\\")):
-                        dest = out_p / meta["filename"]
-                    else:
-                        dest = out_p
+                    try:
+                        is_dir = (out_p.exists() and out_p.is_dir()) or str(args.output).endswith(("/", "\\"))
+                    except OSError as exc:
+                        raise ValidationError(f"Invalid output path '{args.output}': {exc}") from exc
+                    dest = (out_p / meta["filename"]) if is_dir else out_p
                 else:
                     dest = Path.cwd() / meta["filename"]
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(file_path.read_bytes())
+                try:
+                    if dest.exists() and dest.is_dir():
+                        raise ValidationError(f"Output destination is an existing directory: {dest}")
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(file_path.read_bytes())
+                except ValidationError:
+                    raise
+                except OSError as exc:
+                    raise ValidationError(f"Failed to write downloaded attachment to '{dest}': {exc}") from exc
                 res = {
                     "downloaded": True,
                     "id": meta["id"],
@@ -1806,6 +2005,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             if handler == "export":
                 if sum(bool(x) for x in (args.archived_only, args.include_archived, args.exclude_archived)) > 1:
                     raise ValidationError("Cannot combine --exclude-archived, --include-archived, and --archived-only.")
+                if args.output is not None and not str(args.output).strip():
+                    raise ValidationError("--output path cannot be empty or whitespace-only.")
                 filter_kwargs: dict[str, Any] = {
                     "status": args.status,
                     "priority": args.priority,
@@ -1834,10 +2035,17 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     issue_number=args.issue,
                     filter_kwargs=filter_kwargs,
                 )
-                if args.output:
+                if args.output is not None:
                     out_path = Path(args.output)
-                    out_path.parent.mkdir(parents=True, exist_ok=True)
-                    out_path.write_text(exported, encoding="utf-8")
+                    try:
+                        if out_path.exists() and out_path.is_dir():
+                            raise ValidationError(f"Export output path is an existing directory: {out_path}")
+                        out_path.parent.mkdir(parents=True, exist_ok=True)
+                        out_path.write_text(exported, encoding="utf-8")
+                    except ValidationError:
+                        raise
+                    except OSError as exc:
+                        raise ValidationError(f"Failed to write export output to '{out_path}': {exc}") from exc
                     if json_mode:
                         _print_json({"exported": True, "format": args.fmt, "output": str(out_path)})
                     else:
@@ -1850,13 +2058,29 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 return 0
 
             if handler == "import":
+                if args.stdin and args.path is not None:
+                    raise ValidationError("Provide either an import JSON file path or --stdin, not both.")
                 if args.stdin:
-                    raw_payload = sys.stdin.read()
-                elif args.path:
+                    try:
+                        raw_payload = sys.stdin.read()
+                    except UnicodeDecodeError as exc:
+                        raise ValidationError("Import stdin payload is not valid UTF-8.") from exc
+                    except OSError as exc:
+                        raise ValidationError(f"Failed to read import payload from stdin: {exc}") from exc
+                elif args.path is not None:
                     p = Path(args.path)
-                    if not p.is_file():
-                        raise ValidationError(f"Import file not found: {args.path}")
-                    raw_payload = p.read_text(encoding="utf-8")
+                    try:
+                        if p.is_dir():
+                            raise ValidationError(f"Import path is a directory, expected a JSON file: {args.path}")
+                        if not p.is_file():
+                            raise ValidationError(f"Import file not found: {args.path}")
+                        raw_payload = p.read_text(encoding="utf-8")
+                    except ValidationError:
+                        raise
+                    except UnicodeDecodeError as exc:
+                        raise ValidationError(f"Import file is not valid UTF-8: {args.path}") from exc
+                    except OSError as exc:
+                        raise ValidationError(f"Failed to read import file '{args.path}': {exc}") from exc
                 else:
                     raise ValidationError("Provide an import JSON file path or pass --stdin.")
                 res = import_issues_json(store, raw_payload, actor=explicit_actor)

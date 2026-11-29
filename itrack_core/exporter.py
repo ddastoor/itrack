@@ -10,16 +10,19 @@ import re
 from typing import Any, Literal
 
 from itrack_core.models import (
+    MAX_SQLITE_INT,
     VALID_EXPORT_FORMATS,
     VALID_RELATIONSHIP_TYPES,
     ValidationError,
+    sanitize_attachment_filename,
     utc_now_iso,
     validate_enum,
 )
 from itrack_core.richtext import render_rich_html_for_cli
-from itrack_core.storage import IssueStore
+from itrack_core.storage import IssueStore, _detect_attachment_mime
 
 _ASSET_URL_RE = re.compile(r"/api/assets/([A-Za-z0-9._-]+)")
+_DATA_ASSET_ATTR_RE = re.compile(r"""data-asset-id=(['"])([A-Za-z0-9._-]+)\1""")
 
 
 def _collect_issues_for_export(
@@ -34,7 +37,7 @@ def _collect_issues_for_export(
     kwargs.pop("page", None)
     kwargs.pop("per_page", None)
     # Default export includes archived issues unless caller specified archived_only or include_archived
-    if not kwargs.get("archived_only") and "include_archived" not in kwargs:
+    if not kwargs.get("archived_only") and kwargs.get("include_archived") is None:
         kwargs["include_archived"] = True
 
     collected: list[dict[str, Any]] = []
@@ -109,7 +112,7 @@ def export_issues(
         has_active_filter = bool(
             filter_kwargs
             and any(
-                filter_kwargs.get(k) not in (None, [], "")
+                filter_kwargs.get(k) not in (None, [], "", False)
                 for k in (
                     "status",
                     "priority",
@@ -285,11 +288,21 @@ def _rewrite_asset_urls(html_text: str, asset_map: dict[str, str]) -> str:
         new_id = asset_map.get(old_id, old_id)
         return f"/api/assets/{new_id}"
 
+    def _attr_repl(match: re.Match[str]) -> str:
+        quote_ch = match.group(1)
+        old_id = match.group(2)
+        new_id = asset_map.get(old_id, old_id)
+        return f"data-asset-id={quote_ch}{new_id}{quote_ch}"
+
     rewritten = _ASSET_URL_RE.sub(_repl, html_text)
-    for old_id, new_id in asset_map.items():
-        if old_id != new_id:
-            rewritten = rewritten.replace(f'data-asset-id="{old_id}"', f'data-asset-id="{new_id}"')
+    rewritten = _DATA_ASSET_ATTR_RE.sub(_attr_repl, rewritten)
     return rewritten
+
+
+def _parse_import_pos_int(raw: Any, field_name: str) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0 or raw > MAX_SQLITE_INT:
+        raise ValidationError(f"Invalid imported '{field_name}': expected positive integer.")
+    return raw
 
 
 def import_issues_json(
@@ -298,7 +311,7 @@ def import_issues_json(
     *,
     actor: str | None = None,
 ) -> dict[str, Any]:
-    """Import issues, comments, assets, and relationships from JSON string or parsed payload."""
+    """Import issues, comments, assets, and relationships atomically from JSON string or parsed payload."""
     if isinstance(raw_json, str):
         stripped = raw_json.strip()
         if not stripped:
@@ -320,119 +333,124 @@ def import_issues_json(
         else:
             parsed = inner
 
-    assets_raw: list[dict[str, Any]] = []
+    assets_raw: list[Any] = []
+    labels_raw: list[Any] = []
     if isinstance(parsed, list):
         issues_raw = parsed
     elif isinstance(parsed, dict):
         issues_raw = parsed.get("issues")
         if not isinstance(issues_raw, list):
             raise ValidationError("Import JSON object must contain an 'issues' list.")
-        if isinstance(parsed.get("assets"), list):
-            assets_raw = parsed["assets"]
+        raw_assets_val = parsed.get("assets")
+        if raw_assets_val is not None:
+            if not isinstance(raw_assets_val, list):
+                raise ValidationError("Import JSON 'assets' must be a list.")
+            assets_raw = raw_assets_val
+        raw_labels_val = parsed.get("labels")
+        if raw_labels_val is not None:
+            if not isinstance(raw_labels_val, list):
+                raise ValidationError("Import JSON 'labels' must be a list.")
+            labels_raw = raw_labels_val
     else:
         raise ValidationError("Import JSON must be an object with 'issues' or a list of issues.")
 
     if not issues_raw:
         raise ValidationError("Import JSON contains no issues to import.")
 
-    if isinstance(parsed, dict) and isinstance(parsed.get("labels"), list):
-        store.restore_imported_labels(parsed["labels"])
-
-    asset_map: dict[str, str] = {}
-    for asset in assets_raw:
+    prepared_assets: list[dict[str, Any]] = []
+    for idx, asset in enumerate(assets_raw):
         if not isinstance(asset, dict):
-            continue
-        old_id = str(asset.get("asset_id") or "").strip()
+            raise ValidationError(f"Asset entry at index {idx} must be a JSON object.")
+        raw_old_id = asset.get("asset_id")
+        if not isinstance(raw_old_id, str) or not raw_old_id.strip():
+            raise ValidationError(f"Asset entry at index {idx} is missing a non-empty 'asset_id'.")
+        old_id = raw_old_id.strip()
         b64 = asset.get("data_base64")
-        if not old_id or not isinstance(b64, str):
-            continue
+        if not isinstance(b64, str):
+            raise ValidationError(f"Asset '{old_id}' is missing valid string 'data_base64'.")
         try:
             raw_bytes = base64.b64decode(b64, validate=True)
         except Exception as exc:
             raise ValidationError(f"Invalid base64 data for asset '{old_id}': {exc}") from exc
-        saved = store.save_asset(
-            raw_bytes,
-            str(asset.get("original_filename") or f"{old_id}.bin"),
-            mime_type=asset.get("mime_type"),
-            alt=str(asset.get("alt") or ""),
-            allow_any_file=True,
+        if not raw_bytes:
+            raise ValidationError(f"Asset '{old_id}' cannot have empty content.")
+
+        orig_fname_raw = asset.get("original_filename")
+        if orig_fname_raw is not None and not isinstance(orig_fname_raw, str):
+            raise ValidationError(f"Asset '{old_id}' 'original_filename' must be a string.")
+        alt_raw = asset.get("alt")
+        if alt_raw is not None and not isinstance(alt_raw, str):
+            raise ValidationError(f"Asset '{old_id}' 'alt' must be a string.")
+        mime_raw = asset.get("mime_type")
+        clean_filename = sanitize_attachment_filename(orig_fname_raw if orig_fname_raw else f"{old_id}.bin")
+        mime, safe_ext = _detect_attachment_mime(raw_bytes, clean_filename, mime_raw)
+        prepared_assets.append(
+            {
+                "old_id": old_id,
+                "raw_bytes": raw_bytes,
+                "filename": clean_filename,
+                "mime": mime,
+                "safe_ext": safe_ext,
+                "alt": alt_raw or "",
+            }
         )
-        asset_map[old_id] = saved["asset_id"]
 
-    old_to_new_number: dict[int, int] = {}
-    created_numbers: list[int] = []
-    pending_relationships: list[tuple[int, str, int]] = []
-    pending_cloned_from: list[tuple[int, int]] = []
-    issue_has_activity: dict[int, bool] = {}
-
+    prepared_issues: list[dict[str, Any]] = []
     for idx, item in enumerate(issues_raw):
         if not isinstance(item, dict):
             raise ValidationError(f"Issue entry at index {idx} must be a JSON object.")
-        desc_raw = item.get("description")
-        if isinstance(desc_raw, str):
-            desc_raw = _rewrite_asset_urls(desc_raw, asset_map)
 
-        comment_bodies: list[tuple[dict[str, Any], str]] = []
-        for comment in item.get("comments") or []:
+        raw_comments = item.get("comments")
+        if raw_comments is not None and not isinstance(raw_comments, list):
+            raise ValidationError(f"Issue at index {idx} has non-list 'comments'.")
+        comment_entries: list[tuple[dict[str, Any], Any]] = []
+        for c_idx, comment in enumerate(raw_comments or []):
             if not isinstance(comment, dict):
-                continue
-            body_raw = comment.get("body")
-            if isinstance(body_raw, str):
-                body_raw = _rewrite_asset_urls(body_raw, asset_map)
-            comment_bodies.append((comment, body_raw))  # type: ignore[arg-type]
+                raise ValidationError(f"Comment at index {c_idx} of issue {idx} must be a JSON object.")
+            comment_entries.append((comment, comment.get("body")))
 
-        old_cf = item.get("cloned_from")
-        cloned_from_mapped = (
-            old_to_new_number.get(old_cf, old_cf) if isinstance(old_cf, int) else None
-        )
+        raw_num = item.get("number")
+        old_num = _parse_import_pos_int(raw_num, "number") if raw_num is not None else None
+        raw_cf = item.get("cloned_from")
+        old_cf = _parse_import_pos_int(raw_cf, "cloned_from") if raw_cf is not None else None
 
-        new_num, has_restored_activity = store.restore_imported_issue(
-            item,
-            desc_html=desc_raw,  # type: ignore[arg-type]
-            asset_map=asset_map,
-            comment_bodies=comment_bodies,
-            cloned_from_mapped=cloned_from_mapped,
-            actor=actor,
-        )
-        created_numbers.append(new_num)
-        issue_has_activity[new_num] = has_restored_activity
-        if isinstance(item.get("number"), int):
-            old_to_new_number[int(item["number"])] = new_num
-        if isinstance(old_cf, int) and old_cf not in old_to_new_number:
-            pending_cloned_from.append((new_num, old_cf))
-
-        for rel in item.get("relationships") or []:
+        raw_rels = item.get("relationships")
+        if raw_rels is not None and not isinstance(raw_rels, list):
+            raise ValidationError(f"Issue at index {idx} has non-list 'relationships'.")
+        outbound_rels: list[tuple[str, int, str | None]] = []
+        for r_idx, rel in enumerate(raw_rels or []):
             if not isinstance(rel, dict):
+                raise ValidationError(f"Relationship at index {r_idx} of issue {idx} must be a JSON object.")
+            direction = rel.get("direction", "outbound")
+            if not isinstance(direction, str):
+                raise ValidationError(f"Relationship 'direction' at index {r_idx} of issue {idx} must be a string.")
+            if direction != "outbound":
                 continue
-            if rel.get("direction", "outbound") != "outbound":
-                continue
-            rt = str(rel.get("relation_type") or "")
-            tgt = rel.get("target_number")
-            if rt in VALID_RELATIONSHIP_TYPES and isinstance(tgt, int):
-                pending_relationships.append((new_num, rt, tgt))
+            rt_raw = rel.get("relation_type")
+            if not isinstance(rt_raw, str):
+                raise ValidationError(f"Relationship 'relation_type' at index {r_idx} of issue {idx} must be a string.")
+            rt = validate_enum(rt_raw, VALID_RELATIONSHIP_TYPES, "relation_type")
+            tgt = _parse_import_pos_int(rel.get("target_number"), "relationship.target_number")
+            rel_created = rel.get("created_at")
+            if rel_created is not None and not isinstance(rel_created, str):
+                raise ValidationError(f"Relationship 'created_at' at index {r_idx} of issue {idx} must be a string.")
+            outbound_rels.append((rt, tgt, rel_created))
 
-    for new_num, old_cf in pending_cloned_from:
-        mapped_cf = old_to_new_number.get(old_cf)
-        if mapped_cf is not None and mapped_cf != new_num:
-            store.update_imported_cloned_from(new_num, mapped_cf)
+        prepared_issues.append(
+            {
+                "item": item,
+                "desc_raw": item.get("description"),
+                "comment_entries": comment_entries,
+                "old_num": old_num,
+                "old_cf": old_cf,
+                "outbound_rels": outbound_rels,
+            }
+        )
 
-    for src_new, rt, old_tgt in pending_relationships:
-        tgt_new = old_to_new_number.get(old_tgt)
-        if tgt_new and tgt_new != src_new:
-            try:
-                store.restore_imported_relationship(
-                    src_new,
-                    rt,
-                    tgt_new,
-                    log_activity=not issue_has_activity.get(src_new, False),
-                    actor=actor,
-                )
-            except Exception:
-                pass
-
-    imported_issues = [store.get_issue(num) for num in created_numbers]
-    return {
-        "imported_count": len(created_numbers),
-        "imported_numbers": created_numbers,
-        "issues": imported_issues,
-    }
+    return store.import_issues_bundle(
+        labels=labels_raw,
+        assets=prepared_assets,
+        issues=prepared_issues,
+        rewrite_html=_rewrite_asset_urls,
+        actor=actor,
+    )

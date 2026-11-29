@@ -1,6 +1,6 @@
-# iTrack v1.1.0 — Installation & Agent Bootstrap Instructions
+# iTrack v1.1.1 — Installation & Agent Bootstrap Instructions
 
-This bundle (`itrack-v1.1.0.zip`) provides a self-contained, local-first issue tracker (**iTrack**) with 100% feature parity between its headless CLI (`itrack.py`) and optional Web UI (`itrack-server.py`).
+This bundle (`itrack-v1.1.1.zip`) provides a self-contained, local-first issue tracker (**iTrack**) with 100% feature parity between its headless CLI (`itrack.py`) and optional Web UI (`itrack-server.py`).
 
 If you are an **AI agent** setting up iTrack in another project, follow Steps 1–5 below in order. You do **not** need external databases, cloud APIs, or pre-existing documentation—iTrack teaches you its full command set via `itrack.py --self-learn`.
 
@@ -20,7 +20,7 @@ If you are an **AI agent** setting up iTrack in another project, follow Steps 1�
 
 ## Prerequisites
 
-- **Python `3.12`** (precompiled `.pyc` bytecode inside `itrack_core-1.1.0-py3.12.egg` requires Python 3.12, with standard-library `sqlite3` / FTS5 enabled).
+- **Python `3.12`** (precompiled `.pyc` bytecode inside `itrack_core-1.1.1-py3.12.egg` requires Python 3.12, with standard-library `sqlite3` / FTS5 enabled).
 - Zero external databases, cloud credentials, or network access required.
 
 ---
@@ -28,10 +28,10 @@ If you are an **AI agent** setting up iTrack in another project, follow Steps 1�
 ## Agent & Human Bootstrap Procedure (5 Steps)
 
 ### Step 1 — Unpack Into the Target Project
-Extract `itrack-v1.1.0.zip` in the target project's root directory (this creates `./itrack/`):
+Extract `itrack-v1.1.1.zip` in the target project's root directory (this creates `./itrack/`):
 
 ```bash
-unzip itrack-v1.1.0.zip
+unzip itrack-v1.1.1.zip
 ```
 
 *(Optional)* If you do not want generated issue data or the vendored `itrack/` folder tracked in the target project's Git repository, add `itrack-issues/` (and optionally `itrack/` and `.venv-itrack/`) to `.gitignore` or `.git/info/exclude`.
@@ -41,7 +41,7 @@ unzip itrack-v1.1.0.zip
 ### Step 2 — Choose Python Environment (Headless CLI vs. Full Web UI)
 
 1. **Immediate Headless CLI Mode (Zero `pip install` Required):**
-   Self-discovery (`--help`, `--options`, `--self-learn`), workspace initialization (`--init`), and headless CLI issue operations run out-of-the-box on Python `3.10+` standard library alone. You can jump straight to **Step 3** using `python3 itrack/itrack.py`.
+   Self-discovery (`--help`, `--options`, `--self-learn`), workspace initialization (`--init`), and headless CLI issue operations run out-of-the-box on Python `3.12` standard library alone (matching the precompiled `py3.12` `.egg`; or Python `3.10+` when running from source). You can jump straight to **Step 3** using `python3 itrack/itrack.py`.
 
 2. **Full CLI + Web UI HTTP Server Mode (Recommended When Humans Need the Browser UI):**
    Create a dedicated virtual environment (or reuse the target project's existing `.venv`) and install `itrack-requirements.txt` (`fastapi`, `uvicorn`, `pydantic`, `python-multipart`, `httpx`, `markdown-it-py`):
@@ -151,6 +151,6 @@ To regenerate the compiled `.egg` release archive from the source repository:
 
 ```bash
 python3 scripts/build_release.py
-# Outputs dist/itrack-v1.1.0.zip with itrack_core compiled to sourceless .pyc inside itrack_core-1.1.0-py3.12.egg
+# Outputs dist/itrack-v1.1.1.zip with itrack_core compiled to sourceless .pyc inside itrack_core-1.1.1-py3.12.egg
 # Pass --publish --repo ddastoor/itrack to upload to GitHub Releases.
 ```
