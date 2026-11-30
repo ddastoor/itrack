@@ -242,7 +242,7 @@ def verify_release_bundle(zip_path: Path, egg_filename: str) -> None:
         fallback_dir = tmp_dir / "fallback_test"
         fallback_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(tmp_dir / "itrack" / "itrack.py", fallback_dir / "itrack.py")
-        shutil.copy2(extracted_egg, fallback_dir / "itrack_core-1.1.3-py3.11.egg")
+        shutil.copy2(extracted_egg, fallback_dir / f"itrack_core-{read_version()}-py3.11.egg")
         fb_ver = subprocess.run(
             [sys.executable, "-B", "-S", str(fallback_dir / "itrack.py"), "--version"],
             cwd=str(fallback_dir),
@@ -433,19 +433,14 @@ A self-contained, drop-in issue tracker designed for **both AI agents and humans
    ```
 
 ### What's New in v{version}
-- **Round 2 Deep Bug-Hunt Hardening Fixes:**
-  - Fixed pure-stdlib fallback Markdown parser infinite loop on non-heading `#` tokens (`#1`, `#tag`, `##`), spurious blank `>` lines in CLI rendering of CommonMark blockquotes, and external `/api/assets/<id>` URL / untrusted `data-asset-id` misattribution across `richtext.py` and `exporter.py`.
-  - Fixed `OverflowError` -> `ValidationError` on extreme timezone offsets in timestamp validators (`models.py`), `save_asset` lock/transaction asset write cleanup and underscore/`#N` search precision (`storage.py`), status-only `PATCH` comments, pre-mutation `actor`/`author` validation, and explicit `null` bulk enum guards (`api.py`).
-  - Rejected explicit empty `--data-dir ""` in `itrack-server.py`, deduplicated `--remove-attachment` IDs, fixed whitespace `--author` fallback and case-insensitive `export --format JSON --json` wrapping (`cli.py`), and fixed open edit-form sync on reloads, incremental attachment removal retry state, comment-delete upload cleanup, create-cancel staged attachment reset, and import file-read race (`ui.py`).
-- **AI Agent Status Lifecycle Protocol (`--self-learn` & Bootstrap Guide, since v1.1.2):**
-  - Updated `itrack.py --self-learn`, `--self-learn --json` (`status_lifecycle_first` & `change_first_check_existing` rules), and `INSTALLATION-INSTRUCTIONS.md` so AI agents update the issue tracker status lifecycle first on every new or continuing change (`open` upon initial issue creation -> `in_progress` immediately on starting/resuming work -> continuous progress comments and ticket lifecycle transitions across `open`, `in_progress`, `blocked`, `resolved`, and `closed`).
-- **Reliability & Bug-Hunt Hardening Sweep (since v1.1.1):**
-  - Fixed multi-version `.egg` loading order in `itrack.py` and `itrack-server.py` (parsed semver + matching Python minor tag precedence).
-  - Hardened RichText/HTML/CommonMark sanitization (`<embed>` & self-closing drop tags no longer truncate content, `[SYNC-POINT]: <token>` preserved against CommonMark reference folding, Markdown `data:image/*` parity, control-char stripping, and `<pre><code>` preservation across `append_comment` & import).
-  - Hardened SQLite provenance & FTS5 search (`file:` URI encoding for `#`/`?`/`%` paths, fail-closed `server.json`, Unicode case-folded & punctuated query search, 64-bit integer & ASCII digit guards, inbound `duplicated_by` unlinking).
-  - Made JSON export/import atomic with strict payload/timestamp validation, single-issue `cloned_from` safety, and zero orphan asset leaks.
-  - Hardened REST API & CLI edge cases (UTF-8/surrogate JSON checks, strict boolean/type validation, UTF-8 attachment download headers, clean JSON error envelopes for file/stdin errors, IPv6 `[::1]` normalization, exact PID/workspace health verification, and Web UI async race/reset/state fixes).
-- **`'todo'` Issue Type, New CLI Commands & Enhanced `--self-learn` Rules (since v1.1.0):** Full CLI `<->` Web UI parity for `'todo'`, `find`, `type`, `context`, `bulk update --type`, `comment append`, `comment sync`, `[SYNC-POINT]` handoffs, and strict AI-agent source-immutability instructions.
+- **Dependency-Aware Ready Queue, Cycle Detection & Atomic Claiming:** Added transitive cycle detection on `blocks`/`blocked_by` relationships (`ConflictError`), dependency-aware Ready Queue (`itrack.py next`, `GET /api/issues/ready`, `ready_only` filter & UI badge/filter) ranked by priority + downstream fan-out, and single-transaction atomic claiming (`itrack.py claim [<N> | --next]`, REST claim endpoints, and UI Claim buttons).
+- **Built-In Zero-Dependency Stdio MCP Server (`itrack.py mcp`):** Added JSON-RPC 2.0 stdio MCP server exposing typed tools across all iTrack capabilities, plus manifest inspection via `itrack.py mcp --manifest [--json]`, `GET /api/mcp/tools`, and the Web UI `Features / Help` MCP reference panel.
+- **Git Commit & Diff Traceability (`git-sync`, `git-hook`, `commit`):** Added local git commit scanning (`Refs #N`, `Fixes #N`, `Closes #N`), non-destructive fenced `post-commit` hook management (`install|status|remove`), and commit linking/unlinking across CLI, REST API, and Web UI detail view.
+- **Live Agent Activity Stream (SSE `GET /api/events` & `itrack.py events`):** Added SQLite cursor-backed Server-Sent Events with signal-chained `<100ms` shutdown safety, live Web UI updates (including `[SYNC-POINT]` banners) across table, board, stats, and detail views without clobbering active inline editors, plus CLI `events` streaming/polling parity.
+- **Kanban Board, Inline SVG Dependency DAG, Command Palette, Theme & Saved Views:** Added toggleable `#board-view` (drag-and-drop columns + `priority`/`milestone`/`assignee` swimlanes, `itrack.py board`, `GET /api/board`), zero-CDN inline SVG Dependency DAG (`itrack.py graph`, `GET /api/issues/<N>/graph`), `Cmd/Ctrl+K` command palette, `j`/`k`/`c`/`/` shortcuts, Dark/Light theme toggle, URL hash permalinks (`#/issues/<N>`, `#/board`, `#/stats`), and SQLite-persisted Saved Views (`itrack.py view`, `/api/views`, and Web UI Saved Views bar/modal).
+- **Interactive Acceptance Checklists, Parent/Sub-Issue Hierarchy, Milestone Rollups & Workspace Pulse Analytics:** Added per-issue ordered checklists (`checklist` / `check` CLI, `/api/issues/<N>/checklist*`, interactive UI checkboxes & progress bars), cycle-safe `parent_number` hierarchies & milestone rollups (`subissue`, `milestone`, `/api/milestones`, lossless JSON export/import), and lead/cycle-time + human-vs-agent throughput analytics (`itrack.py stats`, `GET /api/stats`, `#stats-view`).
+- **Multi-Python (`3.10`–`3.13`) Sourceless Releases, Cross-Platform Server Control & Complete AI Self-Learn:** Added `EGG-INFO/universal_core.zlib` + `_UniversalEggFinder` fallback alongside matching `.egg` builds, Windows `msvcrt` / macOS `ps` fallbacks in `server_ctl.py`, and exhaustive zero-arg -> `--help` -> `--options` / `--self-learn` AI agent onboarding covering 100% of old and new features.
+- **Prior Bug-Hunt Hardening & Status Lifecycle Protocol (since v1.1.2–v1.1.3):** Preserved all RichText/XSS/CommonMark hardening, atomic exporter/importer fixes, attachment cleanup, UI edit-form/attachment sync fixes, and AI status-lifecycle onboarding.
 
 ### Highlights
 - **Precompiled `.egg` Core:** `itrack_core` is compiled to sourceless `.pyc` bytecode inside `{egg_filename}` and loaded automatically by `itrack.py` and `itrack-server.py` via `zipimport`.

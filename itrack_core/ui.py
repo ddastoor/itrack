@@ -2687,11 +2687,16 @@ _SPA_HTML = r"""<!DOCTYPE html>
     // Comments
     let preservedCommentDraft = null;
     let preservedCommentSync = null;
+    let preservedCommentError = null;
     if (state.editingCommentId !== null) {
       const activeEd = editors[`edit-comment-${state.editingCommentId}`];
       if (activeEd) preservedCommentDraft = activeEd.getValue();
       const activeSyncCb = byTestId(`edit-comment-sync-checkbox-${state.editingCommentId}`);
       if (activeSyncCb) preservedCommentSync = activeSyncCb.checked;
+      const activeErrBox = byTestId(`edit-comment-error-${state.editingCommentId}`);
+      if (activeErrBox && !activeErrBox.classList.contains("hidden") && activeErrBox.textContent) {
+        preservedCommentError = activeErrBox.textContent;
+      }
     }
     const cmtHost = byTestId("comments-list");
     cmtHost.innerHTML = "";
@@ -2701,6 +2706,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
       card.className = isSync ? "comment-card comment-sync" : "comment-card";
       card.setAttribute("data-testid", `comment-item-${c.id}`);
       const isEditing = state.editingCommentId === c.id;
+      const hasPreservedErr = isEditing && Boolean(preservedCommentError);
       const cAtts = c.attachments || [];
       card.innerHTML = `
         <div class="comment-head">
@@ -2729,7 +2735,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
               Mark as [SYNC-POINT] handoff comment
             </label>
           </div>
-          <div class="error-banner hidden" data-testid="edit-comment-error-${c.id}" style="margin-top:8px;"></div>
+          <div class="error-banner ${hasPreservedErr ? "" : "hidden"}" data-testid="edit-comment-error-${c.id}" style="margin-top:8px;">${hasPreservedErr ? esc(preservedCommentError) : ""}</div>
           <div style="display:flex; gap:8px; margin-top:8px;">
             <button type="button" class="btn btn-primary btn-sm" data-testid="btn-save-comment-${c.id}">Save Comment</button>
             <button type="button" class="btn btn-sm" data-testid="btn-cancel-comment-${c.id}">Cancel</button>
@@ -3537,7 +3543,11 @@ _SPA_HTML = r"""<!DOCTYPE html>
         else if (state.activeView === "board") loadBoard();
         else if (state.activeView === "stats") loadStats();
         else if (state.activeView === "detail" && state.currentIssue) {
-          openIssueDetail(state.currentIssue.number, { preserveTransient: true, skipHash: true });
+          const editIssueOpen = !byTestId("edit-issue-form").classList.contains("hidden");
+          const editChecklistOpen = Boolean(qs('[data-testid^="checklist-edit-input-"]:not(.hidden)'));
+          if (state.editingCommentId === null && !editIssueOpen && !editChecklistOpen) {
+            openIssueDetail(state.currentIssue.number, { preserveTransient: true, skipHash: true });
+          }
         }
       }, 120);
     };
@@ -4728,7 +4738,14 @@ _SPA_HTML = r"""<!DOCTYPE html>
 
     initTheme();
     loadSavedViews();
-    if (!routeFromHash()) {
+    const navEntries = (window.performance && window.performance.getEntriesByType)
+      ? window.performance.getEntriesByType("navigation")
+      : [];
+    const isReload = navEntries.length > 0 && navEntries[0].type === "reload";
+    if (isReload) {
+      setHashRoute("#/");
+      loadIssues();
+    } else if (!routeFromHash()) {
       loadIssues();
     }
     connectLiveSync();

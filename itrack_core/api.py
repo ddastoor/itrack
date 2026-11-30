@@ -7,6 +7,8 @@ from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
+import signal
+import threading
 from typing import Any
 
 from fastapi import FastAPI, File, Form, Header, Query, Request, UploadFile
@@ -99,19 +101,55 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
     """Create and configure FastAPI app backed by IssueStore(data_dir)."""
     store = IssueStore(data_dir)
     shutdown_event = asyncio.Event()
+    stop_flag = threading.Event()
 
     @asynccontextmanager
     async def _lifespan(app_inst: FastAPI):
         app_inst.state.shutdown_event = shutdown_event
+        app_inst.state.stop_flag = stop_flag
+        loop = asyncio.get_running_loop()
+        prev_handlers: dict[int, Any] = {}
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    prev = signal.getsignal(sig)
+                except (ValueError, OSError):
+                    continue
+                prev_handlers[sig] = prev
+
+                def _make_handler(previous: Any):
+                    def _on_sig(signum: int, frame: Any) -> None:
+                        stop_flag.set()
+                        try:
+                            loop.call_soon_threadsafe(shutdown_event.set)
+                        except RuntimeError:
+                            pass
+                        if callable(previous):
+                            previous(signum, frame)
+
+                    return _on_sig
+
+                try:
+                    signal.signal(sig, _make_handler(prev))
+                except (ValueError, OSError):
+                    prev_handlers.pop(sig, None)
         try:
             yield
         finally:
+            stop_flag.set()
             shutdown_event.set()
+            if threading.current_thread() is threading.main_thread():
+                for sig, prev in prev_handlers.items():
+                    try:
+                        signal.signal(sig, prev)
+                    except (ValueError, OSError):
+                        pass
             store.close()
 
     app = FastAPI(title="iTrack Issue Tracker", version=VERSION, lifespan=_lifespan)
     app.state.store = store
     app.state.shutdown_event = shutdown_event
+    app.state.stop_flag = stop_flag
 
     @app.exception_handler(ITrackError)
     async def _handle_itrack_error(_: Request, exc: ITrackError) -> JSONResponse:
@@ -990,7 +1028,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             connected_payload = json.dumps({"latest_event_id": cursor, "version": VERSION})
             yield f"event: connected\ndata: {connected_payload}\n\n"
 
-            while not shutdown_event.is_set():
+            while not (shutdown_event.is_set() or stop_flag.is_set()):
                 try:
                     batch = store.list_events_since(cursor, limit=min(100, limit - sent_events) if limit else 100)
                 except Exception:
@@ -1007,9 +1045,11 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
                 if await request.is_disconnected():
                     return
                 try:
-                    await asyncio.wait_for(shutdown_event.wait(), timeout=0.35)
+                    await asyncio.wait_for(shutdown_event.wait(), timeout=0.2)
                     return
                 except asyncio.TimeoutError:
+                    if stop_flag.is_set():
+                        return
                     continue
 
         return StreamingResponse(
