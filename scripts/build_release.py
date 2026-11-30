@@ -433,6 +433,7 @@ A self-contained, drop-in issue tracker designed for **both AI agents and humans
    ```
 
 ### What's New in v{version}
+- **v1.1.5 Release Bundle Refresh:** Refreshed release metadata, documentation links, and verified distribution bundle (`itrack-v{version}.zip`).
 - **Dependency-Aware Ready Queue, Cycle Detection & Atomic Claiming:** Added transitive cycle detection on `blocks`/`blocked_by` relationships (`ConflictError`), dependency-aware Ready Queue (`itrack.py next`, `GET /api/issues/ready`, `ready_only` filter & UI badge/filter) ranked by priority + downstream fan-out, and single-transaction atomic claiming (`itrack.py claim [<N> | --next]`, REST claim endpoints, and UI Claim buttons).
 - **Built-In Zero-Dependency Stdio MCP Server (`itrack.py mcp`):** Added JSON-RPC 2.0 stdio MCP server exposing typed tools across all iTrack capabilities, plus manifest inspection via `itrack.py mcp --manifest [--json]`, `GET /api/mcp/tools`, and the Web UI `Features / Help` MCP reference panel.
 - **Git Commit & Diff Traceability (`git-sync`, `git-hook`, `commit`):** Added local git commit scanning (`Refs #N`, `Fixes #N`, `Closes #N`), non-destructive fenced `post-commit` hook management (`install|status|remove`), and commit linking/unlinking across CLI, REST API, and Web UI detail view.
