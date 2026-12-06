@@ -11,8 +11,9 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 from itrack_core.models import (
     ConflictError,
@@ -22,9 +23,7 @@ from itrack_core.models import (
     INVERSE_RELATIONSHIP_MAP,
     MAX_SQLITE_INT,
     NotFoundError,
-    SORT_FIELD_ALIASES,
     SYNC_POINT_MARKER,
-    VALID_ATTACHMENT_SCOPES,
     VALID_BOARD_GROUP_BY,
     VALID_COMMIT_LINK_KINDS,
     VALID_ISSUE_TYPES,
@@ -54,7 +53,6 @@ from itrack_core.models import (
     validate_view_name,
 )
 from itrack_core.richtext import (
-    extract_visible_text_and_images,
     validate_mandatory_rich_text,
 )
 
@@ -394,7 +392,8 @@ def ensure_itrack_directory(
                 "data_dir": str(target),
             }
 
-        db_meta = check.get("db_meta") if isinstance(check.get("db_meta"), dict) else {}
+        raw_db_meta = check.get("db_meta")
+        db_meta: dict[str, Any] = raw_db_meta if isinstance(raw_db_meta, dict) else {}
         marker_payload: dict[str, Any] = {
             "app": PROVENANCE_APP_ID,
             "marker": PROVENANCE_MARKER_TYPE,
@@ -1288,9 +1287,10 @@ class IssueStore:
             "SELECT COUNT(*) AS cnt FROM issue_attachments WHERE issue_number = ?;",
             (num,),
         ).fetchone()["cnt"]
-        parent_num = row["parent_number"] if "parent_number" in row.keys() else None
-        claimed_by = row["claimed_by"] if "claimed_by" in row.keys() else None
-        claimed_at = row["claimed_at"] if "claimed_at" in row.keys() else None
+        row_cols = set(row.keys())
+        parent_num = row["parent_number"] if "parent_number" in row_cols else None
+        claimed_by = row["claimed_by"] if "claimed_by" in row_cols else None
+        claimed_at = row["claimed_at"] if "claimed_at" in row_cols else None
         return {
             "number": num,
             "display_id": f"#{num}",
@@ -1566,7 +1566,7 @@ class IssueStore:
                     """,
                     (num, cid, asset_id, clean_filename, mime, size_bytes, sha256, clean_desc, actor_clean, now),
                 )
-                att_id = int(cur.lastrowid)
+                att_id = int(cur.lastrowid or 0)
                 cur.execute("UPDATE issues SET updated_at = ? WHERE number = ?;", (now, num))
                 summary_msg = (
                     f"Attachment '{clean_filename}' added to comment #{cid}"
@@ -2181,11 +2181,11 @@ class IssueStore:
         status: str | None = None,
         priority: str | None = None,
         issue_type: str | None = None,
-        assignee: str | None = ...,
-        reporter: str | None = ...,
-        milestone: str | None = ...,
-        due_date: str | None = ...,
-        parent_number: int | str | None = ...,
+        assignee: Any = ...,
+        reporter: Any = ...,
+        milestone: Any = ...,
+        due_date: Any = ...,
+        parent_number: Any = ...,
         set_labels: Sequence[str] | None = None,
         add_labels: Sequence[str] | None = None,
         remove_labels: Sequence[str] | None = None,
@@ -2288,7 +2288,7 @@ class IssueStore:
                     else:
                         new_parent = parse_issue_number(parent_number)
                         self._validate_parent_assignment_cur(cur, num, new_parent)
-                    old_parent = existing["parent_number"] if "parent_number" in existing.keys() else None
+                    old_parent = existing["parent_number"] if "parent_number" in set(existing.keys()) else None
                     if new_parent != old_parent:
                         changes.append({"field": "parent_number", "old": old_parent, "new": new_parent})
                         updates["parent_number"] = new_parent
@@ -2314,7 +2314,7 @@ class IssueStore:
 
                 if updates or new_labels is not None:
                     updates["updated_at"] = now
-                    set_clause = ", ".join(f"{col} = ?" for col in updates.keys())
+                    set_clause = ", ".join(f"{col} = ?" for col in updates)
                     cur.execute(
                         f"UPDATE issues SET {set_clause} WHERE number = ?;",
                         [*updates.values(), num],
@@ -2700,7 +2700,7 @@ class IssueStore:
                     """,
                     (num, rt, target_num, now),
                 )
-                rel_id = int(cur.lastrowid)
+                rel_id = int(cur.lastrowid or 0)
                 cur.execute("UPDATE issues SET updated_at = ? WHERE number IN (?, ?);", (now, num, target_num))
                 self._log_activity(
                     cur,
@@ -3025,7 +3025,7 @@ class IssueStore:
         status: str | None = None,
         priority: str | None = None,
         issue_type: str | None = None,
-        assignee: str | None = ...,
+        assignee: Any = ...,
         add_labels: Sequence[str] | None = None,
         remove_labels: Sequence[str] | None = None,
         set_labels: Sequence[str] | None = None,
@@ -3117,7 +3117,7 @@ class IssueStore:
 
                     if updates or new_labels is not None:
                         updates["updated_at"] = now
-                        set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
+                        set_clause = ", ".join(f"{k} = ?" for k in updates)
                         cur.execute(
                             f"UPDATE issues SET {set_clause} WHERE number = ?;",
                             [*updates.values(), num],
@@ -3209,7 +3209,7 @@ class IssueStore:
                     """,
                     (num, author_clean, body_html, body_text, json.dumps(images), now, now),
                 )
-                cid = int(cur.lastrowid)
+                cid = int(cur.lastrowid or 0)
                 cur.execute("UPDATE issues SET updated_at = ? WHERE number = ?;", (now, num))
                 self._log_activity(
                     cur,
@@ -3501,7 +3501,7 @@ class IssueStore:
                         """,
                         (num, author_clean, body_html, body_text, json.dumps(images), now, now),
                     )
-                    cid = int(cur.lastrowid)
+                    cid = int(cur.lastrowid or 0)
                     cur.execute("UPDATE issues SET updated_at = ? WHERE number = ?;", (now, num))
                     self._log_activity(
                         cur,
@@ -3961,7 +3961,7 @@ class IssueStore:
                     """,
                     (num, eff_pos, clean_title, comp_flag, actor_clean, comp_by, now, now, comp_at),
                 )
-                item_id = int(cur.lastrowid)
+                item_id = int(cur.lastrowid or 0)
                 cur.execute("UPDATE issues SET updated_at = ? WHERE number = ?;", (now, num))
                 self._log_activity(
                     cur,
@@ -4035,7 +4035,7 @@ class IssueStore:
                     changes.append({"field": "checklist_completed", "old": bool(existing["completed"]), "new": completed})
                 if updates:
                     updates["updated_at"] = now
-                    set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
+                    set_clause = ", ".join(f"{k} = ?" for k in updates)
                     cur.execute(
                         f"UPDATE issue_checklists SET {set_clause} WHERE id = ? AND issue_number = ?;",
                         [*updates.values(), cid, num],
@@ -4238,10 +4238,10 @@ class IssueStore:
                 lane_buckets[key][item["status"]].append(item)
 
             if clean_group_by == "priority":
-                ordered_keys = [p for p in ("critical", "high", "medium", "low") if p in lane_buckets]
+                ordered_keys: list[str] = [p for p in ("critical", "high", "medium", "low") if p in lane_buckets]
             else:
                 ordered_keys = sorted(
-                    lane_buckets.keys(),
+                    lane_buckets,
                     key=lambda k: (k.startswith("("), k.lower(), k),
                 )
             for key in ordered_keys:
@@ -4465,7 +4465,7 @@ class IssueStore:
                         now,
                     ),
                 )
-                vid = int(cur.lastrowid)
+                vid = int(cur.lastrowid or 0)
                 self._record_workspace_event(
                     cur,
                     "view_created",
@@ -4514,7 +4514,7 @@ class IssueStore:
         sort_by: str | None = None,
         sort_order: str | None = None,
         view_mode: str | None = None,
-        group_by: str | None = ...,
+        group_by: Any = ...,
         actor: str | None = None,
     ) -> dict[str, Any]:
         actor_clean = _clean_actor(actor)
@@ -4552,7 +4552,7 @@ class IssueStore:
                         updates["group_by"] = validate_enum(str(group_by), VALID_BOARD_GROUP_BY, "group_by")
                 if updates:
                     updates["updated_at"] = now
-                    set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
+                    set_clause = ", ".join(f"{k} = ?" for k in updates)
                     cur.execute(
                         f"UPDATE saved_views SET {set_clause} WHERE id = ?;",
                         [*updates.values(), vid],
@@ -4698,7 +4698,7 @@ class IssueStore:
                 now,
             ),
         )
-        cid = int(cur.lastrowid)
+        cid = int(cur.lastrowid or 0)
         cur.execute("UPDATE issues SET updated_at = ? WHERE number = ?;", (now, issue_number))
         self._log_activity(
             cur,
@@ -5029,9 +5029,12 @@ class IssueStore:
         clean_desc_html, desc_text, desc_images = validate_mandatory_rich_text(
             desc_html, field_label="Description"
         )
-        clean_status = validate_enum(item.get("status") if item.get("status") is not None else DEFAULT_STATUS, VALID_STATUSES, "status")
-        clean_priority = validate_enum(item.get("priority") if item.get("priority") is not None else DEFAULT_PRIORITY, VALID_PRIORITIES, "priority")
-        clean_type = validate_enum(item.get("issue_type") if item.get("issue_type") is not None else DEFAULT_ISSUE_TYPE, VALID_ISSUE_TYPES, "issue_type")
+        raw_status = item.get("status")
+        raw_priority = item.get("priority")
+        raw_type = item.get("issue_type")
+        clean_status = validate_enum(DEFAULT_STATUS if raw_status is None else raw_status, VALID_STATUSES, "status")
+        clean_priority = validate_enum(DEFAULT_PRIORITY if raw_priority is None else raw_priority, VALID_PRIORITIES, "priority")
+        clean_type = validate_enum(DEFAULT_ISSUE_TYPE if raw_type is None else raw_type, VALID_ISSUE_TYPES, "issue_type")
         clean_labels = normalize_label_list(item.get("labels"))
         clean_assignee = validate_optional_text(item.get("assignee"))
         clean_reporter = validate_optional_text(item.get("reporter")) or validate_optional_text(actor)
@@ -5241,7 +5244,7 @@ class IssueStore:
                 """,
                 (next_num, c_author, c_html, c_text, json.dumps(c_imgs), c_edited, c_created, c_updated),
             )
-            new_cid = int(cur.lastrowid)
+            new_cid = int(cur.lastrowid or 0)
             raw_cid = c_obj.get("id")
             if isinstance(raw_cid, int) and not isinstance(raw_cid, bool) and raw_cid > 0:
                 comment_id_map[raw_cid] = new_cid
@@ -5365,7 +5368,7 @@ class IssueStore:
                     seen_restored_atts.add((new_aid, raw_catt_id))
 
         has_restored_activity = isinstance(raw_activity, list) and len(raw_activity) > 0
-        if has_restored_activity:
+        if isinstance(raw_activity, list) and raw_activity:
             for ev in raw_activity:
                 if not isinstance(ev, dict):
                     raise ValidationError("Each imported activity event must be an object.")

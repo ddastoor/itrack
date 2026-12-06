@@ -461,7 +461,7 @@ def _dispatch_tool(store: IssueStore, name: str, args: dict[str, Any]) -> Any:
             per_page=args.get("per_page", 20),
         )
     if name == "itrack_update_view":
-        gb_arg: Any = args["group_by"] if "group_by" in args else ...
+        gb_arg: Any = args.get("group_by", ...)
         return store.update_saved_view(
             args["view"],
             name=args.get("name"),
@@ -611,7 +611,7 @@ def _handle_jsonrpc_request(store: IssueStore, req: dict[str, Any]) -> dict[str,
 
 
 class _TextToBinaryIn:
-    def __init__(self, txt: TextIO) -> None:
+    def __init__(self, txt: io.TextIOBase | TextIO) -> None:
         self._txt = txt
 
     def readline(self) -> bytes:
@@ -624,7 +624,7 @@ class _TextToBinaryIn:
 
 
 class _TextToBinaryOut:
-    def __init__(self, txt: TextIO) -> None:
+    def __init__(self, txt: io.TextIOBase | TextIO) -> None:
         self._txt = txt
 
     def write(self, data: bytes) -> int:

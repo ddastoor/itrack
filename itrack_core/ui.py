@@ -2428,10 +2428,11 @@ _SPA_HTML = r"""<!DOCTYPE html>
     }
   }
 
-  function setHashRoute(hashStr) {
+  function setHashRoute(hashStr, replace = false) {
     if (window.location.hash !== hashStr) {
       try {
-        window.history.replaceState(null, "", hashStr);
+        if (replace) window.history.replaceState(null, "", hashStr);
+        else window.history.pushState(null, "", hashStr);
       } catch (_) {
         window.location.hash = hashStr;
       }
@@ -4999,11 +5000,13 @@ _SPA_HTML = r"""<!DOCTYPE html>
       }
     });
 
-    window.addEventListener("hashchange", () => {
+    const onRouteChange = () => {
       if (!routeFromHash()) {
         if (state.activeView !== "list") showListView({ skipHash: true });
       }
-    });
+    };
+    window.addEventListener("hashchange", onRouteChange);
+    window.addEventListener("popstate", onRouteChange);
     window.addEventListener("pagehide", closeLiveSync);
     window.addEventListener("beforeunload", closeLiveSync);
 
@@ -5014,7 +5017,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
       : [];
     const isReload = navEntries.length > 0 && navEntries[0].type === "reload";
     if (isReload) {
-      setHashRoute("#/");
+      setHashRoute("#/", true);
       loadIssues();
     } else if (!routeFromHash()) {
       loadIssues();

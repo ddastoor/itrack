@@ -1,0 +1,75 @@
+[tool.pytest.ini_options]
+testpaths = ["tests/unit_and_cli", "tests/ui_e2e"]
+python_files = ["test_*.py"]
+addopts = ["-p", "no:cacheprovider"]
+markers = [
+    "slow: long-running stress, fuzz, or browser tests",
+    "e2e: Playwright browser end-to-end tests",
+    "fuzz: Hypothesis property-based and stateful fuzz tests",
+]
+
+[tool.coverage.run]
+branch = true
+source = ["itrack_core"]
+omit = ["tests/*", "scripts/*"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false
+precision = 1
+exclude_lines = [
+    "pragma: no cover",
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 140
+exclude = [
+    "dist",
+    ".workflow",
+    ".syncpoint",
+    "tests/test_01_guardrails_config_server_and_manual.py",
+    "tests/test_02_issue_crud_every_field_set_edit_and_clear.py",
+    "tests/test_03_folder_renames_with_spaces.py",
+    "tests/test_04_rich_comments_embeds_and_attachments_matrix.py",
+    "tests/test_05_hierarchy_links_search_pagination_and_agile.py",
+    "tests/test_06_real_world_human_and_agent_workflows.py",
+    "tests/test_07_playwright_full_web_ui_every_feature.py",
+    "tests/test_08_bidirectional_cli_ui_parity_and_100pct_gate.py",
+    "tests/test_09_concurrent_agent_stress_and_self_healing.py",
+    "tests/conftest.py",
+    "tests/helpers.py",
+    "tests/run_all.py",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP", "SIM", "RET"]
+ignore = [
+    "E501",   # long HTML/SQL/CLI help lines are intentional
+    "B008",   # FastAPI Query()/File()/Form() defaults are idiomatic
+    "SIM105", # explicit try/except/pass is clearer in cleanup paths
+    "SIM108", # explicit if/else often reads cleaner than nested ternary
+    "RET504", # explicit result assignment before COMMIT/return aids clarity
+]
+
+[tool.mypy]
+python_version = "3.12"
+warn_unused_ignores = true
+warn_redundant_casts = true
+warn_unreachable = false
+check_untyped_defs = true
+disallow_untyped_defs = false
+ignore_missing_imports = true
+files = ["itrack.py", "itrack-server.py", "itrack_core", "scripts/build_release.py", "scripts/verify_all.py"]
+
+[tool.bandit]
+targets = ["itrack.py", "itrack-server.py", "itrack_core", "scripts"]
+exclude_dirs = ["tests", "dist"]
+skips = [
+    "B101", # assert used in release self-verification script
+    "B404", # subprocess module required for server_ctl, git_tracker, --editor, and build_release
+    "B603", # subprocess calls use explicit argument lists without shell=True
+]

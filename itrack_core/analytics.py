@@ -312,7 +312,7 @@ def compute_workspace_stats(
                         human_closed += 1
 
         # Include ongoing blocked durations up to now
-        for inum, start_dt in blocked_start.items():
+        for _inum, start_dt in blocked_start.items():
             if now_dt >= start_dt:
                 blocked_hours.append((now_dt - start_dt).total_seconds() / 3600.0)
 
@@ -320,9 +320,9 @@ def compute_workspace_stats(
             cl_dt = _parse_utc(r["closed_at"])
             if cl_dt is None:
                 continue
-            start_dt = first_in_progress.get(inum) or _parse_utc(r["claimed_at"]) or _parse_utc(r["created_at"])
-            if start_dt is not None and cl_dt >= start_dt:
-                cycle_hours.append((cl_dt - start_dt).total_seconds() / 3600.0)
+            cycle_start = first_in_progress.get(inum) or _parse_utc(r["claimed_at"]) or _parse_utc(r["created_at"])
+            if cycle_start is not None and cl_dt >= cycle_start:
+                cycle_hours.append((cl_dt - cycle_start).total_seconds() / 3600.0)
 
         # Checklist burnup across matched issues
         if issue_numbers:

@@ -139,9 +139,9 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             stop_flag.set()
             shutdown_event.set()
             if threading.current_thread() is threading.main_thread():
-                for sig, prev in prev_handlers.items():
+                for restore_sig, prev in prev_handlers.items():
                     try:
-                        signal.signal(sig, prev)
+                        signal.signal(restore_sig, prev)
                     except (ValueError, OSError):
                         pass
             store.close()
@@ -316,8 +316,8 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         raw_parent = payload.get("parent_number")
         eff_parent = None if (raw_parent is None or str(raw_parent).strip() == "") else raw_parent
         return store.create_issue(
-            summary=payload.get("summary"),
-            description=payload.get("description"),
+            summary=payload.get("summary"),  # type: ignore[arg-type]
+            description=payload.get("description"),  # type: ignore[arg-type]
             status="open" if raw_status is None else raw_status,
             priority="medium" if raw_priority is None else raw_priority,
             issue_type="task" if raw_type is None else raw_type,
@@ -547,10 +547,10 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         return store.link_commit(
             number,
             inspected["sha"] if inspected else raw_sha,
-            branch=payload.get("branch") if payload.get("branch") is not None else (inspected["branch"] if inspected else ""),
-            author=payload.get("author") if payload.get("author") is not None else (inspected["author"] if inspected else ""),
+            branch=str(payload.get("branch")) if payload.get("branch") is not None else (inspected["branch"] if inspected else ""),
+            author=str(payload.get("author")) if payload.get("author") is not None else (inspected["author"] if inspected else ""),
             committed_at=payload.get("committed_at") or (inspected["committed_at"] if inspected else None),
-            subject=payload.get("subject") if payload.get("subject") is not None else (inspected["subject"] if inspected else ""),
+            subject=str(payload.get("subject")) if payload.get("subject") is not None else (inspected["subject"] if inspected else ""),
             files=payload.get("files") if payload.get("files") is not None else (inspected["files"] if inspected else []),
             link_kind=payload.get("link_kind") or payload.get("kind") or "refs",
             actor=payload.get("actor"),
@@ -620,7 +620,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         target_status = validate_enum(raw_status, VALID_STATUSES, "status") if raw_status is not None else None
         clean_author, eff_actor = _resolve_comment_actors(payload)
         store.get_issue(number)
-        cmt = store.add_comment(number, payload.get("body"), author=clean_author)
+        cmt = store.add_comment(number, payload.get("body"), author=clean_author)  # type: ignore[arg-type]
         if target_status is not None:
             store.update_issue(number, status=target_status, actor=eff_actor)
         return cmt
@@ -681,7 +681,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         cmt = store.append_comment(
             number,
             comment_id,
-            payload.get("body"),
+            payload.get("body"),  # type: ignore[arg-type]
             actor=eff_actor,
             as_sync_point=as_sync,
         )
@@ -928,7 +928,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
     @app.patch("/api/views/{view_ref}")
     async def update_view_endpoint(view_ref: str, request: Request) -> dict[str, Any]:
         payload = await _read_json_dict(request)
-        gb_arg: Any = payload["group_by"] if "group_by" in payload else ...
+        gb_arg: Any = payload.get("group_by", ...)
         return store.update_saved_view(
             view_ref,
             name=payload.get("name"),

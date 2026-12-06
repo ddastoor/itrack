@@ -131,7 +131,7 @@ def export_issues(
                     "parent_number",
                 )
             )
-        ) or (bool(filter_kwargs) and filter_kwargs.get("include_archived") is False)
+        ) or (filter_kwargs is not None and filter_kwargs.get("include_archived") is False)
         if issue_number is None and not has_active_filter:
             exported_labels = [
                 {"name": lbl["name"], "color": lbl["color"]}
@@ -342,11 +342,12 @@ def import_issues_json(
     labels_raw: list[Any] = []
     saved_views_raw: list[Any] = []
     if isinstance(parsed, list):
-        issues_raw = parsed
+        issues_raw: list[Any] = parsed
     elif isinstance(parsed, dict):
-        issues_raw = parsed.get("issues")
-        if not isinstance(issues_raw, list):
+        raw_issues_val = parsed.get("issues")
+        if not isinstance(raw_issues_val, list):
             raise ValidationError("Import JSON object must contain an 'issues' list.")
+        issues_raw = raw_issues_val
         raw_assets_val = parsed.get("assets")
         if raw_assets_val is not None:
             if not isinstance(raw_assets_val, list):

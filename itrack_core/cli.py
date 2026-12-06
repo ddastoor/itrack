@@ -13,8 +13,9 @@ import sys
 import tempfile
 import time
 import webbrowser
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, NoReturn, Sequence
+from typing import Any, Literal, NoReturn, cast
 
 from itrack_core.analytics import compute_workspace_stats
 from itrack_core.discovery import (
@@ -38,14 +39,10 @@ from itrack_core.models import (
     FEATURES_CATALOG,
     ITrackError,
     NotFoundError,
-    SYNC_POINT_MARKER,
     ServerError,
-    VALID_BOARD_GROUP_BY,
-    VALID_COMMIT_LINK_KINDS,
     VALID_EXPORT_FORMATS,
     VALID_ISSUE_TYPES,
     VALID_STATUSES,
-    VALID_VIEW_MODES,
     VERSION,
     ValidationError,
     normalize_label_list,
@@ -1337,9 +1334,10 @@ def _rewrite_leading_help(parser: argparse.ArgumentParser, argv_list: Sequence[s
         [idx for idx, tok in enumerate(before_dd) if tok in ("-h", "--help")],
     )
     sub_action = parser._subparsers._group_actions[0] if parser._subparsers and parser._subparsers._group_actions else None
-    if sub_action is None or not hasattr(sub_action, "choices"):
+    raw_choices = getattr(sub_action, "choices", None)
+    if sub_action is None or not isinstance(raw_choices, dict):
         return None
-    choices: dict[str, argparse.ArgumentParser] = dict(sub_action.choices)
+    choices: dict[str, argparse.ArgumentParser] = dict(raw_choices)
 
     cmd_path: list[str] = []
     first_cmd_pos: int | None = None
@@ -1359,12 +1357,14 @@ def _rewrite_leading_help(parser: argparse.ArgumentParser, argv_list: Sequence[s
                 first_cmd_pos = i
             cmd_path.append(tok)
             subp = choices[tok]
+            subp_sp = getattr(subp, "_subparsers", None)
             nested_action = (
-                subp._subparsers._group_actions[0]
-                if getattr(subp, "_subparsers", None) and subp._subparsers._group_actions
+                subp_sp._group_actions[0]
+                if subp_sp is not None and subp_sp._group_actions
                 else None
             )
-            choices = dict(nested_action.choices) if nested_action and hasattr(nested_action, "choices") else {}
+            nested_choices = getattr(nested_action, "choices", None)
+            choices = dict(nested_choices) if isinstance(nested_choices, dict) else {}
             i += 1
             continue
         break
@@ -1900,11 +1900,11 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     elif args.due_date is not None:
                         due_arg = args.due_date
 
-                    parent_arg: Any = ...
+                    edit_parent_arg: Any = ...
                     if args.clear_parent:
-                        parent_arg = None
+                        edit_parent_arg = None
                     elif args.parent_number is not None:
-                        parent_arg = args.parent_number
+                        edit_parent_arg = args.parent_number
 
                     set_labels_arg: list[str] | None = None
                     if args.clear_labels:
@@ -1923,7 +1923,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         reporter=reporter_arg,
                         milestone=milestone_arg,
                         due_date=due_arg,
-                        parent_number=parent_arg,
+                        parent_number=edit_parent_arg,
                         set_labels=set_labels_arg,
                         add_labels=args.add_label,
                         remove_labels=args.remove_label,
@@ -2157,7 +2157,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     editor_cmd=getattr(args, "editor_cmd", None),
                 )
                 uploaded_assets = []
-                eff_actor = _resolve_comment_actor(args.author, actor)
+                eff_actor = _resolve_comment_actor(args.author, actor) or actor
                 try:
                     imgs_html = _build_embedded_images_html(
                         store, args.image, args.image_url, args.image_alt, uploaded_asset_ids=uploaded_assets
@@ -2166,7 +2166,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     if args.sync_point:
                         cmt = store.sync_comment(
                             args.issue_number,
-                            full_body,  # type: ignore[arg-type]
+                            full_body,
                             replace_latest=False,
                             author=eff_actor,
                         )
@@ -2280,7 +2280,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     ),
                 )
                 uploaded_assets = []
-                eff_actor = _resolve_comment_actor(args.author, actor)
+                eff_actor = _resolve_comment_actor(args.author, actor) or actor
                 try:
                     imgs_html = _build_embedded_images_html(
                         store, args.image, args.image_url, args.image_alt, uploaded_asset_ids=uploaded_assets
@@ -2384,13 +2384,13 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     raise ValidationError("Specify only one comment body source (inline, file, stdin, or --editor).")
                 preloaded_atts = _validate_readable_files(args.attach, label="Attachment")
                 rem_att_ids = _parse_unique_attachment_ids(args.remove_attachment)
-                existing_cmt: dict[str, Any] | None = None
+                sync_existing_cmt: dict[str, Any] | None = None
                 if args.comment_id is not None:
-                    existing_cmt = store.get_comment(args.issue_number, args.comment_id)
+                    sync_existing_cmt = store.get_comment(args.issue_number, args.comment_id)
                 elif args.replace_latest:
                     ctx = store.get_issue_context(args.issue_number)
-                    existing_cmt = ctx.get("latest_sync_point")
-                    if rem_att_ids and existing_cmt is None:
+                    sync_existing_cmt = ctx.get("latest_sync_point")
+                    if rem_att_ids and sync_existing_cmt is None:
                         raise ValidationError(
                             "--remove-attachment with --replace-latest requires an existing [SYNC-POINT] comment."
                         )
@@ -2400,12 +2400,12 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         raise ValidationError(
                             "--remove-attachment with `comment sync` requires --comment-id or --replace-latest."
                         )
-                if rem_att_ids and existing_cmt is not None:
-                    existing_sync_att_ids = {int(a["id"]) for a in existing_cmt.get("attachments", [])}
+                if rem_att_ids and sync_existing_cmt is not None:
+                    existing_sync_att_ids = {int(a["id"]) for a in sync_existing_cmt.get("attachments", [])}
                     for att_id in rem_att_ids:
                         if att_id not in existing_sync_att_ids:
                             raise NotFoundError(
-                                f"Attachment #{att_id} not found on comment #{existing_cmt['id']} of issue #{existing_cmt['issue_number']}."
+                                f"Attachment #{att_id} not found on comment #{sync_existing_cmt['id']} of issue #{sync_existing_cmt['issue_number']}."
                             )
                 raw_body = _read_text_source(
                     args.body,
@@ -2415,21 +2415,21 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     use_editor=use_editor,
                     editor_cmd=getattr(args, "editor_cmd", None),
                     editor_initial=(
-                        render_rich_html_for_cli(existing_cmt.get("body", ""))
-                        if use_editor and existing_cmt is not None
+                        render_rich_html_for_cli(sync_existing_cmt.get("body", ""))
+                        if use_editor and sync_existing_cmt is not None
                         else ""
                     ),
                 )
                 uploaded_assets = []
-                eff_actor = _resolve_comment_actor(args.author, actor)
+                eff_actor = _resolve_comment_actor(args.author, actor) or actor
                 try:
                     imgs_html = _build_embedded_images_html(
                         store, args.image, args.image_url, args.image_alt, uploaded_asset_ids=uploaded_assets
                     )
                     if args.comment_id is not None and raw_body is None and not imgs_html:
                         sync_body: str | None = None
-                    elif existing_cmt is not None and raw_body is None and imgs_html:
-                        sync_body = f"{existing_cmt['body']}\n\n{imgs_html}"
+                    elif sync_existing_cmt is not None and raw_body is None and imgs_html:
+                        sync_body = f"{sync_existing_cmt['body']}\n\n{imgs_html}"
                     else:
                         sync_body = _combine_rich_text_and_images(raw_body, imgs_html)
                     cmt = store.sync_comment(
@@ -2599,7 +2599,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     filter_kwargs["include_archived"] = True
                 if args.exclude_archived:
                     filter_kwargs["include_archived"] = False
-                fmt_clean = validate_enum(args.fmt, VALID_EXPORT_FORMATS, "format")
+                fmt_clean = cast(Literal["json", "csv", "markdown"], validate_enum(args.fmt, VALID_EXPORT_FORMATS, "format"))
                 exported = export_issues(
                     store,
                     fmt=fmt_clean,

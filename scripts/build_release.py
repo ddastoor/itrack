@@ -11,7 +11,6 @@ import hashlib
 import importlib.util
 import json
 import marshal
-import os
 import re
 import shutil
 import struct
@@ -94,7 +93,7 @@ def build_compiled_egg(egg_path: Path, version: str) -> list[str]:
             f"Version: {version}\n"
             "Summary: Compiled core package for the iTrack CLI and Web UI issue tracker\n"
             "Requires-Python: >=3.10,<3.14\n"
-        ).encode("utf-8")
+        ).encode()
         _write_zip_entry(zf, "EGG-INFO/PKG-INFO", pkg_info, mode=0o644)
         _write_zip_entry(zf, "EGG-INFO/top_level.txt", b"itrack_core\n", mode=0o644)
         _write_zip_entry(zf, "EGG-INFO/zip-safe", b"\n", mode=0o644)
@@ -433,14 +432,15 @@ A self-contained, drop-in issue tracker designed for **both AI agents and humans
    ```
 
 ### What's New in v{version}
-- **Mandatory Single-Source-of-Truth AI Agent Self-Learning (`--self-learn` & `INSTALLATION-INSTRUCTIONS.md`):** Upgraded both plain-text and JSON `--self-learn` onboarding to explicitly establish iTrack as the sole going-forward system of record for all host-project work (banning parallel `TODO.md`/chat-only trackers), document Agile `epic` -> `story` -> `subtask` + `bug`/`todo`/`checklist`/`link` decomposition, align all plain-text and JSON rules, and add cross-session continuity guidance (`AGENTS.md` / `CLAUDE.md`).
-- **Native Agile Issue Types (`epic`, `story`, `subtask`):** Expanded canonical `VALID_ISSUE_TYPES` to `bug`, `feature`, `task`, `improvement`, `todo`, `epic`, `story`, and `subtask` with full parity across CLI, REST API, Web UI dropdowns/badges/sub-issue creator, MCP schemas, analytics (`stats`), and lossless JSON export/import.
-- **100% CLI <-> Web UI Feature Parity Closure:**
-  - Added `itrack.py view edit <REF>`, MCP `itrack_update_view`, and Web UI Saved View editing (`btn-edit-saved-view-*` + modal edit mode backed by `PATCH /api/views/<ref>`).
-  - Added Web UI Git Post-Commit Hook status badge and Install/Remove toggle controls (`git-hook-status`, `btn-git-hook-toggle`) wired to `GET/POST /api/git-hook`.
-  - Added Web UI inline rich-text Comment Append (`btn-append-comment-*` wired to `POST /api/issues/<N>/comments/<CID>/append`), optional status transitions directly inside Add/Edit/Append comment composers, and Sub-Issue type selection (`subissue-type-select`).
-- **Human Opt-In CLI External Editor (`--editor` / `--editor-cmd` / `ITRACK_EDITOR`):** Added opt-in external terminal editor rich-text composition & editing (pre-populated with current Markdown on `edit`, `comment edit`, and `comment sync`) for human CLI users while keeping autonomous agent runs strictly non-interactive.
-- **Prior v1.1.x Capabilities Preserved:** Dependency-aware Ready Queue (`next`), atomic claiming (`claim`), acceptance checklists, parent/sub-issue rollups, Kanban board & swimlanes, inline SVG Dependency DAG, Saved Views, Git traceability, workspace pulse analytics, live SSE/CLI events, zero-dependency stdio MCP server (`itrack.py mcp`), and multi-Python `3.10`–`3.13` sourceless `.egg` distribution.
+- **Zero-Bug Quality & Testing Infrastructure (`pyproject.toml`, `requirements-dev.txt`, `scripts/verify_all.py`, `.github/workflows/ci.yml`, `docs/testing.md`):**
+  - Added Ruff (`target-version = "py310"`), Mypy static typing (`0` errors across all 16 source files), Bandit security scanning (`0` High-severity issues), branch/line coverage gating (`pytest-cov`), parallel test execution (`pytest-xdist`), and multi-Python (`3.10`–`3.13`) + Playwright Chromium GitHub Actions CI.
+  - Added Hypothesis property-based XSS/Markdown/validator/MCP fuzzing, stateful `IssueStore` SQLite/FTS5/export-import invariant machine, Python 3.10 AST compatibility gate, and 8-worker SQLite WAL concurrency stress tests (`tests/unit_and_cli/test_property_fuzz_and_stress.py`).
+  - Added Playwright responsive layout, dual-theme (Light/Dark), Desktop/Tablet/Mobile screenshot, zero-console/HTTP-error, browser Back/Forward history, and accessibility audit suite (`tests/ui_e2e/test_responsive_a11y_and_visual_e2e.py`).
+- **Real Bugs Caught & Fixed by the New QA Suite:**
+  - Fixed a Python 3.10/3.11 `SyntaxError` (backslash inside f-string expression in `itrack_core/richtext.py` fallback Markdown list parser) that would fail universal `.egg` import on Python 3.10/3.11.
+  - Fixed Web UI browser Back/Forward history routing in `itrack_core/ui.py` (`history.pushState` + `popstate` listener instead of `replaceState` overwriting prior routes).
+  - Resolved all 48 Mypy static type issues and 30 Ruff lint findings across `itrack_core/` and `scripts/`.
+- **All v1.2.0 Capabilities Preserved:** Native Agile types (`epic`, `story`, `subtask`), mandatory single-source-of-truth `--self-learn`, `view edit`, Web UI Saved View editing / Git Hook toggle / Comment Append / Comment Status transitions, and opt-in human CLI `--editor`.
 
 ### Highlights
 - **Precompiled `.egg` Core:** `itrack_core` is compiled to sourceless `.pyc` bytecode inside `{egg_filename}` and loaded automatically by `itrack.py` and `itrack-server.py` via `zipimport`.

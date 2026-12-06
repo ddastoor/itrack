@@ -11,6 +11,7 @@ Only skip this workflow when a turn is strictly read-only Q&A with zero reposito
 ### Required Release Steps
 
 1. **Run Verification Tests (`0` failures required)**
+   - See [docs/testing.md](docs/testing.md) for the full quality stack (`ruff`, `mypy`, `bandit`, Hypothesis fuzzing, coverage, Playwright responsive/a11y E2E, and `scripts/verify_all.py`).
    - Always run the full unit & CLI test suite:
      `/home/dastoor/.venvs/itrack/bin/python -B -m pytest -p no:cacheprovider tests/unit_and_cli -v`
    - Also run the Playwright Web UI E2E suite whenever UI, REST API, server, storage, or CLI behavior changes:

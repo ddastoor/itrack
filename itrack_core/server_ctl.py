@@ -341,13 +341,12 @@ def _check_health(
                 payload = json.loads(resp.read().decode("utf-8"))
         if not isinstance(payload, dict) or payload.get("status") != "ok":
             return False
-        if expected_data_dir is not None:
-            if "data_dir" not in payload or Path(str(payload["data_dir"])).resolve() != expected_data_dir.resolve():
-                return False
-        if expected_pid is not None:
-            if payload.get("pid") != expected_pid:
-                return False
-        return True
+        if (
+            expected_data_dir is not None
+            and ("data_dir" not in payload or Path(str(payload["data_dir"])).resolve() != expected_data_dir.resolve())
+        ):
+            return False
+        return expected_pid is None or payload.get("pid") == expected_pid
     except Exception:
         return False
 

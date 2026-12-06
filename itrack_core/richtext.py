@@ -10,7 +10,7 @@ from typing import Any
 try:
     from markdown_it import MarkdownIt
 except ModuleNotFoundError:  # pragma: no cover - stdlib fallback for drop-in CLI bundle
-    MarkdownIt = None  # type: ignore[assignment]
+    MarkdownIt = None  # type: ignore[assignment,misc]
 
 from itrack_core.models import ValidationError
 
@@ -182,10 +182,9 @@ class _SanitizingHTMLParser(HTMLParser):
         if self._drop_stack or tag_l in _DROP_CONTENT_TAGS:
             return
         self.handle_starttag(tag, attrs)
-        if tag_l in ALLOWED_TAGS and tag_l not in _VOID_TAGS:
-            if self._open_tags and self._open_tags[-1] == tag_l:
-                self._open_tags.pop()
-                self.parts.append(f"</{tag_l}>")
+        if tag_l in ALLOWED_TAGS and tag_l not in _VOID_TAGS and self._open_tags and self._open_tags[-1] == tag_l:
+            self._open_tags.pop()
+            self.parts.append(f"</{tag_l}>")
 
     def handle_endtag(self, tag: str) -> None:
         tag_l = _CANONICAL_TAG_MAP.get(tag.lower(), tag.lower())
@@ -231,7 +230,7 @@ def sanitize_rich_html(raw_html: str) -> str:
 
 def _looks_like_full_html(raw: str) -> bool:
     stripped = raw.lstrip()
-    if stripped.startswith(
+    return stripped.startswith(
         (
             "<p>",
             "<p ",
@@ -256,9 +255,7 @@ def _looks_like_full_html(raw: str) -> bool:
             "<img>",
             "<br",
         )
-    ):
-        return True
-    return False
+    )
 
 
 def _render_inline_markdown_fallback(text: str) -> str:
@@ -333,14 +330,16 @@ def _fallback_markdown_to_html(raw: str) -> str:
         if re.match(r"^[-*]\s+", stripped):
             items: list[str] = []
             while i < n and re.match(r"^[-*]\s+", lines[i].strip()):
-                items.append(f"<li>{_render_inline_markdown_fallback(re.sub(r'^[-*]\s+', '', lines[i].strip()))}</li>")
+                item_text = re.sub(r"^[-*]\s+", "", lines[i].strip())
+                items.append(f"<li>{_render_inline_markdown_fallback(item_text)}</li>")
                 i += 1
             blocks.append(f"<ul>{''.join(items)}</ul>")
             continue
         if re.match(r"^\d+\.\s+", stripped):
             items = []
             while i < n and re.match(r"^\d+\.\s+", lines[i].strip()):
-                items.append(f"<li>{_render_inline_markdown_fallback(re.sub(r'^\d+\.\s+', '', lines[i].strip()))}</li>")
+                item_text = re.sub(r"^\d+\.\s+", "", lines[i].strip())
+                items.append(f"<li>{_render_inline_markdown_fallback(item_text)}</li>")
                 i += 1
             blocks.append(f"<ol>{''.join(items)}</ol>")
             continue
