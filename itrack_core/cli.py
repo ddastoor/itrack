@@ -6,7 +6,11 @@ import argparse
 import html
 import json
 import os
+import shlex
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 import webbrowser
 from pathlib import Path
@@ -146,6 +150,8 @@ def _add_issue_create_args(
     parser.add_argument("--description", default=None, help="Mandatory rich-text description (HTML or Markdown).")
     parser.add_argument("--description-file", default=None, help="Read description from file path.")
     parser.add_argument("--description-stdin", action="store_true", help="Read description from stdin.")
+    parser.add_argument("--editor", action="store_true", help="Compose rich-text description in external editor (humans only; uses --editor-cmd / ITRACK_EDITOR / VISUAL / EDITOR).")
+    parser.add_argument("--editor-cmd", default=None, help="Override external editor command when --editor is used.")
     parser.add_argument("--status", default="open", help="Initial status (default: open).")
     parser.add_argument("--priority", default="medium", help="Priority (default: medium).")
     if include_type:
@@ -153,7 +159,7 @@ def _add_issue_create_args(
             "--type",
             dest="issue_type",
             default="task",
-            help="Issue type (bug|feature|task|improvement|todo, default: task).",
+            help="Issue type (bug|feature|task|improvement|todo|epic|story|subtask, default: task).",
         )
     parser.add_argument("--label", dest="label_list", action="append", default=None, help="Add label (repeatable).")
     parser.add_argument("--labels", dest="labels_csv", default=None, help="Comma-separated labels.")
@@ -179,6 +185,8 @@ def _add_comment_body_and_media_args(
     parser.add_argument("--body", default=None, help="Comment body (HTML or Markdown).")
     parser.add_argument("--body-file", default=None, help="Read comment body from file.")
     parser.add_argument("--stdin", action="store_true", help="Read comment body from stdin.")
+    parser.add_argument("--editor", action="store_true", help="Compose/edit rich-text comment in external editor (humans only; uses --editor-cmd / ITRACK_EDITOR / VISUAL / EDITOR).")
+    parser.add_argument("--editor-cmd", default=None, help="Override external editor command when --editor is used.")
     parser.add_argument("--author", default=None, help="Comment author/actor identity.")
     parser.add_argument("--image", action="append", default=None, help="Upload & embed local image file.")
     parser.add_argument("--image-alt", action="append", default=None, help="Alt text for embedded image.")
@@ -263,6 +271,8 @@ def _register_issue_subcommands(
     p_edit.add_argument("--description", default=None, help="Updated rich-text description.")
     p_edit.add_argument("--description-file", default=None, help="Read updated description from file.")
     p_edit.add_argument("--description-stdin", action="store_true", help="Read updated description from stdin.")
+    p_edit.add_argument("--editor", action="store_true", help="Edit rich-text description in external editor (humans only; pre-filled with current text).")
+    p_edit.add_argument("--editor-cmd", default=None, help="Override external editor command when --editor is used.")
     p_edit.add_argument("--image", action="append", default=None, help="Upload & embed local image file.")
     p_edit.add_argument("--image-alt", action="append", default=None, help="Alt text for embedded image.")
     p_edit.add_argument("--image-url", action="append", default=None, help="Embed image by URL or data URI.")
@@ -443,7 +453,7 @@ def build_parser() -> _ITrackArgumentParser:
         "--type",
         dest="issue_type",
         default=None,
-        help="Target issue type (bug|feature|task|improvement|todo).",
+        help="Target issue type (bug|feature|task|improvement|todo|epic|story|subtask).",
     )
     p_bulk_upd.add_argument("--assignee", default=None, help="Target assignee.")
     p_bulk_upd.add_argument("--unassign", action="store_true", help="Clear assignee.")
@@ -717,15 +727,15 @@ def build_parser() -> _ITrackArgumentParser:
     p_graph.add_argument("issue_number", help="Root issue number.")
     p_graph.set_defaults(_handler="graph")
 
-    # Saved Views (`view list|create|show|run|delete`, while also preserving `view <issue_number>`)
+    # Saved Views (`view list|create|edit|show|run|delete`, while also preserving `view <issue_number>`)
     p_view = subparsers.add_parser(
         "view",
         parents=[global_parent],
-        usage="itrack.py view {<list|create|show|run|delete> | <issue_number>} [options]",
-        description="Manage saved views (list|create|show|run|delete) or show an issue by issue_number (e.g. `itrack.py view #1`).",
+        usage="itrack.py view {<list|create|edit|show|run|delete> | <issue_number>} [options]",
+        description="Manage saved views (list|create|edit|show|run|delete) or show an issue by issue_number (e.g. `itrack.py view #1`).",
         help="Manage saved views or inspect an issue by issue_number.",
     )
-    view_sub = p_view.add_subparsers(dest="view_action", metavar="<list|create|show|run|delete>")
+    view_sub = p_view.add_subparsers(dest="view_action", metavar="<list|create|edit|show|run|delete>")
 
     p_view_list = view_sub.add_parser("list", parents=[global_parent], help="List saved views.")
     p_view_list.set_defaults(_handler="view_list")
@@ -738,6 +748,34 @@ def build_parser() -> _ITrackArgumentParser:
     _add_list_filter_args(p_view_create)
     p_view_create.add_argument("--search", default=None, help="Saved search query.")
     p_view_create.set_defaults(_handler="view_create")
+
+    p_view_edit = view_sub.add_parser("edit", parents=[global_parent], help="Edit an existing saved view preset.")
+    p_view_edit.add_argument("view_ref", help="Saved view name or numeric ID.")
+    p_view_edit.add_argument("--name", default=None, help="New unique saved view name.")
+    p_view_edit.add_argument("--description", default=None, help="Updated view description.")
+    p_view_edit.add_argument("--view-mode", default=None, help="Updated display mode (table|board).")
+    p_view_edit.add_argument("--group-by", default=None, help="Updated board swimlane grouping (priority|milestone|assignee).")
+    p_view_edit.add_argument("--clear-group-by", action="store_true", help="Clear board swimlane grouping.")
+    p_view_edit.add_argument("--clear-filters", action="store_true", help="Clear all saved filters.")
+    p_view_edit.add_argument("--status", action="append", default=None, help="Replace saved status filter.")
+    p_view_edit.add_argument("--priority", action="append", default=None, help="Replace saved priority filter.")
+    p_view_edit.add_argument("--type", dest="issue_type", action="append", default=None, help="Replace saved issue type filter.")
+    p_view_edit.add_argument("--label", dest="labels", action="append", default=None, help="Replace saved label filter.")
+    p_view_edit.add_argument("--assignee", default=None, help="Replace saved assignee filter.")
+    p_view_edit.add_argument("--reporter", default=None, help="Replace saved reporter filter.")
+    p_view_edit.add_argument("--milestone", default=None, help="Replace saved milestone filter.")
+    p_view_edit.add_argument("--created-from", default=None, help="Replace created-at lower bound.")
+    p_view_edit.add_argument("--created-to", default=None, help="Replace created-at upper bound.")
+    p_view_edit.add_argument("--updated-from", default=None, help="Replace updated-at lower bound.")
+    p_view_edit.add_argument("--updated-to", default=None, help="Replace updated-at upper bound.")
+    p_view_edit.add_argument("--search", default=None, help="Replace saved search query.")
+    p_view_edit.add_argument("--parent", dest="parent_number", default=None, help="Replace saved parent issue filter.")
+    p_view_edit.add_argument("--include-archived", action="store_true", help="Include archived issues in saved filters.")
+    p_view_edit.add_argument("--archived-only", action="store_true", help="Show archived issues only in saved filters.")
+    p_view_edit.add_argument("--ready", dest="ready_only", action="store_true", help="Filter to ready unblocked open issues.")
+    p_view_edit.add_argument("--sort-by", default=None, help="Updated sort field (number|created_at|updated_at|priority|status|summary).")
+    p_view_edit.add_argument("--sort-order", default=None, help="Updated sort order (asc|desc).")
+    p_view_edit.set_defaults(_handler="view_edit")
 
     p_view_show = view_sub.add_parser("show", parents=[global_parent], help="Show saved view definition.")
     p_view_show.add_argument("view_ref", help="Saved view name or numeric ID.")
@@ -815,15 +853,89 @@ def build_parser() -> _ITrackArgumentParser:
     return parser
 
 
+def _resolve_editor_command(editor_cmd: str | None) -> list[str]:
+    """Resolve external editor command for opt-in human `--editor` rich-text composition."""
+    raw = (
+        (editor_cmd or "").strip()
+        or os.environ.get("ITRACK_EDITOR", "").strip()
+        or os.environ.get("VISUAL", "").strip()
+        or os.environ.get("EDITOR", "").strip()
+    )
+    if not raw:
+        fallbacks = ("notepad",) if os.name == "nt" else ("nano", "vi")
+        for cand in fallbacks:
+            found = shutil.which(cand)
+            if found:
+                raw = found
+                break
+    if not raw:
+        raise ValidationError(
+            "No text editor configured. Set ITRACK_EDITOR, VISUAL, or EDITOR, or pass --editor-cmd <CMD>."
+        )
+    try:
+        parts = shlex.split(raw, posix=(os.name != "nt"))
+    except ValueError as exc:
+        raise ValidationError(f"Invalid editor command '{raw}': {exc}") from exc
+    if not parts:
+        raise ValidationError("Editor command cannot be empty.")
+    return parts
+
+
+def _read_from_external_editor(
+    initial_text: str,
+    label: str,
+    *,
+    editor_cmd: str | None = None,
+) -> str:
+    """Open a temporary Markdown file in the user's editor and return the edited UTF-8 contents."""
+    cmd = _resolve_editor_command(editor_cmd)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix="itrack_edit_",
+            suffix=".md",
+            delete=False,
+        ) as tf:
+            tf.write(initial_text)
+            tmp_path = Path(tf.name)
+        proc = subprocess.run([*cmd, str(tmp_path)], check=False)
+        if proc.returncode != 0:
+            raise ValidationError(
+                f"External editor exited with non-zero status {proc.returncode}; aborted {label} edit."
+            )
+        return tmp_path.read_text(encoding="utf-8")
+    except ValidationError:
+        raise
+    except FileNotFoundError as exc:
+        raise ValidationError(f"External editor executable not found: {cmd[0]}") from exc
+    except UnicodeDecodeError as exc:
+        raise ValidationError(f"Edited {label} file is not valid UTF-8.") from exc
+    except OSError as exc:
+        raise ValidationError(f"Failed to launch external editor for {label}: {exc}") from exc
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
 def _read_text_source(
     inline_text: str | None,
     file_path: str | None,
     from_stdin: bool,
     label: str,
+    *,
+    use_editor: bool = False,
+    editor_cmd: str | None = None,
+    editor_initial: str = "",
 ) -> str | None:
-    provided = sum(bool(x) for x in (inline_text is not None, file_path is not None, from_stdin))
+    provided = sum(
+        bool(x) for x in (inline_text is not None, file_path is not None, from_stdin, use_editor)
+    )
     if provided > 1:
-        raise ValidationError(f"Specify only one {label} source (inline, file, or stdin).")
+        raise ValidationError(f"Specify only one {label} source (inline, file, stdin, or --editor).")
+    if use_editor:
+        return _read_from_external_editor(editor_initial, label, editor_cmd=editor_cmd)
     if file_path is not None:
         p = Path(file_path)
         try:
@@ -1262,8 +1374,8 @@ def _rewrite_leading_help(parser: argparse.ArgumentParser, argv_list: Sequence[s
 
 
 def _rewrite_legacy_view_alias(argv_list: Sequence[str]) -> list[str]:
-    """Preserve `itrack.py view <issue_number>` alias for `show` while allowing `view list|create|show|run|delete`."""
-    saved_view_actions = {"list", "create", "show", "run", "delete"}
+    """Preserve `itrack.py view <issue_number>` alias for `show` while allowing `view list|create|edit|show|run|delete`."""
+    saved_view_actions = {"list", "create", "edit", "show", "run", "delete"}
     tokens = list(argv_list)
     non_global_indices: list[int] = []
     i = 0
@@ -1610,7 +1722,12 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
         try:
             if handler in ("create", "subissue_add"):
                 raw_desc = _read_text_source(
-                    args.description, args.description_file, args.description_stdin, "description"
+                    args.description,
+                    args.description_file,
+                    args.description_stdin,
+                    "description",
+                    use_editor=bool(getattr(args, "editor", False)),
+                    editor_cmd=getattr(args, "editor_cmd", None),
                 )
                 preloaded_atts = _validate_readable_files(args.attach, label="Attachment")
                 all_labels = normalize_label_list([*(args.label_list or []), *([args.labels_csv] if args.labels_csv else [])])
@@ -1723,14 +1840,32 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 if args.clear_labels and args.set_labels is not None:
                     raise ValidationError("Cannot combine --set-labels and --clear-labels.")
 
-                raw_desc = _read_text_source(
-                    args.description, args.description_file, args.description_stdin, "description"
+                use_editor = bool(getattr(args, "editor", False))
+                desc_sources = sum(
+                    bool(x)
+                    for x in (
+                        args.description is not None,
+                        args.description_file is not None,
+                        args.description_stdin,
+                        use_editor,
+                    )
                 )
+                if desc_sources > 1:
+                    raise ValidationError("Specify only one description source (inline, file, stdin, or --editor).")
                 preloaded_atts = _validate_readable_files(args.attach, label="Attachment")
                 rem_att_ids = _parse_unique_attachment_ids(args.remove_attachment)
                 existing = store.get_issue(args.issue_number)
                 for att_id in rem_att_ids:
                     store.get_attachment(args.issue_number, att_id)
+                raw_desc = _read_text_source(
+                    args.description,
+                    args.description_file,
+                    args.description_stdin,
+                    "description",
+                    use_editor=use_editor,
+                    editor_cmd=getattr(args, "editor_cmd", None),
+                    editor_initial=render_rich_html_for_cli(existing.get("description", "")) if use_editor else "",
+                )
                 uploaded_assets = []
                 try:
                     imgs_html = _build_embedded_images_html(
@@ -2005,9 +2140,22 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
 
             if handler == "comment_add":
                 target_status = _validate_optional_status(args.status)
-                raw_body = _read_text_source(args.body, args.body_file, args.stdin, "comment body")
+                use_editor = bool(getattr(args, "editor", False))
+                body_sources = sum(
+                    bool(x) for x in (args.body is not None, args.body_file is not None, args.stdin, use_editor)
+                )
+                if body_sources > 1:
+                    raise ValidationError("Specify only one comment body source (inline, file, stdin, or --editor).")
                 preloaded_atts = _validate_readable_files(args.attach, label="Attachment")
                 store.get_issue(args.issue_number)
+                raw_body = _read_text_source(
+                    args.body,
+                    args.body_file,
+                    args.stdin,
+                    "comment body",
+                    use_editor=use_editor,
+                    editor_cmd=getattr(args, "editor_cmd", None),
+                )
                 uploaded_assets = []
                 eff_actor = _resolve_comment_actor(args.author, actor)
                 try:
@@ -2084,12 +2232,20 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             if handler in ("comment_edit", "comment_append"):
                 target_status = _validate_optional_status(args.status)
                 is_append = handler == "comment_append" or bool(getattr(args, "append", False))
-                raw_body = _read_text_source(args.body, args.body_file, args.stdin, "comment body")
+                use_editor = bool(getattr(args, "editor", False))
+                body_sources = sum(
+                    bool(x) for x in (args.body is not None, args.body_file is not None, args.stdin, use_editor)
+                )
+                if body_sources > 1:
+                    raise ValidationError("Specify only one comment body source (inline, file, stdin, or --editor).")
                 preloaded_atts = _validate_readable_files(args.attach, label="Attachment")
                 rem_att_ids = _parse_unique_attachment_ids(getattr(args, "remove_attachment", None))
                 has_media_inputs = bool(args.image or args.image_url or preloaded_atts)
                 has_any_change = bool(
-                    raw_body is not None
+                    args.body is not None
+                    or args.body_file is not None
+                    or args.stdin
+                    or use_editor
                     or has_media_inputs
                     or rem_att_ids
                     or args.sync_point
@@ -2110,6 +2266,19 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         raise NotFoundError(
                             f"Attachment #{att_id} not found on comment #{existing_cmt['id']} of issue #{existing_cmt['issue_number']}."
                         )
+                raw_body = _read_text_source(
+                    args.body,
+                    args.body_file,
+                    args.stdin,
+                    "comment body",
+                    use_editor=use_editor,
+                    editor_cmd=getattr(args, "editor_cmd", None),
+                    editor_initial=(
+                        ""
+                        if is_append or not use_editor
+                        else render_rich_html_for_cli(existing_cmt.get("body", ""))
+                    ),
+                )
                 uploaded_assets = []
                 eff_actor = _resolve_comment_actor(args.author, actor)
                 try:
@@ -2207,7 +2376,12 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 if args.comment_id is not None and args.replace_latest:
                     raise ValidationError("Cannot combine --comment-id and --replace-latest.")
                 target_status = _validate_optional_status(args.status)
-                raw_body = _read_text_source(args.body, args.body_file, args.stdin, "comment body")
+                use_editor = bool(getattr(args, "editor", False))
+                body_sources = sum(
+                    bool(x) for x in (args.body is not None, args.body_file is not None, args.stdin, use_editor)
+                )
+                if body_sources > 1:
+                    raise ValidationError("Specify only one comment body source (inline, file, stdin, or --editor).")
                 preloaded_atts = _validate_readable_files(args.attach, label="Attachment")
                 rem_att_ids = _parse_unique_attachment_ids(args.remove_attachment)
                 existing_cmt: dict[str, Any] | None = None
@@ -2233,6 +2407,19 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                             raise NotFoundError(
                                 f"Attachment #{att_id} not found on comment #{existing_cmt['id']} of issue #{existing_cmt['issue_number']}."
                             )
+                raw_body = _read_text_source(
+                    args.body,
+                    args.body_file,
+                    args.stdin,
+                    "comment body",
+                    use_editor=use_editor,
+                    editor_cmd=getattr(args, "editor_cmd", None),
+                    editor_initial=(
+                        render_rich_html_for_cli(existing_cmt.get("body", ""))
+                        if use_editor and existing_cmt is not None
+                        else ""
+                    ),
+                )
                 uploaded_assets = []
                 eff_actor = _resolve_comment_actor(args.author, actor)
                 try:
@@ -2726,6 +2913,76 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     _print_json(v)
                 else:
                     sys.stdout.write(f"Saved view '{v['name']}' (#{v['id']}, mode={v['view_mode']}) created.\n")
+                return 0
+
+            if handler == "view_edit":
+                if args.clear_group_by and args.group_by is not None:
+                    raise ValidationError("Cannot combine --group-by and --clear-group-by.")
+                filter_keys = (
+                    "status",
+                    "priority",
+                    "issue_type",
+                    "labels",
+                    "assignee",
+                    "reporter",
+                    "milestone",
+                    "created_from",
+                    "created_to",
+                    "updated_from",
+                    "updated_to",
+                    "search",
+                    "parent_number",
+                )
+                has_filter_flag = any(getattr(args, k, None) is not None for k in filter_keys) or any(
+                    bool(getattr(args, flag, False)) for flag in ("ready_only", "include_archived", "archived_only")
+                )
+                if args.clear_filters and has_filter_flag:
+                    raise ValidationError("Cannot combine --clear-filters with filter flags.")
+                filters_arg: dict[str, Any] | None = None
+                if args.clear_filters:
+                    filters_arg = {}
+                elif has_filter_flag:
+                    filters_arg = {}
+                    for k in filter_keys:
+                        val = getattr(args, k, None)
+                        if val is not None:
+                            filters_arg[k] = val
+                    if getattr(args, "ready_only", False):
+                        filters_arg["ready_only"] = True
+                    if getattr(args, "include_archived", False):
+                        filters_arg["include_archived"] = True
+                    if getattr(args, "archived_only", False):
+                        filters_arg["archived_only"] = True
+                gb_arg: Any = ...
+                if args.clear_group_by:
+                    gb_arg = None
+                elif args.group_by is not None:
+                    gb_arg = args.group_by
+                if (
+                    args.name is None
+                    and args.description is None
+                    and filters_arg is None
+                    and args.sort_by is None
+                    and args.sort_order is None
+                    and args.view_mode is None
+                    and gb_arg is ...
+                ):
+                    raise ValidationError("Provide at least one field or filter option to update the saved view.")
+                v = store.update_saved_view(
+                    args.view_ref,
+                    name=args.name,
+                    description=args.description,
+                    filters=filters_arg,
+                    sort_by=args.sort_by,
+                    sort_order=args.sort_order,
+                    view_mode=args.view_mode,
+                    group_by=gb_arg,
+                    actor=actor,
+                )
+                if json_mode:
+                    _print_json(v)
+                else:
+                    sys.stdout.write(f"Saved view '{v['name']}' (#{v['id']}, mode={v['view_mode']}) updated.\n")
                 return 0
 
             if handler == "view_show":

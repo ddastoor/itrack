@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-VERSION: str = "1.1.5"
+VERSION: str = "1.2.0"
 MAX_SQLITE_INT: int = (1 << 63) - 1
 
 VALID_STATUSES: tuple[str, ...] = ("open", "in_progress", "blocked", "resolved", "closed")
@@ -29,7 +29,7 @@ PRIORITY_SORT_RANK: dict[str, int] = {
     "critical": 4,
 }
 
-VALID_ISSUE_TYPES: tuple[str, ...] = ("bug", "feature", "task", "improvement", "todo")
+VALID_ISSUE_TYPES: tuple[str, ...] = ("bug", "feature", "task", "improvement", "todo", "epic", "story", "subtask")
 DEFAULT_ISSUE_TYPE: str = "task"
 SYNC_POINT_MARKER: str = "[SYNC-POINT]"
 
@@ -430,7 +430,7 @@ FEATURES_CATALOG: list[dict[str, str]] = [
     {
         "slug": "issue-creation",
         "title": "Auto-Numbered Issue Creation & Mandatory Validation",
-        "description": "Creates sequential #1, #2, ... issues and sub-issues with mandatory one-line summary, mandatory rich-text description, status, priority, type (bug|feature|task|improvement|todo), labels, assignee, reporter, milestone, due date, parent link, checklist items, and initial links.",
+        "description": "Creates sequential #1, #2, ... issues and sub-issues with mandatory one-line summary, mandatory rich-text description, status, priority, type (bug|feature|task|improvement|todo|epic|story|subtask), labels, assignee, reporter, milestone, due date, parent link, checklist items, and initial links.",
         "ui_location": "Top bar -> + New Issue / + Todo button (create-issue-modal) & Issue Detail -> Sub-issues",
         "cli_command": "itrack.py create --summary <TEXT> --description <HTML_OR_MD> [--parent N] [--checklist TEXT] | itrack.py todo add ... | itrack.py subissue add <PARENT> ...",
     },
@@ -439,7 +439,7 @@ FEATURES_CATALOG: list[dict[str, str]] = [
         "title": "Paginated Listing, Ready Queue & Kanban Board",
         "description": "Lists issues in paginated Table or interactive Kanban Board views (columns & priority/milestone/assignee swimlanes), Saved Views presets, and dependency-aware Ready Queue prioritized by priority + downstream fan-out.",
         "ui_location": "Issues list table, Saved Views bar, Board tab (nav-board) & Stats tab (nav-stats)",
-        "cli_command": "itrack.py list [--ready] [--parent N] [--page N] [--per-page N] | itrack.py next | itrack.py board [--group-by ...] | itrack.py view list|create|run",
+        "cli_command": "itrack.py list [--ready] [--parent N] [--page N] [--per-page N] | itrack.py next | itrack.py board [--group-by ...] | itrack.py view list|create|edit|run|delete",
     },
     {
         "slug": "multi-field-filtering",
@@ -514,15 +514,15 @@ FEATURES_CATALOG: list[dict[str, str]] = [
     {
         "slug": "rich-text-comments",
         "title": "Rich-Text Comments (Add, Edit, Append, Sync & Delete)",
-        "description": "Adds, lists, edits by comment ID (with edited indicator and timestamp), appends logs/progress, marks [SYNC-POINT] handoff comments, and deletes rich-text comments on any issue.",
-        "ui_location": "Issue Detail view -> Comments composer and thread",
-        "cli_command": "itrack.py comment add|list|show|edit|append|sync|delete <N> ...",
+        "description": "Adds, lists, edits by comment ID (with edited indicator and timestamp), appends logs/progress, marks [SYNC-POINT] handoff comments, optionally transitions status, supports opt-in --editor in CLI, and deletes rich-text comments on any issue.",
+        "ui_location": "Issue Detail view -> Comments composer, inline Edit/Append editors, and thread",
+        "cli_command": "itrack.py comment add|list|show|edit|append|sync|delete <N> ... [--editor]",
     },
     {
         "slug": "activity-audit-log",
         "title": "Per-Issue Activity Audit, Git Commits, Stats & Live SSE Events",
         "description": "Automatically records activity audit history, links Git commits (Refs/Fixes/Closes #N) with post-commit hook sync, computes lead/cycle-time & actor throughput analytics, and streams workspace events via SSE.",
-        "ui_location": "Issue Detail -> Activity History & Git Commits, Header Live Sync badge, Stats tab (nav-stats)",
+        "ui_location": "Issue Detail -> Activity History & Git Commits (Sync & Hook controls), Header Live Sync badge, Stats tab (nav-stats)",
         "cli_command": "itrack.py history <N> | git-sync | git-hook install|status|remove | commit list|link|unlink | events | stats",
     },
     {

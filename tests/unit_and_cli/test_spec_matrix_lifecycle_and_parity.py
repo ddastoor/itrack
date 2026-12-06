@@ -225,7 +225,7 @@ class TestIssueCreationMatrixAndValidationParity:
             assert cli_runner.run("edit", "1", "--due-date", bad_date, "--json").returncode == 1
             assert api_client.patch("/api/issues/1", json={"due_date": bad_date}).status_code == 400
 
-        for field, bad_val in (("status", "bogus"), ("priority", "urgent"), ("type", "epic")):
+        for field, bad_val in (("status", "bogus"), ("priority", "urgent"), ("type", "bogus_type")):
             assert cli_runner.run(
                 "create", "--summary", "Bad enum", "--description", "<p>Valid</p>", f"--{field}", bad_val, "--json"
             ).returncode == 1

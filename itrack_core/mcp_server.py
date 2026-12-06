@@ -16,6 +16,7 @@ from itrack_core.models import (
     VALID_PRIORITIES,
     VALID_RELATIONSHIP_TYPES,
     VALID_STATUSES,
+    VALID_VIEW_MODES,
     VERSION,
     ValidationError,
 )
@@ -261,6 +262,25 @@ MCP_TOOLS_CATALOG: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "itrack_update_view",
+        "description": "Update an existing saved view preset (name, description, filters, sort, or display mode).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "view": {"type": ["string", "integer"]},
+                "name": {"type": "string"},
+                "description": {"type": "string"},
+                "filters": {"type": "object"},
+                "sort_by": {"type": "string"},
+                "sort_order": {"type": "string"},
+                "view_mode": {"type": "string", "enum": list(VALID_VIEW_MODES)},
+                "group_by": {"type": ["string", "null"]},
+                "actor": {"type": "string"},
+            },
+            "required": ["view"],
+        },
+    },
+    {
         "name": "itrack_list_milestones",
         "description": "List milestone progress rollups across issues and checklists.",
         "inputSchema": {
@@ -439,6 +459,19 @@ def _dispatch_tool(store: IssueStore, name: str, args: dict[str, Any]) -> Any:
             args["view"],
             page=args.get("page", 1),
             per_page=args.get("per_page", 20),
+        )
+    if name == "itrack_update_view":
+        gb_arg: Any = args["group_by"] if "group_by" in args else ...
+        return store.update_saved_view(
+            args["view"],
+            name=args.get("name"),
+            description=args.get("description"),
+            filters=args.get("filters"),
+            sort_by=args.get("sort_by"),
+            sort_order=args.get("sort_order"),
+            view_mode=args.get("view_mode"),
+            group_by=gb_arg,
+            actor=args.get("actor"),
         )
     if name == "itrack_list_milestones":
         return {"milestones": store.list_milestones(include_archived=bool(args.get("include_archived", False)))}

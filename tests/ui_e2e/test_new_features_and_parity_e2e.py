@@ -480,6 +480,20 @@ def test_ui_git_sync_against_temp_git_repo_e2e(tmp_path: Path, browser_instance:
         assert cli_commits[0]["short_sha"] == head_sha
         assert cli_commits[0]["link_kind"] == "fixes"
 
+        # Git post-commit hook status, install & remove from Web UI with CLI parity
+        expect(page.get_by_test_id("git-hook-status")).to_have_text("Git hook: not installed", timeout=5000)
+        expect(page.get_by_test_id("btn-git-hook-toggle")).to_have_text("Install Git Hook")
+        page.get_by_test_id("btn-git-hook-toggle").click()
+        expect(page.get_by_test_id("git-hook-status")).to_have_text("Git hook: installed", timeout=5000)
+        expect(page.get_by_test_id("btn-git-hook-toggle")).to_have_text("Remove Git Hook")
+        hook_cli_installed = cli.run_json("git-hook", "status", "--repo", str(repo_dir))
+        assert hook_cli_installed["installed"] is True
+
+        page.get_by_test_id("btn-git-hook-toggle").click()
+        expect(page.get_by_test_id("git-hook-status")).to_have_text("Git hook: not installed", timeout=5000)
+        hook_cli_removed = cli.run_json("git-hook", "status", "--repo", str(repo_dir))
+        assert hook_cli_removed["installed"] is False
+
         assert not page_errors
         assert not server_5xx
     finally:
@@ -492,3 +506,89 @@ def test_ui_git_sync_against_temp_git_repo_e2e(tmp_path: Path, browser_instance:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=3)
+
+
+def test_agile_types_saved_view_edit_comment_append_and_status_e2e(
+    ui_env: LiveUIEnv,
+) -> None:
+    """Verify epic/story/subtask UI+CLI parity, Saved View editing, comment append, and comment status transitions."""
+    page = ui_env.page
+    page.goto(ui_env.base_url, wait_until="networkidle")
+
+    # 1. Create an Epic in Web UI
+    page.get_by_test_id("btn-new-issue").click()
+    page.get_by_test_id("create-summary-input").fill("Checkout Modernization Epic")
+    page.get_by_test_id("create-type-select").select_option("epic")
+    page.get_by_test_id("create-desc-editor").fill("End-to-end checkout overhaul")
+    page.get_by_test_id("btn-create-submit").click()
+    expect(page.get_by_test_id("detail-type")).to_have_text("epic", timeout=5000)
+
+    # 2. Add a Story sub-issue via subissue-type-select, open it, and add a Subtask under it
+    page.get_by_test_id("subissue-type-select").select_option("story")
+    page.get_by_test_id("subissue-summary-input").fill("One-click card payment story")
+    page.get_by_test_id("subissue-desc-input").fill("Allow saved cards at checkout")
+    page.get_by_test_id("btn-add-subissue").click()
+    expect(page.get_by_test_id("subissues-progress")).to_have_text("0/1", timeout=5000)
+    assert ui_env.cli.run_json("show", "2")["issue_type"] == "story"
+
+    page.get_by_test_id("subissue-link-2").click()
+    expect(page.get_by_test_id("detail-type")).to_have_text("story", timeout=5000)
+    page.get_by_test_id("subissue-type-select").select_option("subtask")
+    page.get_by_test_id("subissue-summary-input").fill("Validate CVV input subtask")
+    page.get_by_test_id("subissue-desc-input").fill("Enforce 3-4 digit CVV validation")
+    page.get_by_test_id("btn-add-subissue").click()
+    expect(page.get_by_test_id("subissues-progress")).to_have_text("0/1", timeout=5000)
+    assert ui_env.cli.run_json("show", "3")["issue_type"] == "subtask"
+
+    # 3. Post a rich-text comment WITH status transition to in_progress
+    page.get_by_test_id("new-comment-editor").fill("Started implementing card payment flow.")
+    page.get_by_test_id("comment-status-select").select_option("in_progress")
+    page.get_by_test_id("btn-add-comment").click()
+    expect(page.get_by_test_id("detail-status")).to_have_text("in_progress", timeout=5000)
+    expect(page.get_by_test_id("comment-body-1")).to_contain_text("Started implementing card payment flow.")
+
+    # 4. Append to comment #1 with [SYNC-POINT] and transition status to resolved
+    page.get_by_test_id("btn-append-comment-1").click()
+    expect(page.get_by_test_id("append-comment-box-1")).to_be_visible()
+    page.get_by_test_id("append-comment-1-editor").fill("Verification logs attached; ready for review.")
+    page.get_by_test_id("append-comment-sync-checkbox-1").check()
+    page.get_by_test_id("append-comment-status-select-1").select_option("resolved")
+    page.get_by_test_id("btn-submit-append-comment-1").click()
+    expect(page.get_by_test_id("detail-status")).to_have_text("resolved", timeout=5000)
+    expect(page.get_by_test_id("comment-body-1")).to_contain_text("Started implementing card payment flow.")
+    expect(page.get_by_test_id("comment-body-1")).to_contain_text("Verification logs attached; ready for review.")
+    expect(page.get_by_test_id("comment-sync-badge-1")).to_be_visible()
+
+    # 5. Edit comment #1 and transition status back to in_progress in one shot
+    page.get_by_test_id("btn-edit-comment-1").click()
+    page.get_by_test_id("edit-comment-status-select-1").select_option("in_progress")
+    page.get_by_test_id("btn-save-comment-1").click()
+    expect(page.get_by_test_id("detail-status")).to_have_text("in_progress", timeout=5000)
+    assert ui_env.cli.run_json("show", "2")["status"] == "in_progress"
+
+    # 6. Filter by epic & create + edit a Saved View via Web UI, then verify via CLI
+    page.get_by_test_id("btn-back-to-list").click()
+    page.get_by_test_id("filter-type").select_option("epic")
+    expect(page.locator("#issue-table-body tr")).to_have_count(1, timeout=5000)
+
+    page.get_by_test_id("btn-save-current-view").click()
+    page.get_by_test_id("save-view-name-input").fill("all-epics")
+    page.get_by_test_id("save-view-desc-input").fill("Initial epics view")
+    page.get_by_test_id("btn-save-view-submit").click()
+    expect(page.get_by_test_id("saved-view-chip-all-epics")).to_be_visible(timeout=5000)
+
+    # Edit saved view metadata & rename via edit button on chip
+    page.get_by_test_id("btn-edit-saved-view-all-epics").click()
+    expect(page.get_by_test_id("save-view-modal")).to_be_visible()
+    page.get_by_test_id("save-view-name-input").fill("roadmap-epics")
+    page.get_by_test_id("save-view-desc-input").fill("Renamed epics view")
+    page.get_by_test_id("btn-save-view-submit").click()
+    expect(page.get_by_test_id("saved-view-chip-roadmap-epics")).to_be_visible(timeout=5000)
+    expect(page.get_by_test_id("saved-view-chip-all-epics")).to_have_count(0)
+
+    cli_view = ui_env.cli.run_json("view", "show", "roadmap-epics")
+    assert cli_view["name"] == "roadmap-epics"
+    assert cli_view["description"] == "Renamed epics view"
+    assert cli_view["filters"] == {"issue_type": "epic"}
+    cli_run = ui_env.cli.run_json("view", "run", "roadmap-epics")
+    assert [i["number"] for i in cli_run["results"]["items"]] == [1]

@@ -236,6 +236,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
   .type-task { background: #f1f5f9; color: #334155; }
   .type-improvement { background: #ecfeff; color: #0e7490; }
   .type-todo { background: #f3e8ff; color: #6b21a8; }
+  .type-epic { background: #ede9fe; color: #5b21b6; }
+  .type-story { background: #dcfce7; color: #15803d; }
+  .type-subtask { background: #fef9c3; color: #854d0e; }
   .badge-sync { background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; }
   .label-chip {
     display: inline-flex;
@@ -618,6 +621,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
               <option value="task">task</option>
               <option value="improvement">improvement</option>
               <option value="todo">todo</option>
+              <option value="epic">epic</option>
+              <option value="story">story</option>
+              <option value="subtask">subtask</option>
             </select>
           </div>
           <div class="field-group">
@@ -725,6 +731,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <option value="task">task</option>
           <option value="improvement">improvement</option>
           <option value="todo">todo</option>
+          <option value="epic">epic</option>
+          <option value="story">story</option>
+          <option value="subtask">subtask</option>
         </select>
         <input type="text" data-testid="bulk-assignee-input" placeholder="Assignee" style="width:120px;" />
         <label style="font-size:12px; display:inline-flex; align-items:center; gap:4px;">
@@ -862,6 +871,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
               <option value="task">task</option>
               <option value="improvement">improvement</option>
               <option value="todo">todo</option>
+              <option value="epic">epic</option>
+              <option value="story">story</option>
+              <option value="subtask">subtask</option>
             </select>
             <button class="btn btn-sm" data-testid="btn-close-issue">Close</button>
             <button class="btn btn-sm" data-testid="btn-reopen-issue">Reopen</button>
@@ -933,6 +945,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
                 <option value="task">task</option>
                 <option value="improvement">improvement</option>
                 <option value="todo">todo</option>
+                <option value="epic">epic</option>
+                <option value="story">story</option>
+                <option value="subtask">subtask</option>
               </select>
             </div>
             <div class="field-group">
@@ -1014,8 +1029,18 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <h3>Sub-Issues (<span data-testid="subissues-progress">0/0</span>)</h3>
           <div data-testid="subissues-list"></div>
           <div style="display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; align-items:center;">
-            <input type="text" data-testid="subissue-summary-input" placeholder="Sub-issue summary..." style="max-width:260px;" />
-            <input type="text" data-testid="subissue-desc-input" placeholder="Sub-issue description..." style="max-width:260px;" />
+            <select data-testid="subissue-type-select" style="width:auto;">
+              <option value="task" selected>task</option>
+              <option value="subtask">subtask</option>
+              <option value="story">story</option>
+              <option value="bug">bug</option>
+              <option value="feature">feature</option>
+              <option value="improvement">improvement</option>
+              <option value="todo">todo</option>
+              <option value="epic">epic</option>
+            </select>
+            <input type="text" data-testid="subissue-summary-input" placeholder="Sub-issue summary..." style="max-width:240px;" />
+            <input type="text" data-testid="subissue-desc-input" placeholder="Sub-issue description..." style="max-width:240px;" />
             <button type="button" class="btn btn-sm btn-primary" data-testid="btn-add-subissue">+ Add Sub-Issue</button>
           </div>
         </section>
@@ -1042,9 +1067,13 @@ _SPA_HTML = r"""<!DOCTYPE html>
         </section>
 
         <section data-testid="issue-commits-section" style="margin-top:20px;">
-          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
             <h3 style="margin:0;">Git Commits</h3>
-            <button type="button" class="btn btn-sm" data-testid="btn-git-sync">Sync Git Commits</button>
+            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+              <span class="badge" data-testid="git-hook-status">Git hook: checking...</span>
+              <button type="button" class="btn btn-sm" data-testid="btn-git-hook-toggle">Install Git Hook</button>
+              <button type="button" class="btn btn-sm" data-testid="btn-git-sync">Sync Git Commits</button>
+            </div>
           </div>
           <div data-testid="commits-list" style="margin-top:8px;"></div>
           <div style="display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; align-items:center;">
@@ -1081,6 +1110,14 @@ _SPA_HTML = r"""<!DOCTYPE html>
             <label style="font-size:12px; display:inline-flex; align-items:center; gap:5px; cursor:pointer;">
               <input type="checkbox" data-testid="comment-sync-point-checkbox" /> Mark as [SYNC-POINT] handoff
             </label>
+            <select data-testid="comment-status-select" style="width:auto;" title="Optionally transition issue status">
+              <option value="">Status (unchanged)</option>
+              <option value="open">open</option>
+              <option value="in_progress">in_progress</option>
+              <option value="blocked">blocked</option>
+              <option value="resolved">resolved</option>
+              <option value="closed">closed</option>
+            </select>
           </div>
         </div>
 
@@ -1128,6 +1165,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
               <option value="task" selected>task</option>
               <option value="improvement">improvement</option>
               <option value="todo">todo</option>
+              <option value="epic">epic</option>
+              <option value="story">story</option>
+              <option value="subtask">subtask</option>
             </select>
           </div>
           <div class="field-group">
@@ -1254,11 +1294,11 @@ _SPA_HTML = r"""<!DOCTYPE html>
       </div>
     </div>
 
-    <!-- SAVE VIEW MODAL -->
+    <!-- SAVE / EDIT VIEW MODAL -->
     <div class="modal-backdrop hidden" data-testid="save-view-modal">
       <div class="modal-card" style="max-width:480px;">
         <div class="modal-header">
-          <h2>Save Current View</h2>
+          <h2 data-testid="save-view-modal-title">Save Current View</h2>
           <button class="btn btn-sm" data-testid="btn-save-view-cancel">Close</button>
         </div>
         <div class="field-group">
@@ -1275,6 +1315,12 @@ _SPA_HTML = r"""<!DOCTYPE html>
             <option value="table">table</option>
             <option value="board">board</option>
           </select>
+        </div>
+        <div class="field-group hidden" data-testid="save-view-update-filters-wrap" style="margin-top:8px;">
+          <label style="display:inline-flex; align-items:center; gap:6px; font-weight:normal; cursor:pointer;">
+            <input type="checkbox" data-testid="save-view-update-filters" />
+            Replace saved filters &amp; sort with current toolbar
+          </label>
         </div>
         <div class="error-banner hidden" data-testid="save-view-error" style="margin-top:10px;"></div>
         <div class="modal-footer">
@@ -1344,6 +1390,10 @@ _SPA_HTML = r"""<!DOCTYPE html>
     currentItems: [],
     currentIssue: null,
     editingCommentId: null,
+    appendingCommentId: null,
+    editingViewRef: null,
+    gitHookInstalled: false,
+    gitHookAvailable: false,
     pendingDeleteAction: null,
     stagedCreateAttachments: [],
     stagedCommentAttachments: [],
@@ -1469,6 +1519,14 @@ _SPA_HTML = r"""<!DOCTYPE html>
       }
     }
     state.editingCommentId = null;
+    if (state.appendingCommentId !== null) {
+      const appKey = `append-comment-${state.appendingCommentId}`;
+      if (editors[appKey]) {
+        editors[appKey].discardUploads();
+        delete editors[appKey];
+      }
+    }
+    state.appendingCommentId = null;
     state.editCommentMarkedRemoveIds.clear();
 
     if (clearComposer) {
@@ -1479,6 +1537,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
       }
       const syncCb = byTestId("comment-sync-point-checkbox");
       if (syncCb) syncCb.checked = false;
+      const statusSel = byTestId("comment-status-select");
+      if (statusSel) statusSel.value = "";
       const cmtErr = byTestId("comment-validation-error");
       cmtErr.textContent = "";
       cmtErr.classList.add("hidden");
@@ -2480,7 +2540,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
   }
 
   async function openIssueDetail(issueNumberOrStr, opts = {}) {
-    clearGlobalError();
+    if (!opts.preserveTransient) {
+      clearGlobalError();
+    }
     clearNotFoundError();
     const raw = String(issueNumberOrStr ?? "").trim();
     if (!raw) {
@@ -2679,23 +2741,43 @@ _SPA_HTML = r"""<!DOCTYPE html>
     renderChecklistSection(issue);
     // Sub-Issues
     renderSubissuesSection(issue);
-    // Git Commits
+    // Git Commits & Hook Status
     renderCommitsSection(issue);
+    loadGitHookStatus();
     // Dependency DAG SVG
     loadDependencyGraph(issue.number);
 
     // Comments
     let preservedCommentDraft = null;
     let preservedCommentSync = null;
+    let preservedCommentStatus = "";
     let preservedCommentError = null;
     if (state.editingCommentId !== null) {
       const activeEd = editors[`edit-comment-${state.editingCommentId}`];
       if (activeEd) preservedCommentDraft = activeEd.getValue();
       const activeSyncCb = byTestId(`edit-comment-sync-checkbox-${state.editingCommentId}`);
       if (activeSyncCb) preservedCommentSync = activeSyncCb.checked;
+      const activeStatusSel = byTestId(`edit-comment-status-select-${state.editingCommentId}`);
+      if (activeStatusSel) preservedCommentStatus = activeStatusSel.value;
       const activeErrBox = byTestId(`edit-comment-error-${state.editingCommentId}`);
       if (activeErrBox && !activeErrBox.classList.contains("hidden") && activeErrBox.textContent) {
         preservedCommentError = activeErrBox.textContent;
+      }
+    }
+    let preservedAppendDraft = null;
+    let preservedAppendSync = false;
+    let preservedAppendStatus = "";
+    let preservedAppendError = null;
+    if (state.appendingCommentId !== null) {
+      const activeAppEd = editors[`append-comment-${state.appendingCommentId}`];
+      if (activeAppEd) preservedAppendDraft = activeAppEd.getValue();
+      const activeAppSync = byTestId(`append-comment-sync-checkbox-${state.appendingCommentId}`);
+      if (activeAppSync) preservedAppendSync = activeAppSync.checked;
+      const activeAppStatus = byTestId(`append-comment-status-select-${state.appendingCommentId}`);
+      if (activeAppStatus) preservedAppendStatus = activeAppStatus.value;
+      const activeAppErr = byTestId(`append-comment-error-${state.appendingCommentId}`);
+      if (activeAppErr && !activeAppErr.classList.contains("hidden") && activeAppErr.textContent) {
+        preservedAppendError = activeAppErr.textContent;
       }
     }
     const cmtHost = byTestId("comments-list");
@@ -2706,7 +2788,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
       card.className = isSync ? "comment-card comment-sync" : "comment-card";
       card.setAttribute("data-testid", `comment-item-${c.id}`);
       const isEditing = state.editingCommentId === c.id;
+      const isAppending = state.appendingCommentId === c.id;
       const hasPreservedErr = isEditing && Boolean(preservedCommentError);
+      const hasPreservedAppErr = isAppending && Boolean(preservedAppendError);
       const cAtts = c.attachments || [];
       card.innerHTML = `
         <div class="comment-head">
@@ -2718,6 +2802,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           </div>
           <div style="display:flex; gap:6px;">
             <button type="button" class="btn btn-sm" data-testid="btn-edit-comment-${c.id}">Edit</button>
+            <button type="button" class="btn btn-sm" data-testid="btn-append-comment-${c.id}">Append</button>
             <button type="button" class="btn btn-danger btn-sm" data-testid="btn-delete-comment-${c.id}">Delete</button>
           </div>
         </div>
@@ -2729,16 +2814,47 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <div style="margin-top:6px;">
             <input type="file" multiple data-testid="edit-comment-attachments-input-${c.id}" />
           </div>
-          <div style="margin-top:6px;">
+          <div style="margin-top:6px; display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
             <label style="display:inline-flex; align-items:center; gap:6px; font-weight:normal;">
               <input type="checkbox" data-testid="edit-comment-sync-checkbox-${c.id}" ${(isEditing && preservedCommentSync !== null ? preservedCommentSync : isSync) ? "checked" : ""} />
               Mark as [SYNC-POINT] handoff comment
             </label>
+            <select data-testid="edit-comment-status-select-${c.id}" style="width:auto;" title="Optionally transition issue status">
+              <option value="">Status (unchanged)</option>
+              <option value="open" ${isEditing && preservedCommentStatus === "open" ? "selected" : ""}>open</option>
+              <option value="in_progress" ${isEditing && preservedCommentStatus === "in_progress" ? "selected" : ""}>in_progress</option>
+              <option value="blocked" ${isEditing && preservedCommentStatus === "blocked" ? "selected" : ""}>blocked</option>
+              <option value="resolved" ${isEditing && preservedCommentStatus === "resolved" ? "selected" : ""}>resolved</option>
+              <option value="closed" ${isEditing && preservedCommentStatus === "closed" ? "selected" : ""}>closed</option>
+            </select>
           </div>
           <div class="error-banner ${hasPreservedErr ? "" : "hidden"}" data-testid="edit-comment-error-${c.id}" style="margin-top:8px;">${hasPreservedErr ? esc(preservedCommentError) : ""}</div>
           <div style="display:flex; gap:8px; margin-top:8px;">
             <button type="button" class="btn btn-primary btn-sm" data-testid="btn-save-comment-${c.id}">Save Comment</button>
             <button type="button" class="btn btn-sm" data-testid="btn-cancel-comment-${c.id}">Cancel</button>
+          </div>
+        </div>
+        <div class="edit-comment-box ${isAppending ? "" : "hidden"}" id="append-comment-box-${c.id}" data-testid="append-comment-box-${c.id}" style="margin-top:8px;">
+          <div style="font-size:12px; color:var(--muted); margin-bottom:4px;"><strong>Append to Comment #${c.id}</strong></div>
+          <div id="append-comment-host-${c.id}"></div>
+          <div style="margin-top:6px; display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+            <label style="display:inline-flex; align-items:center; gap:6px; font-weight:normal;">
+              <input type="checkbox" data-testid="append-comment-sync-checkbox-${c.id}" ${isAppending && preservedAppendSync ? "checked" : ""} />
+              Mark as [SYNC-POINT]
+            </label>
+            <select data-testid="append-comment-status-select-${c.id}" style="width:auto;" title="Optionally transition issue status">
+              <option value="">Status (unchanged)</option>
+              <option value="open" ${isAppending && preservedAppendStatus === "open" ? "selected" : ""}>open</option>
+              <option value="in_progress" ${isAppending && preservedAppendStatus === "in_progress" ? "selected" : ""}>in_progress</option>
+              <option value="blocked" ${isAppending && preservedAppendStatus === "blocked" ? "selected" : ""}>blocked</option>
+              <option value="resolved" ${isAppending && preservedAppendStatus === "resolved" ? "selected" : ""}>resolved</option>
+              <option value="closed" ${isAppending && preservedAppendStatus === "closed" ? "selected" : ""}>closed</option>
+            </select>
+          </div>
+          <div class="error-banner ${hasPreservedAppErr ? "" : "hidden"}" data-testid="append-comment-error-${c.id}" style="margin-top:8px;">${hasPreservedAppErr ? esc(preservedAppendError) : ""}</div>
+          <div style="display:flex; gap:8px; margin-top:8px;">
+            <button type="button" class="btn btn-primary btn-sm" data-testid="btn-submit-append-comment-${c.id}">Append to Comment</button>
+            <button type="button" class="btn btn-sm" data-testid="btn-cancel-append-comment-${c.id}">Cancel</button>
           </div>
         </div>
       `;
@@ -2797,16 +2913,77 @@ _SPA_HTML = r"""<!DOCTYPE html>
         };
         renderEditCmtAtts();
       }
+      if (isAppending) {
+        const appHost = qs(`#append-comment-host-${c.id}`, card);
+        const appInit = preservedAppendDraft !== null ? preservedAppendDraft : "";
+        const appEd = createRichEditor(`append-comment-${c.id}`, appInit);
+        appHost.appendChild(appEd.el);
+      }
 
       byTestId(`btn-edit-comment-${c.id}`, card).addEventListener("click", () => {
         if (state.editingCommentId !== null && editors[`edit-comment-${state.editingCommentId}`]) {
           editors[`edit-comment-${state.editingCommentId}`].discardUploads();
           delete editors[`edit-comment-${state.editingCommentId}`];
         }
+        if (state.appendingCommentId !== null && editors[`append-comment-${state.appendingCommentId}`]) {
+          editors[`append-comment-${state.appendingCommentId}`].discardUploads();
+          delete editors[`append-comment-${state.appendingCommentId}`];
+        }
+        state.appendingCommentId = null;
         state.editCommentMarkedRemoveIds.clear();
         state.editingCommentId = c.id;
         delete editors[`edit-comment-${c.id}`];
         renderIssueDetail(state.currentIssue);
+      });
+      byTestId(`btn-append-comment-${c.id}`, card).addEventListener("click", () => {
+        if (state.editingCommentId !== null && editors[`edit-comment-${state.editingCommentId}`]) {
+          editors[`edit-comment-${state.editingCommentId}`].discardUploads();
+          delete editors[`edit-comment-${state.editingCommentId}`];
+        }
+        if (state.appendingCommentId !== null && editors[`append-comment-${state.appendingCommentId}`]) {
+          editors[`append-comment-${state.appendingCommentId}`].discardUploads();
+          delete editors[`append-comment-${state.appendingCommentId}`];
+        }
+        state.editingCommentId = null;
+        state.editCommentMarkedRemoveIds.clear();
+        state.appendingCommentId = c.id;
+        delete editors[`append-comment-${c.id}`];
+        renderIssueDetail(state.currentIssue);
+      });
+      byTestId(`btn-cancel-append-comment-${c.id}`, card).addEventListener("click", () => {
+        if (editors[`append-comment-${c.id}`]) {
+          editors[`append-comment-${c.id}`].discardUploads();
+          delete editors[`append-comment-${c.id}`];
+        }
+        state.appendingCommentId = null;
+        renderIssueDetail(state.currentIssue);
+      });
+      byTestId(`btn-submit-append-comment-${c.id}`, card).addEventListener("click", async () => {
+        const errBox = byTestId(`append-comment-error-${c.id}`, card);
+        errBox.classList.add("hidden");
+        const ed = editors[`append-comment-${c.id}`];
+        const bodyVal = ed ? ed.getValue() : "";
+        const syncCb = byTestId(`append-comment-sync-checkbox-${c.id}`, card);
+        const asSync = Boolean(syncCb && syncCb.checked);
+        const statusSel = byTestId(`append-comment-status-select-${c.id}`, card);
+        const targetStatus = statusSel && statusSel.value ? statusSel.value : undefined;
+        try {
+          const payload = { body: bodyVal, as_sync_point: asSync };
+          if (targetStatus) payload.status = targetStatus;
+          await apiFetch(`/api/issues/${issue.number}/comments/${c.id}/append`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          if (ed) await ed.commitUploads(bodyVal);
+          delete editors[`append-comment-${c.id}`];
+          state.appendingCommentId = null;
+          await openIssueDetail(issue.number);
+        } catch (err) {
+          const latestErrBox = byTestId(`append-comment-error-${c.id}`) || errBox;
+          latestErrBox.textContent = err.message;
+          latestErrBox.classList.remove("hidden");
+        }
       });
       byTestId(`btn-cancel-comment-${c.id}`, card).addEventListener("click", () => {
         if (editors[`edit-comment-${c.id}`]) {
@@ -2824,6 +3001,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
         const bodyVal = ed ? ed.getValue() : "";
         const syncEditCb = byTestId(`edit-comment-sync-checkbox-${c.id}`, card);
         const wantSync = Boolean(syncEditCb && syncEditCb.checked);
+        const editStatusSel = byTestId(`edit-comment-status-select-${c.id}`, card);
+        const targetStatus = editStatusSel && editStatusSel.value ? editStatusSel.value : undefined;
         const editAttInput = byTestId(`edit-comment-attachments-input-${c.id}`, card);
         const newFiles = Array.from((editAttInput && editAttInput.files) || []);
         if (newFiles.some((f) => f.size === 0)) {
@@ -2834,16 +3013,20 @@ _SPA_HTML = r"""<!DOCTYPE html>
         let commentPatchDone = false;
         try {
           if (wantSync) {
+            const syncPayload = { comment_id: c.id, body: bodyVal };
+            if (targetStatus) syncPayload.status = targetStatus;
             await apiFetch(`/api/issues/${issue.number}/comments/sync`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ comment_id: c.id, body: bodyVal }),
+              body: JSON.stringify(syncPayload),
             });
           } else {
+            const patchPayload = { body: bodyVal };
+            if (targetStatus) patchPayload.status = targetStatus;
             await apiFetch(`/api/issues/${issue.number}/comments/${c.id}`, {
               method: "PATCH",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ body: bodyVal }),
+              body: JSON.stringify(patchPayload),
             });
           }
           commentPatchDone = true;
@@ -2881,6 +3064,14 @@ _SPA_HTML = r"""<!DOCTYPE html>
             }
             state.editCommentMarkedRemoveIds.clear();
             state.editingCommentId = null;
+          }
+          if (state.appendingCommentId === c.id) {
+            const appKey = `append-comment-${c.id}`;
+            if (editors[appKey]) {
+              await editors[appKey].discardUploads();
+              delete editors[appKey];
+            }
+            state.appendingCommentId = null;
           }
           await openIssueDetail(issue.number);
         } catch (err) {
@@ -3022,6 +3213,26 @@ _SPA_HTML = r"""<!DOCTYPE html>
     }
   }
 
+  async function loadGitHookStatus() {
+    const badge = byTestId("git-hook-status");
+    const btn = byTestId("btn-git-hook-toggle");
+    if (!badge || !btn) return;
+    try {
+      const info = await apiFetch("/api/git-hook");
+      state.gitHookAvailable = true;
+      state.gitHookInstalled = Boolean(info.installed);
+      badge.textContent = state.gitHookInstalled ? "Git hook: installed" : "Git hook: not installed";
+      btn.textContent = state.gitHookInstalled ? "Remove Git Hook" : "Install Git Hook";
+      btn.disabled = false;
+    } catch (_) {
+      state.gitHookAvailable = false;
+      state.gitHookInstalled = false;
+      badge.textContent = "Git hook: unavailable";
+      btn.textContent = "Install Git Hook";
+      btn.disabled = true;
+    }
+  }
+
   async function loadDependencyGraph(issueNumber) {
     const svg = byTestId("dependency-graph-svg");
     const emptyEl = byTestId("dependency-graph-empty");
@@ -3147,10 +3358,23 @@ _SPA_HTML = r"""<!DOCTYPE html>
           const wrap = document.createElement("span");
           wrap.className = "view-chip";
           wrap.setAttribute("data-testid", `saved-view-chip-${v.name}`);
-          wrap.innerHTML = `<span>${esc(v.name)}</span><button type="button" class="chip-remove" data-testid="btn-delete-saved-view-${esc(v.name)}" title="Delete saved view">&times;</button>`;
+          wrap.innerHTML = `<span>${esc(v.name)}</span><button type="button" class="chip-remove" data-testid="btn-edit-saved-view-${esc(v.name)}" title="Edit saved view">&#9998;</button><button type="button" class="chip-remove" data-testid="btn-delete-saved-view-${esc(v.name)}" title="Delete saved view">&times;</button>`;
           wrap.addEventListener("click", (e) => {
             if (e.target && e.target.closest("button")) return;
             applySavedView(v.name);
+          });
+          byTestId(`btn-edit-saved-view-${v.name}`, wrap).addEventListener("click", (e) => {
+            e.stopPropagation();
+            clearModalError("save-view-error");
+            state.editingViewRef = v.name;
+            byTestId("save-view-modal-title").textContent = `Edit Saved View: ${v.name}`;
+            byTestId("btn-save-view-submit").textContent = "Update View";
+            byTestId("save-view-name-input").value = v.name || "";
+            byTestId("save-view-desc-input").value = v.description || "";
+            byTestId("save-view-mode-select").value = v.view_mode || "table";
+            byTestId("save-view-update-filters").checked = false;
+            byTestId("save-view-update-filters-wrap").classList.remove("hidden");
+            byTestId("save-view-modal").classList.remove("hidden");
           });
           byTestId(`btn-delete-saved-view-${v.name}`, wrap).addEventListener("click", async (e) => {
             e.stopPropagation();
@@ -3545,7 +3769,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         else if (state.activeView === "detail" && state.currentIssue) {
           const editIssueOpen = !byTestId("edit-issue-form").classList.contains("hidden");
           const editChecklistOpen = Boolean(qs('[data-testid^="checklist-edit-input-"]:not(.hidden)'));
-          if (state.editingCommentId === null && !editIssueOpen && !editChecklistOpen) {
+          if (state.editingCommentId === null && state.appendingCommentId === null && !editIssueOpen && !editChecklistOpen) {
             openIssueDetail(state.currentIssue.number, { preserveTransient: true, skipHash: true });
           }
         }
@@ -3915,12 +4139,18 @@ _SPA_HTML = r"""<!DOCTYPE html>
     });
     byTestId("btn-save-current-view").addEventListener("click", () => {
       clearModalError("save-view-error");
+      state.editingViewRef = null;
+      byTestId("save-view-modal-title").textContent = "Save Current View";
+      byTestId("btn-save-view-submit").textContent = "Save View";
       byTestId("save-view-name-input").value = "";
       byTestId("save-view-desc-input").value = "";
       byTestId("save-view-mode-select").value = state.activeView === "board" ? "board" : "table";
+      byTestId("save-view-update-filters").checked = false;
+      byTestId("save-view-update-filters-wrap").classList.add("hidden");
       byTestId("save-view-modal").classList.remove("hidden");
     });
     byTestId("btn-save-view-cancel").addEventListener("click", () => {
+      state.editingViewRef = null;
       byTestId("save-view-modal").classList.add("hidden");
     });
     byTestId("btn-save-view-submit").addEventListener("click", async () => {
@@ -3945,19 +4175,39 @@ _SPA_HTML = r"""<!DOCTYPE html>
       if (state.parent_number) filters.parent_number = state.parent_number;
       const mode = byTestId("save-view-mode-select").value;
       try {
-        await apiFetch("/api/views", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
+        if (state.editingViewRef !== null) {
+          const patchBody = {
             name: byTestId("save-view-name-input").value,
             description: byTestId("save-view-desc-input").value,
-            filters,
-            sort_by: state.sort_by,
-            sort_order: state.sort_order,
             view_mode: mode,
-            group_by: mode === "board" && state.boardGroupBy !== "none" ? state.boardGroupBy : null,
-          }),
-        });
+          };
+          if (byTestId("save-view-update-filters").checked) {
+            patchBody.filters = filters;
+            patchBody.sort_by = state.sort_by;
+            patchBody.sort_order = state.sort_order;
+            patchBody.group_by = mode === "board" && state.boardGroupBy !== "none" ? state.boardGroupBy : null;
+          }
+          await apiFetch(`/api/views/${encodeURIComponent(state.editingViewRef)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(patchBody),
+          });
+          state.editingViewRef = null;
+        } else {
+          await apiFetch("/api/views", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              name: byTestId("save-view-name-input").value,
+              description: byTestId("save-view-desc-input").value,
+              filters,
+              sort_by: state.sort_by,
+              sort_order: state.sort_order,
+              view_mode: mode,
+              group_by: mode === "board" && state.boardGroupBy !== "none" ? state.boardGroupBy : null,
+            }),
+          });
+        }
         byTestId("save-view-modal").classList.add("hidden");
         await loadSavedViews();
       } catch (err) {
@@ -4462,15 +4712,19 @@ _SPA_HTML = r"""<!DOCTYPE html>
       const body = editors["new-comment"].getValue();
       const syncCb = byTestId("comment-sync-point-checkbox");
       const isSyncPoint = Boolean(syncCb && syncCb.checked);
+      const statusSel = byTestId("comment-status-select");
+      const targetStatus = statusSel && statusSel.value ? statusSel.value : undefined;
       const endpoint = isSyncPoint
         ? `/api/issues/${state.currentIssue.number}/comments/sync`
         : `/api/issues/${state.currentIssue.number}/comments`;
       let createdComment = null;
       try {
+        const postPayload = { body, author };
+        if (targetStatus) postPayload.status = targetStatus;
         createdComment = await apiFetch(endpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ body, author }),
+          body: JSON.stringify(postPayload),
         });
         await editors["new-comment"].commitUploads(body);
         while (state.stagedCommentAttachments.length > 0) {
@@ -4487,6 +4741,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         );
         editors["new-comment"].clear();
         if (syncCb) syncCb.checked = false;
+        if (statusSel) statusSel.value = "";
         await openIssueDetail(state.currentIssue.number);
       } catch (err) {
         if (createdComment !== null) {
@@ -4499,6 +4754,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           );
           editors["new-comment"].clear();
           if (syncCb) syncCb.checked = false;
+          if (statusSel) statusSel.value = "";
           await openIssueDetail(state.currentIssue.number);
         }
         errBox.textContent = err.message;
@@ -4632,6 +4888,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
       if (!state.currentIssue) return;
       const sumInp = byTestId("subissue-summary-input");
       const descInp = byTestId("subissue-desc-input");
+      const typeSel = byTestId("subissue-type-select");
       try {
         await apiFetch(`/api/issues/${state.currentIssue.number}/subissues`, {
           method: "POST",
@@ -4639,11 +4896,25 @@ _SPA_HTML = r"""<!DOCTYPE html>
           body: JSON.stringify({
             summary: sumInp.value,
             description: descInp.value,
+            issue_type: typeSel ? typeSel.value : "task",
           }),
         });
         sumInp.value = "";
         descInp.value = "";
         await openIssueDetail(state.currentIssue.number, { preserveTransient: true });
+      } catch (err) {
+        showGlobalError(err.message);
+      }
+    });
+    byTestId("btn-git-hook-toggle").addEventListener("click", async () => {
+      try {
+        const action = state.gitHookInstalled ? "remove" : "install";
+        await apiFetch("/api/git-hook", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action }),
+        });
+        await loadGitHookStatus();
       } catch (err) {
         showGlobalError(err.message);
       }

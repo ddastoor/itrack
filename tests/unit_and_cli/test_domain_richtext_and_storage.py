@@ -61,7 +61,7 @@ class TestModelsAndValidators:
         assert DEFAULT_STATUS == "open"
         assert VALID_PRIORITIES == ("low", "medium", "high", "critical")
         assert DEFAULT_PRIORITY == "medium"
-        assert VALID_ISSUE_TYPES == ("bug", "feature", "task", "improvement", "todo")
+        assert VALID_ISSUE_TYPES == ("bug", "feature", "task", "improvement", "todo", "epic", "story", "subtask")
         assert DEFAULT_ISSUE_TYPE == "task"
         assert SYNC_POINT_MARKER == "[SYNC-POINT]"
         assert "SYNC_POINT_MARKER" in itrack_core.__all__
@@ -736,7 +736,7 @@ class TestTodoTypeBulkAppendSyncAndContext:
 
         # Invalid issue_type rejected on bulk_update before mutation
         with pytest.raises(ValidationError):
-            store.bulk_update([t2["number"], t3["number"]], issue_type="epic", actor="bob")
+            store.bulk_update([t2["number"], t3["number"]], issue_type="bogus_type", actor="bob")
         assert store.get_issue(t2["number"])["issue_type"] == "improvement"
 
         # No-op bulk_update when issue_type is already equal does not log spurious activity
