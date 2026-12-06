@@ -7,17 +7,31 @@ from pathlib import Path
 import re
 from typing import Any
 
-VERSION: str = "1.2.1"
+VERSION: str = "1.3.0"
 MAX_SQLITE_INT: int = (1 << 63) - 1
 
-VALID_STATUSES: tuple[str, ...] = ("open", "in_progress", "blocked", "resolved", "closed")
+VALID_STATUSES: tuple[str, ...] = (
+    "open",
+    "in_progress",
+    "in_review",
+    "blocked",
+    "on_hold",
+    "resolved",
+    "closed",
+    "canceled",
+)
 DEFAULT_STATUS: str = "open"
+TERMINAL_STATUSES: tuple[str, ...] = ("closed", "canceled")
+DONE_STATUSES: tuple[str, ...] = ("resolved", "closed", "canceled")
 STATUS_SORT_RANK: dict[str, int] = {
     "open": 1,
     "in_progress": 2,
-    "blocked": 3,
-    "resolved": 4,
-    "closed": 5,
+    "in_review": 3,
+    "blocked": 4,
+    "on_hold": 5,
+    "resolved": 6,
+    "closed": 7,
+    "canceled": 8,
 }
 
 VALID_PRIORITIES: tuple[str, ...] = ("low", "medium", "high", "critical")

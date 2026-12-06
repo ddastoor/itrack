@@ -57,7 +57,16 @@ class TestModelsAndValidators:
     """Verify canonical enums, error hierarchy, and field validators."""
 
     def test_canonical_enums_and_defaults(self) -> None:
-        assert VALID_STATUSES == ("open", "in_progress", "blocked", "resolved", "closed")
+        assert VALID_STATUSES == (
+            "open",
+            "in_progress",
+            "in_review",
+            "blocked",
+            "on_hold",
+            "resolved",
+            "closed",
+            "canceled",
+        )
         assert DEFAULT_STATUS == "open"
         assert VALID_PRIORITIES == ("low", "medium", "high", "critical")
         assert DEFAULT_PRIORITY == "medium"

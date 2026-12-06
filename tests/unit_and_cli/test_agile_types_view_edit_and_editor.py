@@ -12,11 +12,15 @@ from typing import Any
 from fastapi.testclient import TestClient
 
 from itrack_core import (
+    DONE_STATUSES,
+    TERMINAL_STATUSES,
     VALID_ISSUE_TYPES,
+    VALID_STATUSES,
     build_self_learn_payload,
     render_options_manual,
     render_self_learn_prompt,
 )
+from itrack_core.exporter import export_issues, import_issues_json
 from itrack_core.mcp_server import _handle_jsonrpc_request
 from itrack_core.storage import IssueStore
 from tests.unit_and_cli.conftest import CLIRunner, PYTHON_BIN
@@ -328,3 +332,121 @@ class TestHumanExternalEditorOption:
         )
         assert fail_res.returncode == 1
         assert "non-zero status" in fail_res.json()["message"]
+
+
+class TestExtendedWorkflowStates:
+    """Verify 8-state lifecycle (in_review, on_hold, canceled): sort rank, closed_at, blocking, rollups, and export."""
+
+    def test_eight_states_sort_closed_at_unblocking_rollups_and_export(
+        self, tmp_path: Path, cli_runner: CLIRunner, api_client: TestClient
+    ) -> None:
+        assert VALID_STATUSES == (
+            "open",
+            "in_progress",
+            "in_review",
+            "blocked",
+            "on_hold",
+            "resolved",
+            "closed",
+            "canceled",
+        )
+        assert TERMINAL_STATUSES == ("closed", "canceled")
+        assert DONE_STATUSES == ("resolved", "closed", "canceled")
+
+        # Reject non-canonical British spelling 'cancelled'
+        assert (
+            cli_runner.run(
+                "create", "--summary", "Bad spelling", "--description", "desc", "--status", "cancelled", "--json"
+            ).returncode
+            == 1
+        )
+
+        # Create one issue per status (in reverse order) to verify SQLite STATUS_SORT_RANK sorting
+        created_by_status: dict[str, dict[str, Any]] = {}
+        for st in reversed(VALID_STATUSES):
+            iss = cli_runner.run_json(
+                "create",
+                "--summary",
+                f"State {st}",
+                "--description",
+                f"Body for {st}",
+                "--status",
+                st,
+                "--milestone",
+                "M-States",
+            )
+            created_by_status[st] = iss
+            if st in TERMINAL_STATUSES:
+                assert iss["closed_at"] is not None
+            else:
+                assert iss["closed_at"] is None
+
+        sorted_asc = cli_runner.run_json("list", "--sort-by", "status", "--sort-order", "asc", "--per-page", "20")
+        assert [i["status"] for i in sorted_asc["items"]] == list(VALID_STATUSES)
+        sorted_desc = cli_runner.run_json("list", "--sort-by", "status", "--sort-order", "desc", "--per-page", "20")
+        assert [i["status"] for i in sorted_desc["items"]] == list(reversed(VALID_STATUSES))
+
+        # Dependency unblocking: blocker in_review/on_hold keeps target blocked; canceled unblocks target
+        blocker = cli_runner.run_json("create", "--summary", "Upstream Blocker", "--description", "Blocks downstream")
+        target = cli_runner.run_json("create", "--summary", "Downstream Ready Target", "--description", "Waiting")
+        cli_runner.run_json("link", "add", str(blocker["number"]), "blocks", str(target["number"]))
+
+        for still_blocking_state in ("in_review", "on_hold"):
+            upd = cli_runner.run_json("status", str(blocker["number"]), still_blocking_state)
+            assert upd["closed_at"] is None
+            ready_nums = [i["number"] for i in cli_runner.run_json("next")["items"]]
+            assert target["number"] not in ready_nums
+
+        canceled_blocker = cli_runner.run_json("status", str(blocker["number"]), "canceled")
+        assert canceled_blocker["closed_at"] is not None
+        ready_after_cancel = [i["number"] for i in cli_runner.run_json("next")["items"]]
+        assert target["number"] in ready_after_cancel
+
+        # Reopening or moving canceled -> on_hold clears closed_at; closed -> canceled preserves closed_at
+        reopened_on_hold = cli_runner.run_json("status", str(blocker["number"]), "on_hold")
+        assert reopened_on_hold["closed_at"] is None
+        closed_first = cli_runner.run_json("close", str(blocker["number"]))
+        orig_closed_at = closed_first["closed_at"]
+        assert orig_closed_at is not None
+        switched_to_canceled = cli_runner.run_json("status", str(blocker["number"]), "canceled")
+        assert switched_to_canceled["closed_at"] == orig_closed_at
+
+        # Bulk update to canceled stamps closed_at, and bulk update to in_review clears it
+        cli_runner.run_json("bulk", "update", str(target["number"]), "--status", "canceled")
+        assert cli_runner.run_json("show", str(target["number"]))["closed_at"] is not None
+        cli_runner.run_json("bulk", "update", str(target["number"]), "--status", "in_review")
+        assert cli_runner.run_json("show", str(target["number"]))["closed_at"] is None
+
+        # Sub-issue progress counts canceled as done, while in_review/on_hold remain incomplete
+        parent = cli_runner.run_json("create", "--type", "epic", "--summary", "State Epic", "--description", "Parent")
+        c1 = cli_runner.run_json("subissue", "add", str(parent["number"]), "--summary", "S1", "--description", "d", "--status", "in_review")
+        c2 = cli_runner.run_json("subissue", "add", str(parent["number"]), "--summary", "S2", "--description", "d", "--status", "on_hold")
+        c3 = cli_runner.run_json("subissue", "add", str(parent["number"]), "--summary", "S3", "--description", "d", "--status", "canceled")
+        assert c1["status"] == "in_review" and c2["status"] == "on_hold" and c3["status"] == "canceled"
+        sub_list = cli_runner.run_json("subissue", "list", str(parent["number"]))
+        assert sub_list["progress"]["done"] == 1 and sub_list["progress"]["total"] == 3
+
+        # Milestone rollup includes all 8 status keys and counts resolved + closed + canceled as completed
+        milestones = api_client.get("/api/milestones").json()["milestones"]
+        m_states = next(m for m in milestones if m["milestone"] == "M-States")
+        assert m_states["total"] == 8
+        assert m_states["in_review"] == 1
+        assert m_states["on_hold"] == 1
+        assert m_states["canceled"] == 1
+        assert m_states["completed_issues"] == 3  # resolved + closed + canceled
+
+        # Stats & lossless JSON export -> re-import preserve all 8 states & canceled closed_at
+        stats = cli_runner.run_json("stats")
+        for st in VALID_STATUSES:
+            assert st in stats["status_counts"]
+        exported_str = export_issues(IssueStore(cli_runner.default_data_dir), fmt="json")
+        fresh_store = IssueStore(tmp_path / "reimport_8states")
+        try:
+            import_issues_json(fresh_store, exported_str, actor="tester")
+            reimported = fresh_store.list_issues(per_page=100)["items"]
+            canceled_reimported = [i for i in reimported if i["status"] == "canceled"]
+            assert canceled_reimported and all(i["closed_at"] is not None for i in canceled_reimported)
+            assert any(i["status"] == "in_review" and i["closed_at"] is None for i in reimported)
+            assert any(i["status"] == "on_hold" and i["closed_at"] is None for i in reimported)
+        finally:
+            fresh_store.close()

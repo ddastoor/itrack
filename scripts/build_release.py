@@ -432,15 +432,11 @@ A self-contained, drop-in issue tracker designed for **both AI agents and humans
    ```
 
 ### What's New in v{version}
-- **Zero-Bug Quality & Testing Infrastructure (`pyproject.toml`, `requirements-dev.txt`, `scripts/verify_all.py`, `.github/workflows/ci.yml`, `docs/testing.md`):**
-  - Added Ruff (`target-version = "py310"`), Mypy static typing (`0` errors across all 16 source files), Bandit security scanning (`0` High-severity issues), branch/line coverage gating (`pytest-cov`), parallel test execution (`pytest-xdist`), and multi-Python (`3.10`–`3.13`) + Playwright Chromium GitHub Actions CI.
-  - Added Hypothesis property-based XSS/Markdown/validator/MCP fuzzing, stateful `IssueStore` SQLite/FTS5/export-import invariant machine, Python 3.10 AST compatibility gate, and 8-worker SQLite WAL concurrency stress tests (`tests/unit_and_cli/test_property_fuzz_and_stress.py`).
-  - Added Playwright responsive layout, dual-theme (Light/Dark), Desktop/Tablet/Mobile screenshot, zero-console/HTTP-error, browser Back/Forward history, and accessibility audit suite (`tests/ui_e2e/test_responsive_a11y_and_visual_e2e.py`).
-- **Real Bugs Caught & Fixed by the New QA Suite:**
-  - Fixed a Python 3.10/3.11 `SyntaxError` (backslash inside f-string expression in `itrack_core/richtext.py` fallback Markdown list parser) that would fail universal `.egg` import on Python 3.10/3.11.
-  - Fixed Web UI browser Back/Forward history routing in `itrack_core/ui.py` (`history.pushState` + `popstate` listener instead of `replaceState` overwriting prior routes).
-  - Resolved all 48 Mypy static type issues and 30 Ruff lint findings across `itrack_core/` and `scripts/`.
-- **All v1.2.0 Capabilities Preserved:** Native Agile types (`epic`, `story`, `subtask`), mandatory single-source-of-truth `--self-learn`, `view edit`, Web UI Saved View editing / Git Hook toggle / Comment Append / Comment Status transitions, and opt-in human CLI `--editor`.
+- **Expanded 8-State Issue Workflow Lifecycle (`open`, `in_progress`, `in_review`, `blocked`, `on_hold`, `resolved`, `closed`, `canceled`):**
+  - Added three first-class workflow states (`in_review`, `on_hold`, `canceled`) across `models.py` (`VALID_STATUSES`, `STATUS_SORT_RANK`, `TERMINAL_STATUSES`, `DONE_STATUSES`), SQLite sorting & rollups (`storage.py`), analytics & milestones (`analytics.py`), CLI (`cli.py`), REST API (`api.py`), MCP schemas (`mcp_server.py`), Web UI badges/selects/scrollable 8-column Kanban board (`ui.py`), `--options`, `--self-learn`, and `INSTALLATION-INSTRUCTIONS.md`.
+  - `canceled` acts as a terminal done state: automatically stamps `closed_at` (and clears it if reopened or moved to a non-terminal state), unblocks downstream `blocks`/`blocked_by` dependents in the Ready Queue (`next`), and counts as settled in sub-issue & milestone rollups.
+  - `in_review` and `on_hold` act as active non-terminal states: clear `closed_at`, preserve upstream blocking until settled, and appear across Kanban columns, filters, bulk actions, comment status transitions, and analytics.
+- **Prior v1.2.x Capabilities Preserved:** Native Agile issue types (`epic`, `story`, `subtask`), mandatory single-source-of-truth `--self-learn`, 100% CLI↔Web UI parity (`view edit`, Web UI git-hook toggle, comment append & status transitions, opt-in human CLI `--editor`), and the full zero-bug QA stack (`ruff`, `mypy`, `bandit`, Hypothesis fuzzing, WAL concurrency stress, Playwright responsive/a11y/navigation E2E, and multi-Python CI).
 
 ### Highlights
 - **Precompiled `.egg` Core:** `itrack_core` is compiled to sourceless `.pyc` bytecode inside `{egg_filename}` and loaded automatically by `itrack.py` and `itrack-server.py` via `zipimport`.

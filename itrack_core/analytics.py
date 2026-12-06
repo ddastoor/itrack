@@ -8,6 +8,8 @@ import sqlite3
 from typing import TYPE_CHECKING, Any
 
 from itrack_core.models import (
+    DONE_STATUSES,
+    TERMINAL_STATUSES,
     VALID_ISSUE_TYPES,
     VALID_PRIORITIES,
     VALID_STATUSES,
@@ -68,7 +70,7 @@ def _is_issue_unblocked_sql(alias: str = "i") -> str:
         f"JOIN issues b ON b.number = (CASE WHEN r.relation_type = 'blocked_by' THEN r.target_number ELSE r.source_number END) "
         f"WHERE ((r.source_number = {alias}.number AND r.relation_type = 'blocked_by') "
         f"OR (r.target_number = {alias}.number AND r.relation_type = 'blocks')) "
-        f"AND b.status NOT IN ('resolved', 'closed'))"
+        "AND b.status NOT IN ('resolved', 'closed', 'canceled'))"
     )
 
 
@@ -108,11 +110,7 @@ def compute_milestone_rollups(
             buckets[ms] = {
                 "milestone": ms,
                 "total": 0,
-                "open": 0,
-                "in_progress": 0,
-                "blocked": 0,
-                "resolved": 0,
-                "closed": 0,
+                **{st: 0 for st in VALID_STATUSES},
                 "ready": 0,
                 "checklist_total": 0,
                 "checklist_done": 0,
@@ -131,7 +129,7 @@ def compute_milestone_rollups(
     out: list[dict[str, Any]] = []
     for ms in sorted(buckets.keys(), key=lambda s: (s.lower(), s)):
         b = buckets[ms]
-        completed_issues = b["resolved"] + b["closed"]
+        completed_issues = sum(b[st] for st in DONE_STATUSES)
         pct = round((completed_issues / b["total"]) * 100.0, 1) if b["total"] else 0.0
         cl_pct = round((b["checklist_done"] / b["checklist_total"]) * 100.0, 1) if b["checklist_total"] else 0.0
         out.append(
@@ -304,7 +302,7 @@ def compute_workspace_stats(
                     start_dt = blocked_start.pop(inum)
                     if ev_dt >= start_dt:
                         blocked_hours.append((ev_dt - start_dt).total_seconds() / 3600.0)
-                if new_s == "closed" and old_s != "closed":
+                if new_s in TERMINAL_STATUSES and old_s not in TERMINAL_STATUSES:
                     bucket["closed"] += 1
                     if kind == "agent":
                         agent_closed += 1

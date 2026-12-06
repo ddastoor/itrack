@@ -224,9 +224,12 @@ _SPA_HTML = r"""<!DOCTYPE html>
   }
   .status-open { background: #dbeafe; color: #1e40af; }
   .status-in_progress { background: #fef3c7; color: #92400e; }
+  .status-in_review { background: #e0e7ff; color: #3730a3; }
   .status-blocked { background: #fee2e2; color: #991b1b; }
+  .status-on_hold { background: #ffedd5; color: #9a3412; }
   .status-resolved { background: #dcfce7; color: #166534; }
   .status-closed { background: #e2e8f0; color: #475569; }
+  .status-canceled { background: #f3f4f6; color: #6b7280; text-decoration: line-through; }
   .priority-low { background: #f1f5f9; color: #475569; }
   .priority-medium { background: #e0f2fe; color: #0369a1; }
   .priority-high { background: #ffedd5; color: #c2410c; }
@@ -510,7 +513,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
   .row-active { outline: 2px solid var(--primary); outline-offset: -2px; }
   .badge-ready { background: #dcfce7; color: #166534; }
   .board-columns {
-    display: grid; grid-template-columns: repeat(5, minmax(220px, 1fr)); gap: 12px; overflow-x: auto;
+    display: grid; grid-auto-flow: column; grid-auto-columns: minmax(200px, 1fr); gap: 12px; overflow-x: auto; padding-bottom: 6px;
   }
   .board-col {
     background: var(--surface-muted); border: 1px solid var(--border); border-radius: var(--radius);
@@ -597,9 +600,12 @@ _SPA_HTML = r"""<!DOCTYPE html>
               <option value="">All</option>
               <option value="open">open</option>
               <option value="in_progress">in_progress</option>
+              <option value="in_review">in_review</option>
               <option value="blocked">blocked</option>
+              <option value="on_hold">on_hold</option>
               <option value="resolved">resolved</option>
               <option value="closed">closed</option>
+              <option value="canceled">canceled</option>
             </select>
           </div>
           <div class="field-group">
@@ -713,9 +719,12 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <option value="">Status (unchanged)</option>
           <option value="open">open</option>
           <option value="in_progress">in_progress</option>
+          <option value="in_review">in_review</option>
           <option value="blocked">blocked</option>
+          <option value="on_hold">on_hold</option>
           <option value="resolved">resolved</option>
           <option value="closed">closed</option>
+          <option value="canceled">canceled</option>
         </select>
         <select data-testid="bulk-priority-select">
           <option value="">Priority (unchanged)</option>
@@ -861,9 +870,12 @@ _SPA_HTML = r"""<!DOCTYPE html>
             <select data-testid="detail-status-select">
               <option value="open">open</option>
               <option value="in_progress">in_progress</option>
+              <option value="in_review">in_review</option>
               <option value="blocked">blocked</option>
+              <option value="on_hold">on_hold</option>
               <option value="resolved">resolved</option>
               <option value="closed">closed</option>
+              <option value="canceled">canceled</option>
             </select>
             <select data-testid="detail-type-select">
               <option value="bug">bug</option>
@@ -923,9 +935,12 @@ _SPA_HTML = r"""<!DOCTYPE html>
               <select data-testid="edit-status-select">
                 <option value="open">open</option>
                 <option value="in_progress">in_progress</option>
+                <option value="in_review">in_review</option>
                 <option value="blocked">blocked</option>
+                <option value="on_hold">on_hold</option>
                 <option value="resolved">resolved</option>
                 <option value="closed">closed</option>
+                <option value="canceled">canceled</option>
               </select>
             </div>
             <div class="field-group">
@@ -1114,9 +1129,12 @@ _SPA_HTML = r"""<!DOCTYPE html>
               <option value="">Status (unchanged)</option>
               <option value="open">open</option>
               <option value="in_progress">in_progress</option>
+              <option value="in_review">in_review</option>
               <option value="blocked">blocked</option>
+              <option value="on_hold">on_hold</option>
               <option value="resolved">resolved</option>
               <option value="closed">closed</option>
+              <option value="canceled">canceled</option>
             </select>
           </div>
         </div>
@@ -1143,9 +1161,12 @@ _SPA_HTML = r"""<!DOCTYPE html>
             <select data-testid="create-status-select">
               <option value="open" selected>open</option>
               <option value="in_progress">in_progress</option>
+              <option value="in_review">in_review</option>
               <option value="blocked">blocked</option>
+              <option value="on_hold">on_hold</option>
               <option value="resolved">resolved</option>
               <option value="closed">closed</option>
+              <option value="canceled">canceled</option>
             </select>
           </div>
           <div class="field-group">
@@ -2824,9 +2845,12 @@ _SPA_HTML = r"""<!DOCTYPE html>
               <option value="">Status (unchanged)</option>
               <option value="open" ${isEditing && preservedCommentStatus === "open" ? "selected" : ""}>open</option>
               <option value="in_progress" ${isEditing && preservedCommentStatus === "in_progress" ? "selected" : ""}>in_progress</option>
+              <option value="in_review" ${isEditing && preservedCommentStatus === "in_review" ? "selected" : ""}>in_review</option>
               <option value="blocked" ${isEditing && preservedCommentStatus === "blocked" ? "selected" : ""}>blocked</option>
+              <option value="on_hold" ${isEditing && preservedCommentStatus === "on_hold" ? "selected" : ""}>on_hold</option>
               <option value="resolved" ${isEditing && preservedCommentStatus === "resolved" ? "selected" : ""}>resolved</option>
               <option value="closed" ${isEditing && preservedCommentStatus === "closed" ? "selected" : ""}>closed</option>
+              <option value="canceled" ${isEditing && preservedCommentStatus === "canceled" ? "selected" : ""}>canceled</option>
             </select>
           </div>
           <div class="error-banner ${hasPreservedErr ? "" : "hidden"}" data-testid="edit-comment-error-${c.id}" style="margin-top:8px;">${hasPreservedErr ? esc(preservedCommentError) : ""}</div>
@@ -2847,9 +2871,12 @@ _SPA_HTML = r"""<!DOCTYPE html>
               <option value="">Status (unchanged)</option>
               <option value="open" ${isAppending && preservedAppendStatus === "open" ? "selected" : ""}>open</option>
               <option value="in_progress" ${isAppending && preservedAppendStatus === "in_progress" ? "selected" : ""}>in_progress</option>
+              <option value="in_review" ${isAppending && preservedAppendStatus === "in_review" ? "selected" : ""}>in_review</option>
               <option value="blocked" ${isAppending && preservedAppendStatus === "blocked" ? "selected" : ""}>blocked</option>
+              <option value="on_hold" ${isAppending && preservedAppendStatus === "on_hold" ? "selected" : ""}>on_hold</option>
               <option value="resolved" ${isAppending && preservedAppendStatus === "resolved" ? "selected" : ""}>resolved</option>
               <option value="closed" ${isAppending && preservedAppendStatus === "closed" ? "selected" : ""}>closed</option>
+              <option value="canceled" ${isAppending && preservedAppendStatus === "canceled" ? "selected" : ""}>canceled</option>
             </select>
           </div>
           <div class="error-banner ${hasPreservedAppErr ? "" : "hidden"}" data-testid="append-comment-error-${c.id}" style="margin-top:8px;">${hasPreservedAppErr ? esc(preservedAppendError) : ""}</div>
@@ -3531,7 +3558,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
       const data = await apiFetch(`/api/board?${params.toString()}`);
       const container = qs("#board-container");
       container.innerHTML = "";
-      const statuses = data.statuses || ["open", "in_progress", "blocked", "resolved", "closed"];
+      const statuses = data.statuses || ["open", "in_progress", "in_review", "blocked", "on_hold", "resolved", "closed", "canceled"];
       if (data.group_by && Array.isArray(data.swimlanes) && data.swimlanes.length > 0) {
         for (const lane of data.swimlanes) {
           const laneDiv = document.createElement("div");

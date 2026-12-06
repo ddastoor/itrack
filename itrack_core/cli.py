@@ -297,7 +297,10 @@ def _register_issue_subcommands(
     # status
     p_status = subparsers.add_parser("status", parents=[global_parent], help="Transition issue workflow status.")
     p_status.add_argument("issue_number", help="Issue number.")
-    p_status.add_argument("status_value", help="Target status (open|in_progress|blocked|resolved|closed).")
+    p_status.add_argument(
+        "status_value",
+        help="Target status (open|in_progress|in_review|blocked|on_hold|resolved|closed|canceled).",
+    )
     p_status.set_defaults(_handler="status")
 
     # type

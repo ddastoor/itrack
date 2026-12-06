@@ -246,7 +246,7 @@ def test_kanban_board_drag_drop_swimlanes_saved_views_and_stats_e2e(
     assert page.url.endswith("#/board")
 
     cli_board = cli.run_json("board")
-    for st in ("open", "in_progress", "blocked", "resolved", "closed"):
+    for st in ("open", "in_progress", "in_review", "blocked", "on_hold", "resolved", "closed", "canceled"):
         expect(page.get_by_test_id(f"board-column-{st}")).to_be_visible()
         expect(page.get_by_test_id(f"board-column-count-{st}")).to_have_text(str(len(cli_board["columns"][st])))
 
@@ -559,11 +559,24 @@ def test_agile_types_saved_view_edit_comment_append_and_status_e2e(
     expect(page.get_by_test_id("comment-body-1")).to_contain_text("Verification logs attached; ready for review.")
     expect(page.get_by_test_id("comment-sync-badge-1")).to_be_visible()
 
-    # 5. Edit comment #1 and transition status back to in_progress in one shot
+    # 5. Edit comment #1 and transition status to in_review -> on_hold -> canceled -> in_progress
     page.get_by_test_id("btn-edit-comment-1").click()
-    page.get_by_test_id("edit-comment-status-select-1").select_option("in_progress")
+    page.get_by_test_id("edit-comment-status-select-1").select_option("in_review")
     page.get_by_test_id("btn-save-comment-1").click()
+    expect(page.get_by_test_id("detail-status")).to_have_text("in_review", timeout=5000)
+    expect(page.get_by_test_id("detail-closed-at")).to_have_text("-")
+
+    page.get_by_test_id("detail-status-select").select_option("on_hold")
+    expect(page.get_by_test_id("detail-status")).to_have_text("on_hold", timeout=5000)
+    expect(page.get_by_test_id("detail-closed-at")).to_have_text("-")
+
+    page.get_by_test_id("detail-status-select").select_option("canceled")
+    expect(page.get_by_test_id("detail-status")).to_have_text("canceled", timeout=5000)
+    assert page.get_by_test_id("detail-closed-at").inner_text().strip() != "-"
+
+    page.get_by_test_id("detail-status-select").select_option("in_progress")
     expect(page.get_by_test_id("detail-status")).to_have_text("in_progress", timeout=5000)
+    expect(page.get_by_test_id("detail-closed-at")).to_have_text("-")
     assert ui_env.cli.run_json("show", "2")["status"] == "in_progress"
 
     # 6. Filter by epic & create + edit a Saved View via Web UI, then verify via CLI

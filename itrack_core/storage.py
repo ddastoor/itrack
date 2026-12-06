@@ -20,10 +20,13 @@ from itrack_core.models import (
     DEFAULT_ISSUE_TYPE,
     DEFAULT_PRIORITY,
     DEFAULT_STATUS,
+    DONE_STATUSES,
     INVERSE_RELATIONSHIP_MAP,
     MAX_SQLITE_INT,
     NotFoundError,
+    STATUS_SORT_RANK,
     SYNC_POINT_MARKER,
+    TERMINAL_STATUSES,
     VALID_BOARD_GROUP_BY,
     VALID_COMMIT_LINK_KINDS,
     VALID_ISSUE_TYPES,
@@ -1037,7 +1040,7 @@ class IssueStore:
                 (r.source_number = ? AND r.relation_type = 'blocked_by')
                 OR (r.target_number = ? AND r.relation_type = 'blocks')
             )
-            AND b.status NOT IN ('resolved', 'closed')
+            AND b.status NOT IN ('resolved', 'closed', 'canceled')
             LIMIT 1;
             """,
             (num, num),
@@ -1115,7 +1118,7 @@ class IssueStore:
         ).fetchall()
         items = [self._row_to_issue_summary(cur, r) for r in rows]
         total = len(items)
-        done = sum(1 for it in items if it["status"] in ("resolved", "closed"))
+        done = sum(1 for it in items if it["status"] in DONE_STATUSES)
         pct = round((done / total) * 100.0, 1) if total else 0.0
         return items, {"done": done, "total": total, "pct": pct}
 
@@ -1802,7 +1805,7 @@ class IssueStore:
                     parsed_rels.append((rt, target_num))
 
         now = utc_now_iso()
-        closed_at = now if clean_status == "closed" else None
+        closed_at = now if clean_status in TERMINAL_STATUSES else None
 
         with self._lock:
             cur = self._begin_immediate()
@@ -2009,7 +2012,7 @@ class IssueStore:
                 "JOIN issues b ON b.number = (CASE WHEN r.relation_type = 'blocked_by' THEN r.target_number ELSE r.source_number END) "
                 "WHERE ((r.source_number = i.number AND r.relation_type = 'blocked_by') "
                 "OR (r.target_number = i.number AND r.relation_type = 'blocks')) "
-                "AND b.status NOT IN ('resolved', 'closed'))"
+                "AND b.status NOT IN ('resolved', 'closed', 'canceled'))"
             )
 
         if clean_parent is not None:
@@ -2131,10 +2134,10 @@ class IssueStore:
                 "i.number ASC"
             )
         elif clean_sort_by == "status":
-            order_sql = (
-                f"CASE i.status WHEN 'open' THEN 1 WHEN 'in_progress' THEN 2 WHEN 'blocked' THEN 3 WHEN 'resolved' THEN 4 WHEN 'closed' THEN 5 ELSE 99 END {direction}, "
-                "i.number ASC"
+            status_whens = " ".join(
+                f"WHEN '{st}' THEN {rank}" for st, rank in STATUS_SORT_RANK.items()
             )
+            order_sql = f"CASE i.status {status_whens} ELSE 99 END {direction}, i.number ASC"
         else:  # summary
             order_sql = f"LOWER(i.summary) {direction}, i.summary {direction}, i.number ASC"
 
@@ -2234,15 +2237,16 @@ class IssueStore:
                     if new_status != existing["status"]:
                         changes.append({"field": "status", "old": existing["status"], "new": new_status})
                         updates["status"] = new_status
-                        if new_status == "closed":
-                            updates["closed_at"] = now
+                        if new_status in TERMINAL_STATUSES:
+                            if existing["closed_at"] is None:
+                                updates["closed_at"] = now
                         elif existing["closed_at"] is not None:
                             updates["closed_at"] = None
                     else:
-                        if new_status == "closed" and existing["closed_at"] is None:
+                        if new_status in TERMINAL_STATUSES and existing["closed_at"] is None:
                             changes.append({"field": "closed_at", "old": None, "new": now})
                             updates["closed_at"] = now
-                        elif new_status != "closed" and existing["closed_at"] is not None:
+                        elif new_status not in TERMINAL_STATUSES and existing["closed_at"] is not None:
                             changes.append({"field": "closed_at", "old": existing["closed_at"], "new": None})
                             updates["closed_at"] = None
 
@@ -3077,15 +3081,16 @@ class IssueStore:
                         if clean_status != existing["status"]:
                             changes.append({"field": "status", "old": existing["status"], "new": clean_status})
                             updates["status"] = clean_status
-                            if clean_status == "closed":
-                                updates["closed_at"] = now
+                            if clean_status in TERMINAL_STATUSES:
+                                if existing["closed_at"] is None:
+                                    updates["closed_at"] = now
                             elif existing["closed_at"] is not None:
                                 updates["closed_at"] = None
                         else:
-                            if clean_status == "closed" and existing["closed_at"] is None:
+                            if clean_status in TERMINAL_STATUSES and existing["closed_at"] is None:
                                 changes.append({"field": "closed_at", "old": None, "new": now})
                                 updates["closed_at"] = now
-                            elif clean_status != "closed" and existing["closed_at"] is not None:
+                            elif clean_status not in TERMINAL_STATUSES and existing["closed_at"] is not None:
                                 changes.append({"field": "closed_at", "old": existing["closed_at"], "new": None})
                                 updates["closed_at"] = None
 
@@ -3691,7 +3696,7 @@ class IssueStore:
                 "JOIN issues b ON b.number = (CASE WHEN r.relation_type = 'blocked_by' THEN r.target_number ELSE r.source_number END) "
                 "WHERE ((r.source_number = i.number AND r.relation_type = 'blocked_by') "
                 "OR (r.target_number = i.number AND r.relation_type = 'blocks')) "
-                "AND b.status NOT IN ('resolved', 'closed'))"
+                "AND b.status NOT IN ('resolved', 'closed', 'canceled'))"
             ),
         ]
         params: list[Any] = []
@@ -5057,7 +5062,7 @@ class IssueStore:
         now = utc_now_iso()
         created_at = normalize_timestamp_utc(item.get("created_at"), "created_at", default=now)
         updated_at = normalize_timestamp_utc(item.get("updated_at"), "updated_at", default=created_at)
-        if clean_status == "closed":
+        if clean_status in TERMINAL_STATUSES:
             closed_at: str | None = normalize_timestamp_utc(item.get("closed_at"), "closed_at", default=updated_at)
         else:
             closed_at = None

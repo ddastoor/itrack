@@ -143,7 +143,16 @@ class TestChecklistsBoardGraphAndViews:
         cli_board = cli_runner.run_json("board")
         api_board = api_client.get("/api/board").json()
         assert cli_board == api_board
-        assert set(cli_board["columns"].keys()) == {"open", "in_progress", "blocked", "resolved", "closed"}
+        assert set(cli_board["columns"].keys()) == {
+            "open",
+            "in_progress",
+            "in_review",
+            "blocked",
+            "on_hold",
+            "resolved",
+            "closed",
+            "canceled",
+        }
         assert [x["number"] for x in cli_board["columns"]["open"]] == [i1["number"]]
         assert [x["number"] for x in cli_board["columns"]["blocked"]] == [i2["number"]]
         assert [x["number"] for x in cli_board["columns"]["closed"]] == [i3["number"]]
