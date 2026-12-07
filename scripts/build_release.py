@@ -478,6 +478,10 @@ A self-contained, drop-in issue tracker designed for **both AI agents and humans
    ```
 
 ### What's New in v{version}
+- **Preserve User-Supplied Prompt Attachments in `--self-learn` & Continuation Onboarding (Fixes #36):**
+  - Added `rules.preserve_user_prompt_attachments`, Section `7.1` guidance, Section `9` Anti-Pitfall Checklist rule in `itrack_core/discovery.py`, and reinforced host-repo Continuation Mode instructions in `itrack_core/onboarding.py` so AI agents automatically attach or embed any user-supplied prompt/change-request attachments (screenshots, mockups, logs, specs, PDFs, files) onto the newly created issue (`create --attach` / `--image`) or matching existing issue (`edit --attach`, `attachment add`, or `comment add --attach` / `--image`, with `--redact-secrets` on raw logs if needed) for 100% traceability.
+
+### Previous Patch (`v2.2.1`)
 - **Top-of-Prompt iTrack Immutability Banner in `--self-learn` & Continuation Onboarding (Fixes #37):**
   - Added a prominent top-of-prompt warning banner immediately before Section 1 of `itrack.py --self-learn`, sharpened `rules.never_modify_itrack_source`, Section `7.9`, Section `9`, and the fenced host-repo Continuation Mode instructions in `itrack_core/onboarding.py` to make it unmistakable that AI agents must **never** edit, patch, or modify any file inside `itrack/` — **even if they encounter a bug, edge case, or missing feature in iTrack itself** — and must only **use** iTrack via CLI/MCP while reporting any iTrack defect to the user.
 

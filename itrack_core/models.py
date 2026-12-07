@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-VERSION: str = "2.2.1"
+VERSION: str = "2.2.2"
 MAX_SQLITE_INT: int = (1 << 63) - 1
 
 VALID_STATUSES: tuple[str, ...] = (

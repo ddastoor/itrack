@@ -568,6 +568,13 @@ class TestV220Feature8LocalHooksAndSelfLearnParity:
         cont = render_continuation_instructions()
         assert "even if you encounter a bug" in cont.lower()
 
+        # User-supplied prompt attachment traceability guidance (#36)
+        assert "preserve_user_prompt_attachments" in sl_payload["rules"]
+        assert "100%" in sl_payload["rules"]["preserve_user_prompt_attachments"]
+        assert "Preserve User-Supplied Prompt Attachments" in prompt
+        assert "user-supplied prompt attachments" in prompt.lower()
+        assert "preserve user prompt attachments" in cont.lower()
+
         opts = build_options_payload()
         assert "inbox" in opts["enums"]["tui_views"]
         assert "desktop_notify" in opts["enums"]["hook_actions"]
