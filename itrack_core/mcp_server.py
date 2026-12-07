@@ -152,6 +152,33 @@ MCP_TOOLS_CATALOG: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "itrack_list_comments",
+        "description": "List comments for one issue or across the entire workspace in a paginated fashion with unique C-<ID> identifiers.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "issue_number": {"type": "integer"},
+                "page": {"type": "integer", "default": 1},
+                "per_page": {"type": "integer", "default": 10},
+                "author": {"type": "string"},
+                "search": {"type": "string"},
+                "sort_order": {"type": "string", "enum": ["asc", "desc"]},
+                "include_archived": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "itrack_get_comment",
+        "description": "Look up a single comment directly by its globally unique comment ID (e.g. 42 or 'C-42').",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "comment_id": {"type": ["integer", "string"]},
+            },
+            "required": ["comment_id"],
+        },
+    },
+    {
         "name": "itrack_add_comment",
         "description": "Add a rich-text comment to an issue and optionally transition its status.",
         "inputSchema": {
@@ -404,6 +431,18 @@ def _dispatch_tool(store: IssueStore, name: str, args: dict[str, Any]) -> Any:
             labels=args.get("labels"),
             milestone=args.get("milestone"),
         )
+    if name == "itrack_list_comments":
+        return store.list_comments_paginated(
+            issue_number=args.get("issue_number"),
+            page=args.get("page", 1),
+            per_page=args.get("per_page", 10),
+            author=args.get("author"),
+            search=args.get("search"),
+            sort_order=args.get("sort_order"),
+            include_archived=bool(args.get("include_archived", False)),
+        )
+    if name == "itrack_get_comment":
+        return store.get_comment_by_id(args["comment_id"])
     if name == "itrack_add_comment":
         cmt = store.add_comment(
             args["issue_number"],

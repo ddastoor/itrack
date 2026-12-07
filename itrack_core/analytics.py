@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 _AGENT_HINTS: tuple[str, ...] = (
     "agent",
+    "antigravity",
     "bot",
     "claude",
     "gpt",
@@ -28,6 +29,14 @@ _AGENT_HINTS: tuple[str, ...] = (
     "codex",
     "copilot",
     "cursor",
+    "windsurf",
+    "aider",
+    "cline",
+    "roo",
+    "jules",
+    "opencode",
+    "qwen",
+    "deepseek",
     "llm",
     "ai-",
     "-ai",

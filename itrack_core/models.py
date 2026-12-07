@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-VERSION: str = "1.3.2"
+VERSION: str = "1.4.0"
 MAX_SQLITE_INT: int = (1 << 63) - 1
 
 VALID_STATUSES: tuple[str, ...] = (
@@ -206,6 +206,34 @@ def parse_positive_int(raw: int | str, field_name: str = "id") -> int:
             if 0 < val <= MAX_SQLITE_INT:
                 return val
     raise ValidationError(f"Invalid {field_name} '{raw}': must be a positive integer.")
+
+
+_COMMENT_REF_RE = re.compile(
+    r"^(?:(?:#?\d+(?:#|-))?(?:[cC]-?|[cC]omment-?)|#)?(\d+)$"
+)
+
+
+def format_comment_display_id(comment_id: int) -> str:
+    """Return canonical globally unique human-readable comment identifier (e.g. 'C-42')."""
+    return f"C-{int(comment_id)}"
+
+
+def parse_comment_id(raw: int | str) -> int:
+    """Parse a comment identifier (e.g. 42, '42', '#42', 'C-42', 'c42', 'comment-42', '#5#c42')."""
+    if isinstance(raw, bool):
+        raise ValidationError("Invalid comment_id: must be a positive integer or 'C-N'.")
+    if isinstance(raw, int):
+        if raw <= 0 or raw > MAX_SQLITE_INT:
+            raise ValidationError(f"Invalid comment_id '{raw}': must be a positive integer.")
+        return raw
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        m = _COMMENT_REF_RE.match(cleaned)
+        if m:
+            val = int(m.group(1))
+            if 0 < val <= MAX_SQLITE_INT:
+                return val
+    raise ValidationError(f"Invalid comment_id '{raw}': expected positive integer or 'C-N'.")
 
 
 def validate_summary(raw: str | None) -> str:
@@ -527,10 +555,10 @@ FEATURES_CATALOG: list[dict[str, str]] = [
     },
     {
         "slug": "rich-text-comments",
-        "title": "Rich-Text Comments (Add, Edit, Append, Sync & Delete)",
-        "description": "Adds, lists, edits by comment ID (with edited indicator and timestamp), appends logs/progress, marks [SYNC-POINT] handoff comments, optionally transitions status, supports opt-in --editor in CLI, and deletes rich-text comments on any issue.",
-        "ui_location": "Issue Detail view -> Comments composer, inline Edit/Append editors, and thread",
-        "cli_command": "itrack.py comment add|list|show|edit|append|sync|delete <N> ... [--editor]",
+        "title": "Rich-Text Comments (Paginated Views, Unique C-IDs, Add, Edit, Append, Sync & Delete)",
+        "description": "Adds, paginates (per-issue and workspace-wide), uniquely identifies (`C-<ID>` + deep-link permalink), looks up directly by ID, edits (with edited indicator and timestamp), appends logs/progress, marks [SYNC-POINT] handoff comments, optionally transitions status, supports opt-in --editor in CLI, and deletes rich-text comments.",
+        "ui_location": "Top bar -> Comments tab (nav-comments) & Issue Detail -> Paginated Comments thread with C-<ID> badges",
+        "cli_command": "itrack.py comment list [<N>|--all] [--page N] [--per-page N] | comment show [<N>] <C-ID> | comment add|edit|append|sync|delete <N> ... [--editor]",
     },
     {
         "slug": "activity-audit-log",

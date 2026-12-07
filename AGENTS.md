@@ -13,6 +13,17 @@ This repository dogfoods **iTrack** to track all of its own work (epics, stories
 - **Track Every Change & Link Commits:** Before starting work, search existing issues (`find`/`list`/`next`), create or load the matching ticket (`#N`), move it to `in_progress`, check off checklist items, maintain `[SYNC-POINT]` handoffs when pausing, transition status (`in_review`/`resolved`/`closed`) as appropriate, and reference `Refs #N` / `Fixes #N` / `Closes #N` in commit messages so the installed `.git/hooks/post-commit` hook auto-links commits.
 - **Immutability Exception (This Repo Only):** `--self-learn` forbids editing iTrack source files when dropped into *external host projects*. Inside *this* repository (`ddastoor/itrack`), modifying `itrack_core/`, `itrack.py`, `itrack-server.py`, and `scripts/` is the product work — still NEVER edit files inside `.itrack-dogfood/itrack/` directly; refresh `.itrack-dogfood/` from `dist/itrack-v<VERSION>.zip` after cutting a verified release.
 
+## 100% CLI <-> Web UI Feature Parity (Hard Invariant)
+
+- Every new feature, command, filter, display field, or workflow change MUST maintain **100% feature parity** across:
+  1. Backing storage (`itrack_core/storage.py`) and canonical constants/validators (`itrack_core/models.py`),
+  2. Local REST API (`itrack_core/api.py`) and MCP server (`itrack_core/mcp_server.py` where applicable),
+  3. Headless CLI (`itrack_core/cli.py`, both `--json` and human-readable output),
+  4. Browser Web UI (`itrack_core/ui.py`),
+  5. Self-discovery (`itrack_core/discovery.py`: `--options`, `--self-learn`, `FEATURES_CATALOG`), and
+  6. Unit/CLI tests (`tests/unit_and_cli/`) plus Playwright E2E CLI↔UI parity tests (`tests/ui_e2e/`).
+- Never ship a CLI-only or UI-only user-facing capability without its matching counterpart (except strictly terminal-only `--editor` which corresponds to the Web UI's rich-text editor).
+
 ## Auto-Commit, Push, and Publish GitHub Release After Every Change
 
 Whenever you finish making any change in this repository (code, documentation, tests, scripts, or project-local customizations), automatically verify, bump version, commit, push, and create a new GitHub Release before concluding the task.

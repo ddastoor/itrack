@@ -448,8 +448,16 @@ A self-contained, drop-in issue tracker designed for **both AI agents and humans
    ```
 
 ### What's New in v{version}
-- **Conversational Human-Facing Interface & On-Screen Reporting in `--self-learn` (Fixes #5):** Added explicit guidance in `itrack.py --self-learn` (both the text prompt and `--self-learn --json` `rules.conversational_human_interface`) and `INSTALLATION-INSTRUCTIONS.md` instructing AI agents to act as the human user's natural-language interface to iTrack—translating conversational requests (*"List out the open issues"*, *"Add this as a new issue"*, *"Show me #N"*, *"Mark #N as resolved"*, *"What's next?"*) into live `itrack.py ... --json` CLI calls and displaying clean, human-readable tables, cards, and confirmations directly on screen rather than answering from memory or dumping raw JSON walls.
-- **Prior v1.3.1 / v1.3.0 Capabilities Preserved:** Compiled `.egg` `git-hook install` path resolution fix, self-dogfooding setup, 8-state workflow (`open`, `in_progress`, `in_review`, `blocked`, `on_hold`, `resolved`, `closed`, `canceled`), 8 Agile issue types (`bug`, `feature`, `task`, `improvement`, `todo`, `epic`, `story`, `subtask`), 100% CLI↔Web UI parity, opt-in human CLI `--editor`, single-source-of-truth `--self-learn`, and the full 6-stage QA stack (`scripts/verify_all.py`).
+- **Paginated Comments & Globally Unique Comment Identifiers (`C-<ID>`) with 100% CLI <-> Web UI Parity (Fixes #7):**
+  - Every comment now carries a globally unique human-readable `display_id` (`C-<ID>`) and deep-link `permalink` (`#/issues/<N>#comment-<ID>`), and `parse_comment_id()` accepts `42`, `#42`, `C-42`, `c42`, `comment-42`, or `#5#c42` everywhere across CLI, REST API, storage, and MCP.
+  - Added workspace-wide and per-issue paginated comment listing (`GET /api/comments`, `GET /api/comments/{{comment_id}}`, paginated `GET /api/issues/{{number}}/comments`, CLI `comment list [<N>|--all] [--page N] [--per-page N] [--author U] [--search Q] [--sort-order asc|desc]`, direct 1-arg `comment show <C-ID>`, and MCP tools `itrack_list_comments` & `itrack_get_comment`).
+  - Added a dedicated top-bar **Comments** tab (`#/comments`) in the Web UI with pagination, filters, and direct `C-<ID>` lookup, plus per-issue comment pagination controls, prominent `C-<ID>` badges, Copy ID buttons, deep-link highlight/scroll (`#/issues/<N>#comment-<ID>`), and `C-<ID>` jump support in the header jump box.
+- **Always Include Issue Status During Any Listing (Fixes #6):**
+  - Updated CLI Kanban board output, `--self-learn`, and `INSTALLATION-INSTRUCTIONS.md` so every issue listing (including status-filtered listings like *"List out the open issues"*) always displays each issue's `Status` explicitly alongside `#N`, Type, Priority, and Summary.
+- **Dogfooding Polish (Fixes #3, Fixes #4) & Standing Parity/Discretion Rules:**
+  - Expanded AI coding-agent actor heuristics in `itrack_core/analytics.py` (`antigravity`, `windsurf`, `aider`, `cline`, `roo`, `jules`, `opencode`, `qwen`, `deepseek`).
+  - Updated `install_git_hook()` in `itrack_core/git_tracker.py` to pass `--actor git-hook` so auto-linked commits are attributed cleanly to `git-hook` instead of `anonymous`.
+  - Clarified disk-space discretion for progress comments & screenshots in `--self-learn`, and added a standing **100% CLI <-> Web UI Feature Parity** invariant to `AGENTS.md`.
 
 ### Highlights
 - **Precompiled `.egg` Core:** `itrack_core` is compiled to sourceless `.pyc` bytecode inside `{egg_filename}` and loaded automatically by `itrack.py` and `itrack-server.py` via `zipimport`.

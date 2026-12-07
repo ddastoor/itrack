@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -11,6 +12,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+import pytest
 from playwright.sync_api import Browser, BrowserContext, expect
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -605,3 +607,74 @@ def test_agile_types_saved_view_edit_comment_append_and_status_e2e(
     assert cli_view["filters"] == {"issue_type": "epic"}
     cli_run = ui_env.cli.run_json("view", "run", "roadmap-epics")
     assert [i["number"] for i in cli_run["results"]["items"]] == [1]
+
+
+@pytest.mark.e2e
+def test_paginated_comments_and_unique_comment_ids_cli_ui_parity_e2e(ui_env: LiveUIEnv) -> None:
+    """Verify workspace-wide & per-issue paginated comments and globally unique C-<ID> lookup/jump in Web UI <-> CLI."""
+    page = ui_env.page
+    cli = ui_env.cli
+
+    cli.run_json("create", "--summary", "Comment Thread Alpha", "--description", "Primary thread", "--status", "in_progress")
+    cli.run_json("create", "--summary", "Comment Thread Beta", "--description", "Secondary thread", "--status", "blocked")
+
+    cids_1: list[int] = []
+    for idx in range(1, 13):
+        c = cli.run_json("comment", "add", "1", "--author", "alice" if idx % 2 else "bob", "--body", f"Alpha note {idx}")
+        cids_1.append(c["id"])
+    c_beta = cli.run_json("comment", "add", "2", "--author", "carol", "--body", "Beta milestone note")
+
+    page.goto(ui_env.base_url)
+    expect(page.get_by_test_id("nav-comments")).to_be_visible(timeout=5000)
+
+    # 1. Open top-level All Comments tab (#/comments) and paginate (per_page=5)
+    page.get_by_test_id("nav-comments").click()
+    expect(page.get_by_test_id("comments-view")).to_be_visible(timeout=5000)
+    expect(page.get_by_test_id("comments-all-page-info")).to_contain_text("13 comments total", timeout=5000)
+
+    page.get_by_test_id("comments-all-per-page").select_option("5")
+    expect(page.get_by_test_id("comments-all-page-info")).to_contain_text("Page 1 of 3", timeout=5000)
+    # Newest comment (Beta) appears first with unique C-<ID> badge and issue status badge
+    expect(page.get_by_test_id(f"all-comment-uid-{c_beta['id']}")).to_have_text(f"C-{c_beta['id']}")
+    expect(page.get_by_test_id(f"all-comment-issue-status-{c_beta['id']}")).to_have_text("blocked")
+
+    # Verify page 1 matches CLI comment list --all --page 1 --per-page 5
+    cli_all_p1 = cli.run_json("comment", "list", "--all", "--page", "1", "--per-page", "5")
+    assert len(cli_all_p1["items"]) == 5
+    for item in cli_all_p1["items"]:
+        expect(page.get_by_test_id(f"all-comment-item-{item['id']}")).to_be_visible()
+
+    # Navigate to Page 2 in All Comments
+    page.get_by_test_id("btn-comments-all-next").click()
+    expect(page.get_by_test_id("comments-all-page-info")).to_contain_text("Page 2 of 3", timeout=5000)
+
+    # Direct Jump-to-Comment by unique C-<ID> (target comment #12 on issue #1 -> page 2 of issue #1!)
+    target_cid = cids_1[11]
+    target_uid = f"C-{target_cid}"
+    page.get_by_test_id("comment-lookup-input").fill(target_uid)
+    page.get_by_test_id("btn-comment-lookup").click()
+    expect(page.get_by_test_id("issue-detail-view")).to_be_visible(timeout=5000)
+    expect(page.get_by_test_id("detail-number")).to_have_text("#1")
+    # Automatically landed on page 2 of issue #1's comments (12 total, 10 per page) and highlighted C-12!
+    expect(page.get_by_test_id("issue-comments-page-info")).to_contain_text("Page 2 of 2", timeout=5000)
+    expect(page.get_by_test_id(f"comment-uid-{target_cid}")).to_have_text(target_uid)
+    expect(page.get_by_test_id(f"comment-item-{target_cid}")).to_have_class(re.compile(r"comment-highlight"))
+
+    # Copy ID button updates feedback text
+    page.get_by_test_id(f"btn-copy-comment-id-{target_cid}").click()
+    expect(page.get_by_test_id(f"btn-copy-comment-id-{target_cid}")).to_have_text(f"Copied {target_uid}")
+
+    # Per-issue comment pagination Prev -> Page 1, then switch per-page to 5 -> 3 pages
+    page.get_by_test_id("btn-issue-comments-prev").click()
+    expect(page.get_by_test_id("issue-comments-page-info")).to_contain_text("Page 1 of 2", timeout=5000)
+    expect(page.get_by_test_id(f"comment-uid-{cids_1[0]}")).to_have_text(f"C-{cids_1[0]}")
+    page.get_by_test_id("issue-comments-per-page").select_option("5")
+    expect(page.get_by_test_id("issue-comments-page-info")).to_contain_text("Page 1 of 3", timeout=5000)
+
+    # Header jump box supports jumping directly by unique C-<ID> across issues (jump to Beta's comment)
+    beta_uid = f"C-{c_beta['id']}"
+    page.get_by_test_id("issue-jump-input").fill(beta_uid)
+    page.get_by_test_id("btn-issue-jump").click()
+    expect(page.get_by_test_id("detail-number")).to_have_text("#2", timeout=5000)
+    expect(page.get_by_test_id(f"comment-uid-{c_beta['id']}")).to_have_text(beta_uid)
+    expect(page.get_by_test_id(f"comment-item-{c_beta['id']}")).to_have_class(re.compile(r"comment-highlight"))

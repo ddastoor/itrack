@@ -36,9 +36,11 @@ from itrack_core.models import (
     VALID_VIEW_MODES,
     VERSION,
     ValidationError,
+    format_comment_display_id,
     normalize_filter_bound,
     normalize_label_list,
     normalize_timestamp_utc,
+    parse_comment_id,
     parse_issue_number,
     parse_positive_int,
     sanitize_attachment_filename,
@@ -1378,6 +1380,7 @@ class IssueStore:
         *,
         cur: sqlite3.Cursor | None = None,
         attachments: list[dict[str, Any]] | None = None,
+        issue_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         cid = int(row["id"])
         issue_num = int(row["issue_number"])
@@ -1387,8 +1390,10 @@ class IssueStore:
                 att_list = self._list_attachments_cur(cur, issue_num, comment_id=cid)
             else:
                 att_list = []
-        return {
+        out: dict[str, Any] = {
             "id": cid,
+            "display_id": format_comment_display_id(cid),
+            "permalink": f"#/issues/{issue_num}#comment-{cid}",
             "issue_number": issue_num,
             "author": row["author"],
             "body": row["body"],
@@ -1399,6 +1404,9 @@ class IssueStore:
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
+        if issue_meta is not None:
+            out.update(issue_meta)
+        return out
 
     def _list_comments_cur(self, cur: sqlite3.Cursor, number: int) -> list[dict[str, Any]]:
         rows = cur.execute(
@@ -1528,7 +1536,7 @@ class IssueStore:
         clean_filename = sanitize_attachment_filename(filename)
         if not content:
             raise ValidationError("Attachment content cannot be empty.")
-        cid = parse_positive_int(comment_id, "comment_id") if comment_id is not None else None
+        cid = parse_comment_id(comment_id) if comment_id is not None else None
         actor_clean = _clean_actor(actor)
         clean_desc = validate_optional_text(description) or ""
         mime, safe_ext = _detect_attachment_mime(content, clean_filename, mime_type)
@@ -1615,7 +1623,7 @@ class IssueStore:
         comment_id: int | str | None = None,
     ) -> list[dict[str, Any]]:
         num = parse_issue_number(issue_number)
-        cid = parse_positive_int(comment_id, "comment_id") if comment_id is not None else None
+        cid = parse_comment_id(comment_id) if comment_id is not None else None
         with self._lock:
             cur = self._conn.cursor()
             self._ensure_issue_exists(cur, num)
@@ -1658,7 +1666,7 @@ class IssueStore:
     ) -> dict[str, Any]:
         num = parse_issue_number(issue_number)
         att_id = parse_positive_int(attachment_id, "attachment_id")
-        cid = parse_positive_int(comment_id, "comment_id") if comment_id is not None else None
+        cid = parse_comment_id(comment_id) if comment_id is not None else None
         actor_clean = _clean_actor(actor)
         now = utc_now_iso()
         paths_to_unlink: list[Path] = []
@@ -3250,9 +3258,132 @@ class IssueStore:
             self._ensure_issue_exists(cur, num)
             return self._list_comments_cur(cur, num)
 
+    def list_comments_paginated(
+        self,
+        *,
+        issue_number: int | str | None = None,
+        page: int | str = 1,
+        per_page: int | str = 10,
+        author: str | None = None,
+        search: str | None = None,
+        sort_order: str | None = None,
+        include_archived: bool = False,
+    ) -> dict[str, Any]:
+        """List comments for one issue or across the entire workspace with pagination and filters."""
+        num = parse_issue_number(issue_number) if issue_number is not None else None
+        page_i = parse_positive_int(page, "page")
+        per_page_i = parse_positive_int(per_page, "per_page")
+        if per_page_i > 200:
+            raise ValidationError("per_page cannot exceed 200.")
+        default_order = "asc" if num is not None else "desc"
+        order_clean = validate_sort_order(sort_order if sort_order is not None else default_order)
+        author_clean = validate_optional_text(author)
+        search_clean = validate_optional_text(search)
+
+        with self._lock:
+            cur = self._conn.cursor()
+            if num is not None:
+                self._ensure_issue_exists(cur, num)
+
+            where: list[str] = []
+            params: list[Any] = []
+            if num is not None:
+                where.append("c.issue_number = ?")
+                params.append(num)
+            elif not include_archived:
+                where.append("i.archived = 0")
+
+            if author_clean is not None:
+                where.append("LOWER(c.author) = LOWER(?)")
+                params.append(author_clean)
+
+            if search_clean is not None:
+                like_pat = f"%{search_clean.lower()}%"
+                conds = [
+                    "LOWER(c.body_text) LIKE ?",
+                    "LOWER(c.author) LIKE ?",
+                    "LOWER(i.summary) LIKE ?",
+                    "LOWER('c-' || CAST(c.id AS TEXT)) LIKE ?",
+                    "LOWER('#' || CAST(c.issue_number AS TEXT)) LIKE ?",
+                ]
+                cond_params: list[Any] = [like_pat, like_pat, like_pat, like_pat, like_pat]
+                try:
+                    exact_cid = parse_comment_id(search_clean)
+                    conds.append("c.id = ?")
+                    cond_params.append(exact_cid)
+                except ValidationError:
+                    pass
+                where.append("(" + " OR ".join(conds) + ")")
+                params.extend(cond_params)
+
+            where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+            total = int(
+                cur.execute(
+                    f"SELECT COUNT(*) AS cnt FROM comments c JOIN issues i ON i.number = c.issue_number {where_sql};",
+                    params,
+                ).fetchone()["cnt"]
+            )
+            total_pages = max(1, (total + per_page_i - 1) // per_page_i)
+            clamped_page = min(page_i, total_pages)
+            offset = (clamped_page - 1) * per_page_i
+            order_sql = "ASC" if order_clean == "asc" else "DESC"
+
+            rows = cur.execute(
+                f"""
+                SELECT
+                    c.*,
+                    i.summary AS issue_summary,
+                    i.status AS issue_status,
+                    i.priority AS issue_priority,
+                    i.issue_type AS issue_type,
+                    i.archived AS issue_archived
+                FROM comments c
+                JOIN issues i ON i.number = c.issue_number
+                {where_sql}
+                ORDER BY c.id {order_sql}
+                LIMIT ? OFFSET ?;
+                """,
+                [*params, per_page_i, offset],
+            ).fetchall()
+
+            items: list[dict[str, Any]] = []
+            for r in rows:
+                inum = int(r["issue_number"])
+                items.append(
+                    self._row_to_comment(
+                        r,
+                        cur=cur,
+                        issue_meta={
+                            "issue_display_id": f"#{inum}",
+                            "issue_summary": r["issue_summary"],
+                            "issue_status": r["issue_status"],
+                            "issue_priority": r["issue_priority"],
+                            "issue_type": r["issue_type"],
+                            "issue_archived": bool(r["issue_archived"]),
+                        },
+                    )
+                )
+
+            return {
+                "issue_number": num,
+                "items": items,
+                "comments": items,
+                "total": total,
+                "page": clamped_page,
+                "per_page": per_page_i,
+                "total_pages": total_pages,
+                "has_prev": clamped_page > 1,
+                "has_next": clamped_page < total_pages,
+                "first_page": 1,
+                "prev_page": clamped_page - 1 if clamped_page > 1 else None,
+                "next_page": clamped_page + 1 if clamped_page < total_pages else None,
+                "last_page": total_pages,
+                "sort_order": order_clean,
+            }
+
     def get_comment(self, issue_number: int | str, comment_id: int | str) -> dict[str, Any]:
         num = parse_issue_number(issue_number)
-        cid = parse_positive_int(comment_id, "comment_id")
+        cid = parse_comment_id(comment_id)
         with self._lock:
             cur = self._conn.cursor()
             self._ensure_issue_exists(cur, num)
@@ -3263,6 +3394,42 @@ class IssueStore:
             if crow is None:
                 raise NotFoundError(f"Comment #{cid} on issue #{num} not found.")
             return self._row_to_comment(crow, cur=cur)
+
+    def get_comment_by_id(self, comment_id: int | str) -> dict[str, Any]:
+        """Look up any comment directly by its globally unique comment ID (e.g. 12 or 'C-12')."""
+        cid = parse_comment_id(comment_id)
+        with self._lock:
+            cur = self._conn.cursor()
+            crow = cur.execute(
+                """
+                SELECT
+                    c.*,
+                    i.summary AS issue_summary,
+                    i.status AS issue_status,
+                    i.priority AS issue_priority,
+                    i.issue_type AS issue_type,
+                    i.archived AS issue_archived
+                FROM comments c
+                JOIN issues i ON i.number = c.issue_number
+                WHERE c.id = ?;
+                """,
+                (cid,),
+            ).fetchone()
+            if crow is None:
+                raise NotFoundError(f"Comment {format_comment_display_id(cid)} not found.")
+            inum = int(crow["issue_number"])
+            return self._row_to_comment(
+                crow,
+                cur=cur,
+                issue_meta={
+                    "issue_display_id": f"#{inum}",
+                    "issue_summary": crow["issue_summary"],
+                    "issue_status": crow["issue_status"],
+                    "issue_priority": crow["issue_priority"],
+                    "issue_type": crow["issue_type"],
+                    "issue_archived": bool(crow["issue_archived"]),
+                },
+            )
 
     def _ensure_sync_point_body(self, body: str, *, allow_markdown: bool = True) -> tuple[str, str, list[dict[str, Any]]]:
         """Validate comment body and prepend [SYNC-POINT] marker if not already present."""
@@ -3338,7 +3505,7 @@ class IssueStore:
         mark_edited: bool = True,
     ) -> dict[str, Any]:
         num = parse_issue_number(issue_number)
-        cid = parse_positive_int(comment_id, "comment_id")
+        cid = parse_comment_id(comment_id)
         body_html, body_text, images = validate_mandatory_rich_text(body, field_label="Comment")
         actor_clean = _clean_actor(actor)
         now = utc_now_iso()
@@ -3386,7 +3553,7 @@ class IssueStore:
     ) -> dict[str, Any]:
         """Atomically append rich text onto an existing comment, optionally promoting it to [SYNC-POINT]."""
         num = parse_issue_number(issue_number)
-        cid = parse_positive_int(comment_id, "comment_id")
+        cid = parse_comment_id(comment_id)
         append_html, append_text, _ = validate_mandatory_rich_text(body, field_label="Comment")
         actor_clean = _clean_actor(actor)
         now = utc_now_iso()
@@ -3458,7 +3625,7 @@ class IssueStore:
                 self._ensure_issue_exists(cur, num)
                 target_row: sqlite3.Row | None = None
                 if comment_id is not None:
-                    cid = parse_positive_int(comment_id, "comment_id")
+                    cid = parse_comment_id(comment_id)
                     target_row = cur.execute(
                         "SELECT * FROM comments WHERE id = ? AND issue_number = ?;",
                         (cid, num),
@@ -3544,7 +3711,7 @@ class IssueStore:
         actor: str | None = None,
     ) -> dict[str, Any]:
         num = parse_issue_number(issue_number)
-        cid = parse_positive_int(comment_id, "comment_id")
+        cid = parse_comment_id(comment_id)
         actor_clean = _clean_actor(actor)
         now = utc_now_iso()
         paths_to_unlink: list[Path] = []

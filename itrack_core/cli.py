@@ -480,13 +480,21 @@ def build_parser() -> _ITrackArgumentParser:
     p_cmt_add.add_argument("--status", default=None, help="Optionally transition issue status after posting.")
     p_cmt_add.set_defaults(_handler="comment_add")
 
-    p_cmt_list = cmt_sub.add_parser("list", parents=[global_parent], help="List comments on an issue.")
-    p_cmt_list.add_argument("issue_number", help="Issue number.")
+    p_cmt_list = cmt_sub.add_parser("list", parents=[global_parent], help="List comments for an issue or across all issues (paginated).")
+    p_cmt_list.add_argument("issue_number", nargs="?", default=None, help="Optional issue number (omit or pass --all for all comments).")
+    p_cmt_list.add_argument("--all", dest="all_comments", action="store_true", help="List comments across all issues in the workspace.")
+    p_cmt_list.add_argument("--issue", dest="issue_filter", default=None, help="Filter comments to a specific issue number.")
+    p_cmt_list.add_argument("--page", default=None, help="Page number (1-based).")
+    p_cmt_list.add_argument("--per-page", "--page-size", dest="per_page", default=None, help="Comments per page (default: 10).")
+    p_cmt_list.add_argument("--author", default=None, help="Filter comments by author.")
+    p_cmt_list.add_argument("--search", default=None, help="Filter comments by text, author, issue summary, or C-<ID>.")
+    p_cmt_list.add_argument("--sort-order", default=None, help="Sort order (asc|desc).")
+    p_cmt_list.add_argument("--include-archived", action="store_true", help="Include comments from archived issues when listing all comments.")
     p_cmt_list.set_defaults(_handler="comment_list")
 
-    p_cmt_show = cmt_sub.add_parser("show", parents=[global_parent], help="Show a specific comment.")
-    p_cmt_show.add_argument("issue_number", help="Issue number.")
-    p_cmt_show.add_argument("comment_id", help="Comment ID.")
+    p_cmt_show = cmt_sub.add_parser("show", parents=[global_parent], help="Show a specific comment by globally unique C-<ID> or <issue_number> <comment_id>.")
+    p_cmt_show.add_argument("target", help="Globally unique comment ID (e.g. C-4 or 4) OR issue number when paired with comment_id.")
+    p_cmt_show.add_argument("comment_id", nargs="?", default=None, help="Optional comment ID when first argument is an issue number.")
     p_cmt_show.set_defaults(_handler="comment_show")
 
     p_cmt_edit = cmt_sub.add_parser("edit", parents=[global_parent], help="Edit an existing rich-text comment.")
@@ -1157,7 +1165,8 @@ def _print_issue_detail_human(issue: dict[str, Any]) -> None:
     if comments:
         for c in comments:
             edited = f" [edited {c['updated_at']}]" if c.get("is_edited") else ""
-            lines.append(f"  Comment #{c['id']} by {c['author']} ({c['created_at']}){edited}:")
+            c_uid = c.get("display_id") or f"C-{c['id']}"
+            lines.append(f"  [{c_uid}] Comment #{c['id']} by {c['author']} ({c['created_at']}){edited}:")
             rendered = render_rich_html_for_cli(c.get("body", ""))
             for rline in rendered.splitlines() or [""]:
                 lines.append(f"    {rline}")
@@ -2203,15 +2212,67 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 return 0
 
             if handler == "comment_list":
-                num = parse_issue_number(args.issue_number)
-                cmts = store.list_comments(num)
-                if json_mode:
-                    _print_json({"issue_number": num, "comments": cmts})
+                if args.issue_number is not None and args.issue_filter is not None:
+                    raise ValidationError("Specify either positional <issue_number> or --issue, not both.")
+                if args.all_comments and (args.issue_number is not None or args.issue_filter is not None):
+                    raise ValidationError("Cannot combine --all with an issue number filter.")
+                target_issue_raw = args.issue_number if args.issue_number is not None else args.issue_filter
+                has_query = any(
+                    v is not None and v != ""
+                    for v in (args.page, args.per_page, args.author, args.search, args.sort_order)
+                )
+                if target_issue_raw is not None and not has_query and not args.all_comments:
+                    num = parse_issue_number(target_issue_raw)
+                    cmts = store.list_comments(num)
+                    total = len(cmts)
+                    payload: dict[str, Any] = {
+                        "issue_number": num,
+                        "items": cmts,
+                        "comments": cmts,
+                        "total": total,
+                        "page": 1,
+                        "per_page": max(total, 1),
+                        "total_pages": 1,
+                        "has_prev": False,
+                        "has_next": False,
+                        "first_page": 1,
+                        "prev_page": None,
+                        "next_page": None,
+                        "last_page": 1,
+                        "sort_order": "asc",
+                    }
                 else:
-                    sys.stdout.write(f"Comments for #{num} ({len(cmts)}):\n")
-                    for c in cmts:
+                    payload = store.list_comments_paginated(
+                        issue_number=target_issue_raw,
+                        page=args.page or 1,
+                        per_page=args.per_page or 10,
+                        author=args.author,
+                        search=args.search,
+                        sort_order=args.sort_order,
+                        include_archived=bool(args.include_archived),
+                    )
+                if json_mode:
+                    _print_json(payload)
+                else:
+                    cmts_out = payload["items"]
+                    scope_label = f"for #{payload['issue_number']}" if payload["issue_number"] is not None else "(All Issues)"
+                    sys.stdout.write(
+                        f"Comments {scope_label} "
+                        f"(Page {payload['page']} of {payload['total_pages']}, showing {len(cmts_out)} of {payload['total']} total):\n"
+                    )
+                    if not cmts_out:
+                        sys.stdout.write("  No matching comments found.\n")
+                    for c in cmts_out:
                         edited = f" [edited {c['updated_at']}]" if c.get("is_edited") else ""
-                        sys.stdout.write(f"  Comment #{c['id']} by {c['author']} ({c['created_at']}){edited}:\n")
+                        c_uid = c.get("display_id") or f"C-{c['id']}"
+                        issue_ctx = ""
+                        if payload["issue_number"] is None:
+                            i_st = c.get("issue_status") or "unknown"
+                            i_sum = c.get("issue_summary") or ""
+                            issue_ctx = f" on #{c['issue_number']} [{i_st}] {i_sum} —"
+                        sys.stdout.write(
+                            f"  [{c_uid}] Comment #{c['id']}{issue_ctx} by {c['author']} ({c['created_at']}){edited}:\n"
+                        )
                         for line in render_rich_html_for_cli(c["body"]).splitlines() or [""]:
                             sys.stdout.write(f"    {line}\n")
                         for catt in c.get("attachments", []):
@@ -2219,13 +2280,18 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 return 0
 
             if handler == "comment_show":
-                cmt = store.get_comment(args.issue_number, args.comment_id)
+                if args.comment_id is None:
+                    cmt = store.get_comment_by_id(args.target)
+                else:
+                    cmt = store.get_comment(args.target, args.comment_id)
                 if json_mode:
                     _print_json(cmt)
                 else:
                     edited = f" [edited {cmt['updated_at']}]" if cmt.get("is_edited") else ""
+                    c_uid = cmt.get("display_id") or f"C-{cmt['id']}"
+                    st_ctx = f" [{cmt['issue_status']}]" if cmt.get("issue_status") else ""
                     sys.stdout.write(
-                        f"Comment #{cmt['id']} on #{cmt['issue_number']} by {cmt['author']} ({cmt['created_at']}){edited}:\n"
+                        f"[{c_uid}] Comment #{cmt['id']} on #{cmt['issue_number']}{st_ctx} by {cmt['author']} ({cmt['created_at']}){edited}:\n"
                         f"{render_rich_html_for_cli(cmt['body'])}\n"
                     )
                     for catt in cmt.get("attachments", []):
@@ -2848,7 +2914,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         col = board["columns"][st]
                         sys.stdout.write(f"  [{st}] ({len(col)}):\n")
                         for it in col:
-                            sys.stdout.write(f"    {it['display_id']} [{it['priority']}] {it['summary']}\n")
+                            sys.stdout.write(f"    {it['display_id']} [{it['status']} | {it['priority']}] {it['summary']}\n")
                 return 0
 
             if handler == "graph":

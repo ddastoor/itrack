@@ -608,10 +608,69 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
     async def delete_relationship_endpoint(number: str, relationship_id: int) -> dict[str, Any]:
         return store.remove_relationship(number, relationship_id=relationship_id)
 
+    @app.get("/api/comments")
+    async def list_all_comments_endpoint(
+        page: str = Query("1"),
+        per_page: str = Query("10"),
+        issue_number: str | None = Query(None),
+        author: str | None = Query(None),
+        search: str | None = Query(None),
+        sort_order: str | None = Query(None),
+        include_archived: bool = Query(False),
+    ) -> dict[str, Any]:
+        issue_arg = issue_number if (issue_number is not None and issue_number.strip() != "") else None
+        return store.list_comments_paginated(
+            issue_number=issue_arg,
+            page=page,
+            per_page=per_page,
+            author=author,
+            search=search,
+            sort_order=sort_order,
+            include_archived=include_archived,
+        )
+
+    @app.get("/api/comments/{comment_id}")
+    async def get_comment_by_id_endpoint(comment_id: str) -> dict[str, Any]:
+        return store.get_comment_by_id(comment_id)
+
     @app.get("/api/issues/{number}/comments")
-    async def list_comments_endpoint(number: str) -> dict[str, Any]:
+    async def list_comments_endpoint(
+        number: str,
+        page: str | None = Query(None),
+        per_page: str | None = Query(None),
+        author: str | None = Query(None),
+        search: str | None = Query(None),
+        sort_order: str | None = Query(None),
+    ) -> dict[str, Any]:
+        has_query = any(v is not None and v != "" for v in (page, per_page, author, search, sort_order))
+        if has_query:
+            return store.list_comments_paginated(
+                issue_number=number,
+                page=page or "1",
+                per_page=per_page or "10",
+                author=author,
+                search=search,
+                sort_order=sort_order,
+            )
         issue = store.get_issue(number)
-        return {"issue_number": issue["number"], "comments": issue["comments"]}
+        cmts = issue["comments"]
+        total = len(cmts)
+        return {
+            "issue_number": issue["number"],
+            "items": cmts,
+            "comments": cmts,
+            "total": total,
+            "page": 1,
+            "per_page": max(total, 1),
+            "total_pages": 1,
+            "has_prev": False,
+            "has_next": False,
+            "first_page": 1,
+            "prev_page": None,
+            "next_page": None,
+            "last_page": 1,
+            "sort_order": "asc",
+        }
 
     @app.post("/api/issues/{number}/comments", status_code=201)
     async def add_comment_endpoint(number: str, request: Request) -> dict[str, Any]:

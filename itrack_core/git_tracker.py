@@ -292,7 +292,16 @@ def install_git_hook(
     else:
         script_path = _resolve_default_itrack_script()
     py_exe = sys.executable or "python3"
-    cmd_parts = [shlex.quote(py_exe), "-B", shlex.quote(str(script_path)), "git-sync", "--repo", shlex.quote(str(repo_root))]
+    cmd_parts = [
+        shlex.quote(py_exe),
+        "-B",
+        shlex.quote(str(script_path)),
+        "git-sync",
+        "--repo",
+        shlex.quote(str(repo_root)),
+        "--actor",
+        "git-hook",
+    ]
     if data_dir is not None:
         cmd_parts.extend(["--data-dir", shlex.quote(str(Path(data_dir).expanduser().resolve()))])
     cmd_parts.extend(["--limit", "20", "--json", ">/dev/null", "2>&1", "||", "true"])

@@ -426,6 +426,17 @@ _SPA_HTML = r"""<!DOCTYPE html>
     border-color: #f59e0b;
     background: #fffbeb;
   }
+  .comment-card.comment-highlight {
+    border-color: var(--primary);
+    box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.25);
+  }
+  .comment-uid-badge {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-weight: 700;
+    background: var(--surface-muted);
+    color: var(--primary);
+    border: 1px solid var(--border);
+  }
   .sync-banner {
     background: #fffbeb;
     border: 1px solid #f59e0b;
@@ -552,6 +563,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
       <div class="nav-group">
         <button class="btn btn-nav" data-testid="nav-issues">Issues</button>
         <button class="btn btn-nav" data-testid="nav-board">Board</button>
+        <button class="btn btn-nav" data-testid="nav-comments">Comments</button>
         <button class="btn btn-nav" data-testid="nav-stats">Stats</button>
         <button class="btn btn-nav" data-testid="nav-labels">Labels</button>
         <button class="btn btn-nav" data-testid="nav-export-import">Export / Import</button>
@@ -565,7 +577,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
       <button class="btn btn-nav" data-testid="btn-git-sync-header" title="Scan Git Commits">Git Sync</button>
       <button class="btn btn-nav" data-testid="btn-claim-next" title="Claim Top Ready Issue">Claim Next</button>
       <div class="jump-box">
-        <input type="text" data-testid="issue-jump-input" placeholder="#1" aria-label="Jump to issue number" />
+        <input type="text" data-testid="issue-jump-input" placeholder="#1 or C-1" aria-label="Jump to issue number or comment ID" />
         <button class="btn btn-nav" data-testid="btn-issue-jump">Go</button>
       </div>
       <button class="btn" data-testid="btn-new-todo" style="background:#7c3aed; color:#fff;">+ Todo</button>
@@ -852,6 +864,68 @@ _SPA_HTML = r"""<!DOCTYPE html>
       </div>
     </section>
 
+    <!-- ALL COMMENTS VIEW (PAGINATED) -->
+    <section id="comments-view" class="hidden" data-testid="comments-view">
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px;">
+          <h2 style="margin:0;">All Comments</h2>
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+            <input type="text" data-testid="comment-lookup-input" placeholder="Lookup C-1 or 1" aria-label="Lookup comment by unique ID" style="width:150px;" />
+            <button type="button" class="btn btn-sm btn-primary" data-testid="btn-comment-lookup">Jump to Comment</button>
+          </div>
+        </div>
+        <div class="filters-grid" style="margin-bottom:10px;">
+          <div class="field-group">
+            <label>Search</label>
+            <input type="text" data-testid="comments-all-search" placeholder="Text, author, issue, or C-1..." />
+          </div>
+          <div class="field-group">
+            <label>Issue #</label>
+            <input type="text" data-testid="comments-all-issue-filter" placeholder="e.g. 1" />
+          </div>
+          <div class="field-group">
+            <label>Author</label>
+            <input type="text" data-testid="comments-all-author-filter" placeholder="Author name" />
+          </div>
+          <div class="field-group">
+            <label>Sort Order</label>
+            <select data-testid="comments-all-sort-select">
+              <option value="desc">Newest first</option>
+              <option value="asc">Oldest first</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label>Per Page</label>
+            <select data-testid="comments-all-per-page">
+              <option value="5">5</option>
+              <option value="10" selected>10</option>
+              <option value="20">20</option>
+              <option value="50">50</option>
+            </select>
+          </div>
+          <div class="field-group" style="justify-content:flex-end;">
+            <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer; font-size:12px;">
+              <input type="checkbox" data-testid="comments-all-include-archived" /> Include archived issues
+            </label>
+          </div>
+        </div>
+        <div class="filter-actions" style="margin-bottom:12px;">
+          <button type="button" class="btn btn-primary btn-sm" data-testid="btn-comments-all-apply">Apply</button>
+          <button type="button" class="btn btn-sm" data-testid="btn-comments-all-reset">Reset</button>
+        </div>
+        <div data-testid="comments-all-list"></div>
+        <div class="pagination-bar" data-testid="comments-all-pagination" style="margin-top:12px;">
+          <div class="mono" style="font-size:12px;" data-testid="comments-all-page-info">Page 1 of 1 (0 total)</div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button type="button" class="btn btn-sm" data-testid="btn-comments-all-first">First</button>
+            <button type="button" class="btn btn-sm" data-testid="btn-comments-all-prev">Prev</button>
+            <button type="button" class="btn btn-sm" data-testid="btn-comments-all-next">Next</button>
+            <button type="button" class="btn btn-sm" data-testid="btn-comments-all-last">Last</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- DETAIL VIEW -->
     <section id="detail-view" class="hidden" data-testid="issue-detail-view">
       <div class="card">
@@ -1103,8 +1177,31 @@ _SPA_HTML = r"""<!DOCTYPE html>
           </div>
         </section>
 
-        <h3 style="margin-top:22px;">Comments</h3>
-        <div data-testid="comments-list"></div>
+        <div style="margin-top:22px; display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;" data-testid="issue-comments-controls">
+          <h3 style="margin:0;" data-testid="issue-comments-heading">Comments</h3>
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+            <span class="mono" style="font-size:12px; color:var(--muted);" data-testid="issue-comments-page-info"></span>
+            <label style="font-size:12px; color:var(--muted); display:inline-flex; align-items:center; gap:4px;">
+              Per page
+              <select data-testid="issue-comments-per-page" aria-label="Comments per page" style="width:auto;">
+                <option value="5">5</option>
+                <option value="10" selected>10</option>
+                <option value="20">20</option>
+                <option value="50">50</option>
+                <option value="all">All</option>
+              </select>
+            </label>
+          </div>
+        </div>
+        <div data-testid="comments-list" style="margin-top:8px;"></div>
+        <div class="pagination-bar hidden" data-testid="issue-comments-pagination" style="margin-top:8px;">
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button type="button" class="btn btn-sm" data-testid="btn-issue-comments-first">First</button>
+            <button type="button" class="btn btn-sm" data-testid="btn-issue-comments-prev">Prev</button>
+            <button type="button" class="btn btn-sm" data-testid="btn-issue-comments-next">Next</button>
+            <button type="button" class="btn btn-sm" data-testid="btn-issue-comments-last">Last</button>
+          </div>
+        </div>
 
         <div class="card" style="background:var(--surface-muted); margin-top:12px;">
           <h4 style="margin:0 0 8px;">Add Rich-Text Comment</h4>
@@ -1412,6 +1509,17 @@ _SPA_HTML = r"""<!DOCTYPE html>
     currentIssue: null,
     editingCommentId: null,
     appendingCommentId: null,
+    issueCommentsPage: 1,
+    issueCommentsPerPage: "10",
+    highlightedCommentId: null,
+    commentsAllPage: 1,
+    commentsAllPerPage: 10,
+    commentsAllIssue: "",
+    commentsAllAuthor: "",
+    commentsAllSearch: "",
+    commentsAllSort: "desc",
+    commentsAllIncludeArchived: false,
+    commentsAllReqSeq: 0,
     editingViewRef: null,
     gitHookInstalled: false,
     gitHookAvailable: false,
@@ -2461,7 +2569,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
   }
 
   function showOnlySection(sectionId) {
-    ["#list-view", "#board-view", "#stats-view", "#detail-view"].forEach((id) => {
+    ["#list-view", "#board-view", "#stats-view", "#comments-view", "#detail-view"].forEach((id) => {
       const el = qs(id);
       if (el) {
         if (id === sectionId) el.classList.remove("hidden");
@@ -2501,6 +2609,113 @@ _SPA_HTML = r"""<!DOCTYPE html>
     state.currentIssue = null;
     if (!opts.skipHash) setHashRoute("#/stats");
     loadStats();
+  }
+
+  function showCommentsView(opts = {}) {
+    state.detailReqSeq += 1;
+    state.activeView = "comments";
+    clearNotFoundError();
+    resetDetailTransientState(true);
+    showOnlySection("#comments-view");
+    state.currentIssue = null;
+    if (!opts.skipHash) setHashRoute("#/comments");
+    loadAllComments();
+  }
+
+  function copyCommentUidToClipboard(uid, btnEl) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(uid).catch(() => {});
+    }
+    if (btnEl) {
+      const orig = btnEl.textContent;
+      btnEl.textContent = `Copied ${uid}`;
+      setTimeout(() => {
+        btnEl.textContent = orig;
+      }, 1500);
+    }
+  }
+
+  async function jumpToCommentById(rawId) {
+    clearGlobalError();
+    clearNotFoundError();
+    const cleaned = String(rawId ?? "").trim();
+    if (!cleaned) {
+      showNotFoundError("Enter a comment ID (e.g. C-1 or 1) to look up.");
+      return;
+    }
+    try {
+      const cmt = await apiFetch(`/api/comments/${encodeURIComponent(cleaned)}`);
+      await openIssueDetail(cmt.issue_number, { highlightCommentId: cmt.id });
+    } catch (err) {
+      showNotFoundError(err.message);
+    }
+  }
+
+  async function loadAllComments() {
+    clearGlobalError();
+    const seq = ++state.commentsAllReqSeq;
+    const params = new URLSearchParams();
+    params.set("page", String(state.commentsAllPage));
+    params.set("per_page", String(state.commentsAllPerPage));
+    params.set("sort_order", state.commentsAllSort || "desc");
+    if (state.commentsAllIssue) params.set("issue_number", state.commentsAllIssue);
+    if (state.commentsAllAuthor) params.set("author", state.commentsAllAuthor);
+    if (state.commentsAllSearch) params.set("search", state.commentsAllSearch);
+    if (state.commentsAllIncludeArchived) params.set("include_archived", "true");
+    try {
+      const data = await apiFetch(`/api/comments?${params.toString()}`);
+      if (seq !== state.commentsAllReqSeq) return;
+      state.commentsAllPage = data.page;
+      const host = byTestId("comments-all-list");
+      host.innerHTML = "";
+      const items = data.items || [];
+      if (!items.length) {
+        host.innerHTML = `<div style="color:var(--muted); padding:12px;">No matching comments found.</div>`;
+      }
+      for (const c of items) {
+        const uid = c.display_id || `C-${c.id}`;
+        const isSync = String(c.body_text ?? "").toLowerCase().includes("[sync-point]");
+        const card = document.createElement("div");
+        card.id = `all-comment-${c.id}`;
+        card.className = isSync ? "comment-card comment-sync" : "comment-card";
+        card.setAttribute("data-testid", `all-comment-item-${c.id}`);
+        card.innerHTML = `
+          <div class="comment-head">
+            <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+              <span class="badge comment-uid-badge" data-testid="all-comment-uid-${c.id}">${esc(uid)}</span>
+              <a class="clickable-link" data-testid="all-comment-open-${c.id}">${esc(c.issue_display_id || "#" + c.issue_number)}</a>
+              <span class="badge status-${esc(c.issue_status || "open")}" data-testid="all-comment-issue-status-${c.id}">${esc(c.issue_status || "open")}</span>
+              <span style="font-size:13px; color:var(--muted);">${esc(c.issue_summary || "")}</span>
+              &bull; <strong data-testid="all-comment-author-${c.id}">${esc(c.author)}</strong>
+              &bull; <span class="mono" style="font-size:12px;">${esc(c.created_at)}</span>
+              ${isSync ? `<span class="badge badge-sync">[SYNC-POINT]</span>` : ""}
+              ${c.is_edited ? `<span class="badge">edited</span>` : ""}
+            </div>
+            <div style="display:flex; gap:6px;">
+              <button type="button" class="btn btn-sm" data-testid="btn-copy-all-comment-id-${c.id}">Copy ID</button>
+              <button type="button" class="btn btn-sm btn-primary" data-testid="btn-open-all-comment-${c.id}">Open</button>
+            </div>
+          </div>
+          <div class="rich-rendered" data-testid="all-comment-body-${c.id}">${sanitizeClientHtml(c.body || "")}</div>
+        `;
+        const openHandler = () => openIssueDetail(c.issue_number, { highlightCommentId: c.id });
+        byTestId(`all-comment-open-${c.id}`, card).addEventListener("click", openHandler);
+        byTestId(`btn-open-all-comment-${c.id}`, card).addEventListener("click", openHandler);
+        const copyBtn = byTestId(`btn-copy-all-comment-id-${c.id}`, card);
+        copyBtn.addEventListener("click", () => copyCommentUidToClipboard(uid, copyBtn));
+        host.appendChild(card);
+      }
+      byTestId("comments-all-page-info").textContent =
+        `Page ${data.page} of ${data.total_pages} (${data.total} comment${data.total === 1 ? "" : "s"} total)`;
+      byTestId("btn-comments-all-first").disabled = !data.has_prev;
+      byTestId("btn-comments-all-prev").disabled = !data.has_prev;
+      byTestId("btn-comments-all-next").disabled = !data.has_next;
+      byTestId("btn-comments-all-last").disabled = !data.has_next;
+      byTestId("btn-comments-all-last").dataset.lastPage = String(data.last_page);
+    } catch (err) {
+      if (seq !== state.commentsAllReqSeq) return;
+      showGlobalError(err.message);
+    }
   }
 
   // ------------------------------------------------------------------
@@ -2571,6 +2786,10 @@ _SPA_HTML = r"""<!DOCTYPE html>
       showNotFoundError("Enter an issue number to look up.");
       return;
     }
+    if (/^(?:(?:#?\d+(?:#|-))?(?:[cC]-?|[cC]omment-?))\d+$/.test(raw)) {
+      await jumpToCommentById(raw);
+      return;
+    }
     const seq = ++state.detailReqSeq;
     try {
       const issue = await apiFetch(`/api/issues/${encodeURIComponent(raw)}`);
@@ -2578,8 +2797,13 @@ _SPA_HTML = r"""<!DOCTYPE html>
       const isDifferentIssue = state.currentIssue !== null && state.currentIssue.number !== issue.number;
       if (isDifferentIssue && !opts.preserveTransient) {
         resetDetailTransientState(true);
+        state.issueCommentsPage = 1;
+        state.highlightedCommentId = null;
       } else if (!isDifferentIssue) {
         pruneStaleMarkedAttachments(issue);
+      }
+      if (opts.highlightCommentId !== undefined) {
+        state.highlightedCommentId = opts.highlightCommentId ? Number(opts.highlightCommentId) : null;
       }
       renderIssueDetail(issue);
       if (!isDifferentIssue) {
@@ -2587,7 +2811,16 @@ _SPA_HTML = r"""<!DOCTYPE html>
       }
       state.activeView = "detail";
       showOnlySection("#detail-view");
-      if (!opts.skipHash) setHashRoute(`#/issues/${issue.number}`);
+      const hashTarget = state.highlightedCommentId
+        ? `#/issues/${issue.number}#comment-${state.highlightedCommentId}`
+        : `#/issues/${issue.number}`;
+      if (!opts.skipHash) setHashRoute(hashTarget);
+      if (state.highlightedCommentId) {
+        const cEl = document.getElementById(`comment-${state.highlightedCommentId}`);
+        if (cEl && typeof cEl.scrollIntoView === "function") {
+          cEl.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+      }
     } catch (err) {
       if (seq !== state.detailReqSeq) return;
       showNotFoundError(err.message);
@@ -2802,12 +3035,59 @@ _SPA_HTML = r"""<!DOCTYPE html>
         preservedAppendError = activeAppErr.textContent;
       }
     }
+    const allComments = issue.comments || [];
+    const totalComments = allComments.length;
+    const perPageVal = state.issueCommentsPerPage === "all" ? Math.max(totalComments, 1) : Math.max(1, Number(state.issueCommentsPerPage) || 10);
+    const totalCommentPages = Math.max(1, Math.ceil(totalComments / perPageVal));
+    const focusCid = state.editingCommentId || state.appendingCommentId || state.highlightedCommentId;
+    if (focusCid) {
+      const focusIdx = allComments.findIndex((cm) => cm.id === focusCid);
+      if (focusIdx >= 0) {
+        state.issueCommentsPage = Math.floor(focusIdx / perPageVal) + 1;
+      }
+    }
+    state.issueCommentsPage = Math.min(Math.max(1, state.issueCommentsPage), totalCommentPages);
+    const startIdx = (state.issueCommentsPage - 1) * perPageVal;
+    const visibleComments = state.issueCommentsPerPage === "all"
+      ? allComments
+      : allComments.slice(startIdx, startIdx + perPageVal);
+
+    const headingEl = byTestId("issue-comments-heading");
+    if (headingEl) headingEl.textContent = `Comments (${totalComments})`;
+    const pageInfoEl = byTestId("issue-comments-page-info");
+    if (pageInfoEl) {
+      pageInfoEl.textContent = totalComments === 0
+        ? "0 comments"
+        : `Page ${state.issueCommentsPage} of ${totalCommentPages} (showing ${startIdx + 1}-${startIdx + visibleComments.length} of ${totalComments})`;
+    }
+    const perPageSel = byTestId("issue-comments-per-page");
+    if (perPageSel) perPageSel.value = String(state.issueCommentsPerPage);
+    const cmtPagBar = byTestId("issue-comments-pagination");
+    if (cmtPagBar) {
+      if (totalCommentPages > 1) {
+        cmtPagBar.classList.remove("hidden");
+        byTestId("btn-issue-comments-first").disabled = state.issueCommentsPage <= 1;
+        byTestId("btn-issue-comments-prev").disabled = state.issueCommentsPage <= 1;
+        byTestId("btn-issue-comments-next").disabled = state.issueCommentsPage >= totalCommentPages;
+        byTestId("btn-issue-comments-last").disabled = state.issueCommentsPage >= totalCommentPages;
+        byTestId("btn-issue-comments-last").dataset.lastPage = String(totalCommentPages);
+      } else {
+        cmtPagBar.classList.add("hidden");
+      }
+    }
+
     const cmtHost = byTestId("comments-list");
     cmtHost.innerHTML = "";
-    for (const c of issue.comments || []) {
+    for (const c of visibleComments) {
       const isSync = String(c.body_text ?? "").toLowerCase().includes("[sync-point]");
+      const isHighlighted = state.highlightedCommentId === c.id;
+      const uid = c.display_id || `C-${c.id}`;
       const card = document.createElement("div");
-      card.className = isSync ? "comment-card comment-sync" : "comment-card";
+      card.id = `comment-${c.id}`;
+      const classes = ["comment-card"];
+      if (isSync) classes.push("comment-sync");
+      if (isHighlighted) classes.push("comment-highlight");
+      card.className = classes.join(" ");
       card.setAttribute("data-testid", `comment-item-${c.id}`);
       const isEditing = state.editingCommentId === c.id;
       const isAppending = state.appendingCommentId === c.id;
@@ -2816,13 +3096,15 @@ _SPA_HTML = r"""<!DOCTYPE html>
       const cAtts = c.attachments || [];
       card.innerHTML = `
         <div class="comment-head">
-          <div>
+          <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+            <span class="badge comment-uid-badge" data-testid="comment-uid-${c.id}" title="Globally unique comment ID">${esc(uid)}</span>
             <strong data-testid="comment-author-${c.id}">${esc(c.author)}</strong>
             &bull; <span class="mono" data-testid="comment-created-at-${c.id}">${esc(c.created_at)}</span>
             ${isSync ? `<span class="badge badge-sync" data-testid="comment-sync-badge-${c.id}">[SYNC-POINT]</span>` : ""}
             ${c.is_edited ? `<span class="badge" data-testid="comment-edited-indicator-${c.id}">edited ${esc(c.updated_at)}</span>` : ""}
           </div>
-          <div style="display:flex; gap:6px;">
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button type="button" class="btn btn-sm" data-testid="btn-copy-comment-id-${c.id}" title="Copy unique comment ID">Copy ID</button>
             <button type="button" class="btn btn-sm" data-testid="btn-edit-comment-${c.id}">Edit</button>
             <button type="button" class="btn btn-sm" data-testid="btn-append-comment-${c.id}">Append</button>
             <button type="button" class="btn btn-danger btn-sm" data-testid="btn-delete-comment-${c.id}">Delete</button>
@@ -2886,6 +3168,11 @@ _SPA_HTML = r"""<!DOCTYPE html>
           </div>
         </div>
       `;
+
+      const cCopyBtn = byTestId(`btn-copy-comment-id-${c.id}`, card);
+      if (cCopyBtn) {
+        cCopyBtn.addEventListener("click", () => copyCommentUidToClipboard(uid, cCopyBtn));
+      }
 
       const cAttHost = byTestId(`comment-attachments-${c.id}`, card);
       for (const att of cAtts) {
@@ -3723,13 +4010,20 @@ _SPA_HTML = r"""<!DOCTYPE html>
 
   function routeFromHash() {
     const h = window.location.hash || "";
-    const issueMatch = h.match(/^#\/issues\/(\d+)$/);
+    const issueMatch = h.match(/^#\/issues\/(\d+)(?:#comment-(\d+))?$/);
     if (issueMatch) {
-      openIssueDetail(issueMatch[1], { skipHash: true });
+      openIssueDetail(issueMatch[1], {
+        skipHash: true,
+        highlightCommentId: issueMatch[2] ? Number(issueMatch[2]) : null,
+      });
       return true;
     }
     if (h === "#/board") {
       showBoardView({ skipHash: true });
+      return true;
+    }
+    if (h === "#/comments") {
+      showCommentsView({ skipHash: true });
       return true;
     }
     if (h === "#/stats") {
@@ -3793,6 +4087,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         loadSavedViews();
         if (state.activeView === "list") loadIssues();
         else if (state.activeView === "board") loadBoard();
+        else if (state.activeView === "comments") loadAllComments();
         else if (state.activeView === "stats") loadStats();
         else if (state.activeView === "detail" && state.currentIssue) {
           const editIssueOpen = !byTestId("edit-issue-form").classList.contains("hidden");
@@ -3976,8 +4271,102 @@ _SPA_HTML = r"""<!DOCTYPE html>
 
     byTestId("nav-issues").addEventListener("click", () => showListView());
     byTestId("nav-board").addEventListener("click", () => showBoardView());
+    byTestId("nav-comments").addEventListener("click", () => showCommentsView());
     byTestId("nav-stats").addEventListener("click", () => showStatsView());
     byTestId("btn-back-to-list").addEventListener("click", () => showListView());
+
+    // Per-issue comment pagination controls
+    byTestId("issue-comments-per-page").addEventListener("change", (e) => {
+      state.issueCommentsPerPage = e.target.value || "10";
+      state.issueCommentsPage = 1;
+      state.highlightedCommentId = null;
+      if (state.currentIssue) renderIssueDetail(state.currentIssue);
+    });
+    byTestId("btn-issue-comments-first").addEventListener("click", () => {
+      state.issueCommentsPage = 1;
+      state.highlightedCommentId = null;
+      if (state.currentIssue) renderIssueDetail(state.currentIssue);
+    });
+    byTestId("btn-issue-comments-prev").addEventListener("click", () => {
+      state.issueCommentsPage = Math.max(1, state.issueCommentsPage - 1);
+      state.highlightedCommentId = null;
+      if (state.currentIssue) renderIssueDetail(state.currentIssue);
+    });
+    byTestId("btn-issue-comments-next").addEventListener("click", () => {
+      state.issueCommentsPage += 1;
+      state.highlightedCommentId = null;
+      if (state.currentIssue) renderIssueDetail(state.currentIssue);
+    });
+    byTestId("btn-issue-comments-last").addEventListener("click", (e) => {
+      state.issueCommentsPage = Number(e.currentTarget.dataset.lastPage) || 1;
+      state.highlightedCommentId = null;
+      if (state.currentIssue) renderIssueDetail(state.currentIssue);
+    });
+
+    // Workspace-wide paginated All Comments view controls
+    const syncAllCommentsFilters = () => {
+      state.commentsAllSearch = byTestId("comments-all-search").value.trim();
+      state.commentsAllIssue = byTestId("comments-all-issue-filter").value.trim();
+      state.commentsAllAuthor = byTestId("comments-all-author-filter").value.trim();
+      state.commentsAllSort = byTestId("comments-all-sort-select").value || "desc";
+      state.commentsAllPerPage = Number(byTestId("comments-all-per-page").value) || 10;
+      state.commentsAllIncludeArchived = Boolean(byTestId("comments-all-include-archived").checked);
+    };
+    byTestId("btn-comments-all-apply").addEventListener("click", () => {
+      state.commentsAllPage = 1;
+      syncAllCommentsFilters();
+      loadAllComments();
+    });
+    byTestId("comments-all-search").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        state.commentsAllPage = 1;
+        syncAllCommentsFilters();
+        loadAllComments();
+      }
+    });
+    byTestId("comments-all-per-page").addEventListener("change", () => {
+      state.commentsAllPage = 1;
+      syncAllCommentsFilters();
+      loadAllComments();
+    });
+    byTestId("comments-all-sort-select").addEventListener("change", () => {
+      state.commentsAllPage = 1;
+      syncAllCommentsFilters();
+      loadAllComments();
+    });
+    byTestId("btn-comments-all-reset").addEventListener("click", () => {
+      byTestId("comments-all-search").value = "";
+      byTestId("comments-all-issue-filter").value = "";
+      byTestId("comments-all-author-filter").value = "";
+      byTestId("comments-all-sort-select").value = "desc";
+      byTestId("comments-all-per-page").value = "10";
+      byTestId("comments-all-include-archived").checked = false;
+      state.commentsAllPage = 1;
+      syncAllCommentsFilters();
+      loadAllComments();
+    });
+    byTestId("btn-comments-all-first").addEventListener("click", () => {
+      state.commentsAllPage = 1;
+      loadAllComments();
+    });
+    byTestId("btn-comments-all-prev").addEventListener("click", () => {
+      state.commentsAllPage = Math.max(1, state.commentsAllPage - 1);
+      loadAllComments();
+    });
+    byTestId("btn-comments-all-next").addEventListener("click", () => {
+      state.commentsAllPage += 1;
+      loadAllComments();
+    });
+    byTestId("btn-comments-all-last").addEventListener("click", (e) => {
+      state.commentsAllPage = Number(e.currentTarget.dataset.lastPage) || 1;
+      loadAllComments();
+    });
+    byTestId("btn-comment-lookup").addEventListener("click", () => {
+      jumpToCommentById(byTestId("comment-lookup-input").value);
+    });
+    byTestId("comment-lookup-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") jumpToCommentById(byTestId("comment-lookup-input").value);
+    });
 
     byTestId("btn-theme-toggle").addEventListener("click", () => {
       const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
@@ -4770,7 +5159,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         editors["new-comment"].clear();
         if (syncCb) syncCb.checked = false;
         if (statusSel) statusSel.value = "";
-        await openIssueDetail(state.currentIssue.number);
+        await openIssueDetail(state.currentIssue.number, { highlightCommentId: createdComment.id });
       } catch (err) {
         if (createdComment !== null) {
           state.stagedCommentAttachments = [];
