@@ -70,7 +70,7 @@ class TestModelsAndValidators:
         assert DEFAULT_STATUS == "open"
         assert VALID_PRIORITIES == ("low", "medium", "high", "critical")
         assert DEFAULT_PRIORITY == "medium"
-        assert VALID_ISSUE_TYPES == ("bug", "feature", "task", "improvement", "todo", "epic", "story", "subtask")
+        assert VALID_ISSUE_TYPES == ("bug", "feature", "task", "improvement", "todo", "epic", "story", "subtask", "repo")
         assert DEFAULT_ISSUE_TYPE == "task"
         assert SYNC_POINT_MARKER == "[SYNC-POINT]"
         assert "SYNC_POINT_MARKER" in itrack_core.__all__

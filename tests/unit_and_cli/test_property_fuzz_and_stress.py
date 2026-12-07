@@ -275,14 +275,19 @@ class _IssueStoreStateMachine(RuleBasedStateMachine):
         status=st.sampled_from(VALID_STATUSES),
     )
     def create_issue(self, summary: str, body: str, issue_type: str, priority: str, status: str) -> None:
-        iss = self.store.create_issue(
-            summary=summary,
-            description=body,
-            issue_type=issue_type,
-            priority=priority,
-            status=status,
-            actor="fuzz-agent",
-        )
+        try:
+            iss = self.store.create_issue(
+                summary=summary,
+                description=body,
+                issue_type=issue_type,
+                priority=priority,
+                status=status,
+                actor="fuzz-agent",
+            )
+        except (ConflictError, ValidationError):
+            # Singleton 'repo' issue guardrails reject duplicate 'repo' issues or non-open/in_progress status
+            assert issue_type == "repo"
+            return
         num = iss["number"]
         self.model_issues[num] = {"status": iss["status"], "archived": False, "issue_type": iss["issue_type"]}
         self.model_comments[num] = []
@@ -296,7 +301,12 @@ class _IssueStoreStateMachine(RuleBasedStateMachine):
     def update_issue(self, idx: int, new_status: str, new_type: str) -> None:
         nums = sorted(self.model_issues)
         num = nums[idx % len(nums)]
-        updated = self.store.update_issue(num, status=new_status, issue_type=new_type, actor="fuzz-agent")
+        try:
+            updated = self.store.update_issue(num, status=new_status, issue_type=new_type, actor="fuzz-agent")
+        except (ConflictError, ValidationError):
+            # Singleton 'repo' issue guardrails protect 'repo' status/type transitions and uniqueness
+            assert self.model_issues[num]["issue_type"] == "repo" or new_type == "repo"
+            return
         self.model_issues[num]["status"] = updated["status"]
         self.model_issues[num]["issue_type"] = updated["issue_type"]
 
@@ -352,7 +362,11 @@ class _IssueStoreStateMachine(RuleBasedStateMachine):
             self.store.restore_issue(num, actor="fuzz-agent")
             self.model_issues[num]["archived"] = False
         else:
-            self.store.archive_issue(num, actor="fuzz-agent")
+            try:
+                self.store.archive_issue(num, actor="fuzz-agent")
+            except (ConflictError, ValidationError):
+                assert self.model_issues[num]["issue_type"] == "repo"
+                return
             self.model_issues[num]["archived"] = True
 
     @rule(query=_FTS_QUERIES)
@@ -366,7 +380,11 @@ class _IssueStoreStateMachine(RuleBasedStateMachine):
     def delete_issue(self, idx: int) -> None:
         nums = sorted(self.model_issues)
         num = nums[idx % len(nums)]
-        self.store.delete_issue(num, actor="fuzz-agent")
+        try:
+            self.store.delete_issue(num, actor="fuzz-agent")
+        except (ConflictError, ValidationError):
+            assert self.model_issues[num]["issue_type"] == "repo"
+            return
         self.model_issues.pop(num, None)
         self.model_comments.pop(num, None)
 

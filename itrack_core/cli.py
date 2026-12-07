@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Any, Literal, NoReturn, cast
 
 from itrack_core.analytics import compute_workspace_stats
+from itrack_core.changelog import generate_changelog
+from itrack_core.context_packer import pack_compact_issue_context
 from itrack_core.discovery import (
     TOP_LEVEL_HELP_TEXT,
     ZERO_ARG_TEXT,
@@ -28,29 +30,47 @@ from itrack_core.discovery import (
 )
 from itrack_core.exporter import export_issues, import_issues_json
 from itrack_core.git_tracker import (
+    format_diff_stat_html,
     get_git_hook_status,
     inspect_git_commit,
+    inspect_git_diff_stat,
+    inspect_git_head,
     install_git_hook,
     remove_git_hook,
     resolve_comment_traceability_with_git,
     sync_repo_commits,
 )
+from itrack_core.ledger import (
+    get_ledger_status,
+    get_merge_driver_status,
+    install_merge_driver,
+    rebuild_from_ledger,
+    remove_merge_driver,
+    run_three_way_merge,
+    sync_ledger,
+)
+from itrack_core.maintenance import run_workspace_doctor, run_workspace_gc
 from itrack_core.mcp_server import get_mcp_tools_manifest, run_mcp_stdio_server
 from itrack_core.models import (
+    ConflictError,
     DEFAULT_DISPLAY_MODE,
     DEFAULT_TUI_VIEW,
     FEATURES_CATALOG,
     ITrackError,
     NotFoundError,
     ServerError,
+    VALID_COMMENT_TAGS,
     VALID_DISPLAY_MODES,
     VALID_EXPORT_FORMATS,
     VALID_ISSUE_TYPES,
+    VALID_REMOTE_PROVIDERS,
     VALID_STATUSES,
     VALID_TUI_VIEWS,
     VERSION,
     ValidationError,
     format_timestamp_seconds,
+    normalize_comment_tags,
+    normalize_file_scopes,
     normalize_label_list,
     parse_issue_number,
     parse_positive_int,
@@ -61,7 +81,10 @@ from itrack_core.onboarding import (
     install_repo_onboarding,
     remove_repo_onboarding,
 )
+from itrack_core.remote_sync import get_remote_status, pull_remote_issues, push_remote_issue
 from itrack_core.richtext import detect_caller_surface, render_rich_html_for_cli
+from itrack_core.similarity import find_similar_issues
+from itrack_core.upgrader import apply_upgrade, check_for_upgrade
 from itrack_core.server_ctl import (
     DEFAULT_SERVER_HOST,
     DEFAULT_SERVER_PORT,
@@ -170,13 +193,13 @@ def _add_issue_create_args(
     parser.add_argument("--editor", action="store_true", help="Compose rich-text description in external editor (humans only; uses --editor-cmd / ITRACK_EDITOR / VISUAL / EDITOR).")
     parser.add_argument("--editor-cmd", default=None, help="Override external editor command when --editor is used.")
     parser.add_argument("--status", default="open", help="Initial status (default: open).")
-    parser.add_argument("--priority", default="medium", help="Priority (default: medium).")
+    parser.add_argument("--priority", default=None, help="Priority (default: medium, or template default).")
     if include_type:
         parser.add_argument(
             "--type",
             dest="issue_type",
-            default="task",
-            help="Issue type (bug|feature|task|improvement|todo|epic|story|subtask, default: task).",
+            default=None,
+            help=f"Issue type ({'|'.join(VALID_ISSUE_TYPES)}, default: task, or template default).",
         )
     parser.add_argument("--label", dest="label_list", action="append", default=None, help="Add label (repeatable).")
     parser.add_argument("--labels", dest="labels_csv", default=None, help="Comma-separated labels.")
@@ -192,6 +215,11 @@ def _add_issue_create_args(
     parser.add_argument("--image-alt", action="append", default=None, help="Alt text for embedded image.")
     parser.add_argument("--image-url", action="append", default=None, help="Embed image by URL or data URI.")
     parser.add_argument("--attach", action="append", default=None, help="Attach a local file to the issue (repeatable).")
+    parser.add_argument("--scope", dest="file_scopes", action="append", default=None, help="Declare owned file/path glob pattern (repeatable or CSV, e.g. src/auth/**).")
+    parser.add_argument("--template", default=None, help="Apply a reusable project issue template/blueprint by name.")
+    parser.add_argument("--check-duplicates", action="store_true", help="Warn with ranked similar/duplicate issues after creating.")
+    parser.add_argument("--fail-on-duplicate", action="store_true", help="Abort creation if a high-confidence duplicate exists (unless --force).")
+    parser.add_argument("--force", action="store_true", help="Override --fail-on-duplicate warning.")
 
 
 def _add_comment_body_and_media_args(
@@ -223,6 +251,18 @@ def _add_comment_body_and_media_args(
         "--auto-git",
         action="store_true",
         help="Auto-fill unset commit SHA, branch, release tag/status, and GitHub URLs from local git HEAD.",
+    )
+    parser.add_argument(
+        "--diff-stat",
+        action="store_true",
+        help="Embed compact `git diff --numstat` summary (files modified, +lines/-lines) into the comment body.",
+    )
+    parser.add_argument(
+        "--tag",
+        dest="comment_tags",
+        action="append",
+        default=None,
+        help=f"Attach first-class typed comment tag (repeatable or CSV: {'|'.join(VALID_COMMENT_TAGS)}).",
     )
     parser.add_argument("--repo", dest="git_repo", default=None, help="Optional local git repo path for --auto-git / GitHub URL derivation.")
     if include_remove_attachment:
@@ -315,6 +355,8 @@ def _register_issue_subcommands(
         action="store_true",
         help="Open embedded images in the OS image viewer/browser.",
     )
+    p_context.add_argument("--compact", action="store_true", help="Pack a token-budgeted HTML-free LLM digest.")
+    p_context.add_argument("--max-tokens", type=int, default=1500, help="Token budget for --compact context (100-32000, default: 1500).")
     p_context.set_defaults(_handler="context")
 
     # edit
@@ -348,6 +390,11 @@ def _register_issue_subcommands(
     p_edit.add_argument("--remove-label", action="append", default=None, help="Remove label(s).")
     p_edit.add_argument("--attach", action="append", default=None, help="Attach a local file to the issue (repeatable).")
     p_edit.add_argument("--remove-attachment", action="append", default=None, help="Remove attachment ID from the issue (repeatable).")
+    p_edit.add_argument("--scope", dest="file_scopes", action="append", default=None, help="Replace declared file ownership globs (repeatable or CSV).")
+    p_edit.add_argument("--clear-scopes", action="store_true", help="Clear all declared file ownership globs.")
+    p_edit.add_argument("--require-checklist-complete", action="store_true", help="Close gate: fail when closing if any checklist item is unchecked.")
+    p_edit.add_argument("--require-green-verify", action="store_true", help="Close gate: fail when closing unless latest verification passed.")
+    p_edit.add_argument("--require-approved", action="store_true", help="Close gate: fail when closing unless review state is approved.")
     p_edit.set_defaults(_handler="edit")
 
     # status
@@ -357,6 +404,9 @@ def _register_issue_subcommands(
         "status_value",
         help="Target status (open|in_progress|in_review|blocked|on_hold|resolved|closed|canceled).",
     )
+    p_status.add_argument("--require-checklist-complete", action="store_true", help="Close gate: require all checklist items checked.")
+    p_status.add_argument("--require-green-verify", action="store_true", help="Close gate: require latest verification exit_code=0.")
+    p_status.add_argument("--require-approved", action="store_true", help="Close gate: require review state approved.")
     p_status.set_defaults(_handler="status")
 
     # type
@@ -371,6 +421,9 @@ def _register_issue_subcommands(
     # close / reopen / archive / restore
     p_close = subparsers.add_parser("close", parents=[global_parent], help="Close an issue.")
     p_close.add_argument("issue_number", help="Issue number.")
+    p_close.add_argument("--require-checklist-complete", action="store_true", help="Close gate: require all checklist items checked.")
+    p_close.add_argument("--require-green-verify", action="store_true", help="Close gate: require latest verification exit_code=0.")
+    p_close.add_argument("--require-approved", action="store_true", help="Close gate: require review state approved.")
     p_close.set_defaults(_handler="close")
 
     p_reopen = subparsers.add_parser("reopen", parents=[global_parent], help="Reopen a closed issue.")
@@ -544,6 +597,7 @@ def build_parser() -> _ITrackArgumentParser:
     p_cmt_list.add_argument("--per-page", "--page-size", dest="per_page", default=None, help="Comments per page (default: 10).")
     p_cmt_list.add_argument("--author", default=None, help="Filter comments by author.")
     p_cmt_list.add_argument("--search", default=None, help="Filter comments by text, author, issue summary, or C-<ID>.")
+    p_cmt_list.add_argument("--tag", dest="comment_tags", action="append", default=None, help=f"Filter comments by typed tag ({'|'.join(VALID_COMMENT_TAGS)}).")
     p_cmt_list.add_argument("--sort-order", default=None, help="Sort order (asc|desc).")
     p_cmt_list.add_argument("--include-archived", action="store_true", help="Include comments from archived issues when listing all comments.")
     p_cmt_list.add_argument(
@@ -712,6 +766,7 @@ def build_parser() -> _ITrackArgumentParser:
     p_next.add_argument("--milestone", default=None, help="Filter by milestone.")
     p_next.add_argument("--assignee", default=None, help="Filter by assignee.")
     p_next.add_argument("--search", default=None, help="Filter by search query.")
+    p_next.add_argument("--avoid-scope-conflicts", action="store_true", help="Exclude ready issues whose file scopes overlap active in_progress issues.")
     p_next.set_defaults(_handler="next")
 
     p_claim = subparsers.add_parser(
@@ -721,12 +776,227 @@ def build_parser() -> _ITrackArgumentParser:
     )
     p_claim.add_argument("issue_number", nargs="?", default=None, help="Issue number to claim (or pass --next).")
     p_claim.add_argument("--next", dest="claim_next", action="store_true", help="Claim the top-ranked ready unblocked issue.")
-    p_claim.add_argument("--force", action="store_true", help="Force claiming even when unresolved blockers exist.")
+    p_claim.add_argument("--force", action="store_true", help="Force claiming even when unresolved blockers or scope overlaps exist.")
+    p_claim.add_argument("--ttl", default=None, help="Optional claim lease TTL (e.g. 30m, 2h, 1d).")
+    p_claim.add_argument("--strict-scopes", action="store_true", help="Refuse claiming if file scopes overlap active in_progress issues (unless --force).")
+    p_claim.add_argument("--avoid-scope-conflicts", action="store_true", help="When used with --next, skip ready issues whose scopes overlap active in_progress issues.")
     p_claim.add_argument("--type", dest="issue_type", action="append", default=None, help="Filter --next by issue type.")
     p_claim.add_argument("--priority", action="append", default=None, help="Filter --next by priority.")
     p_claim.add_argument("--label", dest="labels", action="append", default=None, help="Filter --next by label(s).")
     p_claim.add_argument("--milestone", default=None, help="Filter --next by milestone.")
     p_claim.set_defaults(_handler="claim")
+
+    # Timed Claim Lease Heartbeat & Stale-Claim Recovery (#4)
+    p_hb = subparsers.add_parser("heartbeat", parents=[global_parent], help="Renew timed claim lease heartbeat on an in_progress issue.")
+    p_hb.add_argument("issue_number", help="Issue number.")
+    p_hb.add_argument("--ttl", default="30m", help="New lease duration from now (default: 30m).")
+    p_hb.set_defaults(_handler="heartbeat")
+
+    p_reap = subparsers.add_parser("reap-stale", parents=[global_parent], help="Inspect or release expired timed claim leases.")
+    p_reap.add_argument("--dry-run", action="store_true", help="Report stale claims without modifying issues.")
+    p_reap.add_argument("--status", dest="reset_status", default="open", help="Status to reset reaped issues to (open|on_hold|blocked, default: open).")
+    p_reap.set_defaults(_handler="reap_stale")
+
+    # Singleton 'repo' Captain's Log (#28)
+    p_repo = subparsers.add_parser("repo", parents=[global_parent], help="Show or ensure the ever-open singleton 'repo' issue (Repo Captain's Log).")
+    p_repo.add_argument("--ensure", action="store_true", help="Create the singleton 'repo' issue idempotently if it does not yet exist.")
+    p_repo.add_argument("--summary", default=None, help="Optional custom summary when creating with --ensure.")
+    p_repo.add_argument("--description", default=None, help="Optional custom description when creating with --ensure.")
+    p_repo.set_defaults(_handler="repo_issue")
+
+    # File / Path Ownership Scopes (#5)
+    p_scope = subparsers.add_parser("scope", parents=[global_parent], help="Manage declared file/path ownership globs & detect overlaps.")
+    scope_sub = p_scope.add_subparsers(dest="scope_action", metavar="<list|set|add|remove|check>")
+    p_sc_list = scope_sub.add_parser("list", parents=[global_parent], help="List declared file scopes and live overlaps for an issue.")
+    p_sc_list.add_argument("issue_number", help="Issue number.")
+    p_sc_list.set_defaults(_handler="scope_check")
+    p_sc_check = scope_sub.add_parser("check", parents=[global_parent], help="Check overlap against active in_progress issues.")
+    p_sc_check.add_argument("issue_number", nargs="?", default=None, help="Issue number (or pass --scope patterns).")
+    p_sc_check.add_argument("--scope", dest="scopes", action="append", default=None, help="Glob pattern(s) to check.")
+    p_sc_check.set_defaults(_handler="scope_check")
+    for act in ("set", "add", "remove"):
+        p_sc_act = scope_sub.add_parser(act, parents=[global_parent], help=f"{act.title()} file ownership glob(s) on an issue.")
+        p_sc_act.add_argument("issue_number", help="Issue number.")
+        p_sc_act.add_argument("patterns", nargs="+", help="File/path glob pattern(s) (e.g. src/auth/**).")
+        p_sc_act.set_defaults(_handler=f"scope_{act}")
+    p_scope.set_defaults(_handler="scope_help")
+
+    # Human Approval / Review Gates (#6)
+    p_rev = subparsers.add_parser("review", parents=[global_parent], help="Manage human approval / review gates on issues.")
+    rev_sub = p_rev.add_subparsers(dest="review_action", metavar="<request|approve|changes-requested|status|list>")
+    p_rev_req = rev_sub.add_parser("request", parents=[global_parent], help="Request review on an issue (moves to in_review unless --keep-status).")
+    p_rev_req.add_argument("issue_number", help="Issue number.")
+    p_rev_req.add_argument("--note", default="", help="Optional review request note.")
+    p_rev_req.add_argument("--keep-status", action="store_true", help="Do not automatically transition status to in_review.")
+    p_rev_req.set_defaults(_handler="review_request")
+    p_rev_app = rev_sub.add_parser("approve", parents=[global_parent], help="Approve an issue's review gate.")
+    p_rev_app.add_argument("issue_number", help="Issue number.")
+    p_rev_app.add_argument("--note", default="", help="Optional approval note.")
+    p_rev_app.set_defaults(_handler="review_approve")
+    p_rev_chg = rev_sub.add_parser("changes-requested", parents=[global_parent], help="Mark changes requested on an issue's review gate.")
+    p_rev_chg.add_argument("issue_number", help="Issue number.")
+    p_rev_chg.add_argument("--note", default="", help="Feedback describing requested changes.")
+    p_rev_chg.add_argument("--move-to-in-progress", action="store_true", help="Move issue back to in_progress.")
+    p_rev_chg.set_defaults(_handler="review_changes_requested")
+    p_rev_st = rev_sub.add_parser("status", parents=[global_parent], help="Show review state and review log for an issue.")
+    p_rev_st.add_argument("issue_number", help="Issue number.")
+    p_rev_st.set_defaults(_handler="review_status")
+    p_rev_ls = rev_sub.add_parser("list", parents=[global_parent], help="List issues with active review states.")
+    p_rev_ls.add_argument("--state", default=None, help="Filter by state (pending|approved|changes_requested).")
+    p_rev_ls.set_defaults(_handler="review_list")
+    p_rev.set_defaults(_handler="review_help")
+
+    # Structured Verification Ledger (#7)
+    p_ver = subparsers.add_parser("verify", parents=[global_parent], help="Record, run, and list structured proof-of-work verification runs.")
+    ver_sub = p_ver.add_subparsers(dest="verify_action", metavar="<record|run|list>")
+    p_ver_rec = ver_sub.add_parser("record", parents=[global_parent], help="Record a verification command result on an issue.")
+    p_ver_rec.add_argument("issue_number", help="Issue number.")
+    p_ver_rec.add_argument("--cmd", required=True, help="Verification command executed.")
+    p_ver_rec.add_argument("--exit", dest="exit_code", type=int, required=True, help="Command exit code (0 = passed).")
+    p_ver_rec.add_argument("--status", default=None, help="Override status (passed|failed|skipped).")
+    p_ver_rec.add_argument("--passed", dest="passed_count", type=int, default=None, help="Passed test/check count.")
+    p_ver_rec.add_argument("--failed", dest="failed_count", type=int, default=None, help="Failed test/check count.")
+    p_ver_rec.add_argument("--skipped", dest="skipped_count", type=int, default=None, help="Skipped test/check count.")
+    p_ver_rec.add_argument("--duration-ms", type=int, default=None, help="Run duration in milliseconds.")
+    p_ver_rec.add_argument("--commit-sha", default=None, help="Optional git commit SHA verified.")
+    p_ver_rec.add_argument("--excerpt", default="", help="Optional output excerpt.")
+    p_ver_rec.set_defaults(_handler="verify_record")
+    p_ver_run = ver_sub.add_parser("run", parents=[global_parent], help="Execute a shell command and record its exit code, duration, SHA & excerpt on an issue.")
+    p_ver_run.add_argument("issue_number", help="Issue number.")
+    p_ver_run.add_argument("--cmd", required=True, help="Command string to execute.")
+    p_ver_run.add_argument("--timeout", type=float, default=300.0, help="Command timeout in seconds (default: 300).")
+    p_ver_run.set_defaults(_handler="verify_run")
+    p_ver_ls = ver_sub.add_parser("list", parents=[global_parent], help="List recorded verification runs on an issue.")
+    p_ver_ls.add_argument("issue_number", help="Issue number.")
+    p_ver_ls.set_defaults(_handler="verify_list")
+    p_ver.set_defaults(_handler="verify_help")
+
+    # Smart Duplicate & Related-Issue Detector (#12)
+    p_sim = subparsers.add_parser("similar", parents=[global_parent], help="Find likely duplicate or related issues via FTS5 BM25 + token overlap.")
+    p_sim.add_argument("query", help="Issue summary or search text to compare.")
+    p_sim.add_argument("--limit", type=int, default=5, help="Maximum matches (default: 5).")
+    p_sim.add_argument("--open-only", action="store_true", help="Exclude resolved/closed/canceled issues.")
+    p_sim.add_argument("--exclude", dest="exclude_number", default=None, help="Exclude an existing issue number.")
+    p_sim.set_defaults(_handler="similar")
+
+    # Workspace Health Doctor (#13)
+    p_doc = subparsers.add_parser("doctor", parents=[global_parent], help="Audit SQLite integrity, WAL, .gitignore, ledger, assets, stale claims, onboarding & Git hooks.")
+    p_doc.add_argument("--repo", default=None, help="Host repository directory (default: CWD).")
+    p_doc.add_argument("--fix", action="store_true", help="Automatically repair safe issues (checkpoint WAL, sync ledger, create .gitignore, reap stale claims, refresh onboarding).")
+    p_doc.set_defaults(_handler="doctor")
+
+    # Release Changelog Generator (#14)
+    p_chg = subparsers.add_parser("changelog", parents=[global_parent], help="Generate grouped Markdown & JSON release changelog from iTrack issues and linked commits.")
+    p_chg.add_argument("--since", default=None, help="Git tag/ref or ISO date lower bound.")
+    p_chg.add_argument("--until", default=None, help="Git tag/ref or ISO date upper bound.")
+    p_chg.add_argument("--milestone", default=None, help="Filter by milestone.")
+    p_chg.add_argument("--release-tag", default=None, help="Filter by release tag.")
+    p_chg.add_argument("--title", default=None, help="Custom changelog heading title.")
+    p_chg.add_argument("--include-open", action="store_true", help="Include non-closed issues.")
+    p_chg.add_argument("--repo", default=None, help="Git repo path for resolving tag timestamps.")
+    p_chg.add_argument("--output", default=None, help="Optional output file path to write Markdown.")
+    p_chg.set_defaults(_handler="changelog")
+
+    # Reusable Issue Templates (#15)
+    p_tpl = subparsers.add_parser("template", parents=[global_parent], help="Manage reusable project issue templates/blueprints.")
+    tpl_sub = p_tpl.add_subparsers(dest="template_action", metavar="<list|show|create|delete|seed>")
+    tpl_sub.add_parser("list", parents=[global_parent], help="List workspace issue templates.").set_defaults(_handler="template_list")
+    p_tpl_show = tpl_sub.add_parser("show", parents=[global_parent], help="Show a template by name.")
+    p_tpl_show.add_argument("name", help="Template name.")
+    p_tpl_show.set_defaults(_handler="template_show")
+    p_tpl_cr = tpl_sub.add_parser("create", parents=[global_parent], help="Create a reusable issue template.")
+    p_tpl_cr.add_argument("--name", required=True, help="Template slug name.")
+    p_tpl_cr.add_argument("--description", default="", help="Template description.")
+    p_tpl_cr.add_argument("--type", dest="issue_type", default="task", help="Default issue type.")
+    p_tpl_cr.add_argument("--priority", default="medium", help="Default priority.")
+    p_tpl_cr.add_argument("--labels", default=None, help="Default labels CSV.")
+    p_tpl_cr.add_argument("--summary-prefix", default="", help="Optional summary prefix (e.g. '[Bug] ').")
+    p_tpl_cr.add_argument("--body", default="", help="Default description body template.")
+    p_tpl_cr.add_argument("--checklist", action="append", default=None, help="Seed checklist item (repeatable).")
+    p_tpl_cr.add_argument("--scope", dest="file_scopes", action="append", default=None, help="Default file scope glob (repeatable).")
+    p_tpl_cr.set_defaults(_handler="template_create")
+    p_tpl_del = tpl_sub.add_parser("delete", parents=[global_parent], help="Delete a template (requires --yes).")
+    p_tpl_del.add_argument("name", help="Template name.")
+    p_tpl_del.add_argument("--yes", "-y", action="store_true", help="Confirm deletion.")
+    p_tpl_del.set_defaults(_handler="template_delete")
+    tpl_sub.add_parser("seed", parents=[global_parent], help="Install the 4 built-in project templates idempotently.").set_defaults(_handler="template_seed")
+    p_tpl.set_defaults(_handler="template_help")
+
+    # Optional Remote Issue Bridge (#16)
+    p_rem = subparsers.add_parser("remote", parents=[global_parent], help="Optional opt-in GitHub & GitLab issue mirror bridge.")
+    rem_sub = p_rem.add_subparsers(dest="remote_action", metavar="<status|link|pull|push>")
+    p_rem_st = rem_sub.add_parser("status", parents=[global_parent], help="List linked local <-> remote issues.")
+    p_rem_st.add_argument("--provider", choices=list(VALID_REMOTE_PROVIDERS), default=None)
+    p_rem_st.add_argument("--repo", default=None)
+    p_rem_st.set_defaults(_handler="remote_status")
+    p_rem_lk = rem_sub.add_parser("link", parents=[global_parent], help="Link a local issue to an existing GitHub/GitLab issue.")
+    p_rem_lk.add_argument("issue_number", help="Local issue number.")
+    p_rem_lk.add_argument("--provider", choices=list(VALID_REMOTE_PROVIDERS), required=True)
+    p_rem_lk.add_argument("--repo", required=True, help="owner/repo or group/subgroup/repo.")
+    p_rem_lk.add_argument("--remote-number", required=True, help="Remote issue number/IID.")
+    p_rem_lk.add_argument("--url", default=None, help="Optional explicit remote URL.")
+    p_rem_lk.set_defaults(_handler="remote_link")
+    p_rem_pl = rem_sub.add_parser("pull", parents=[global_parent], help="Pull remote GitHub/GitLab issues into local iTrack idempotently.")
+    p_rem_pl.add_argument("--provider", choices=list(VALID_REMOTE_PROVIDERS), required=True)
+    p_rem_pl.add_argument("--repo", required=True)
+    p_rem_pl.add_argument("--state", default="open", choices=["open", "closed", "all"])
+    p_rem_pl.add_argument("--label", default=None)
+    p_rem_pl.add_argument("--limit", type=int, default=20)
+    p_rem_pl.add_argument("--token", default=None)
+    p_rem_pl.add_argument("--api-base", default=None)
+    p_rem_pl.add_argument("--dry-run", action="store_true")
+    p_rem_pl.set_defaults(_handler="remote_pull")
+    p_rem_ps = rem_sub.add_parser("push", parents=[global_parent], help="Push a local issue to GitHub/GitLab.")
+    p_rem_ps.add_argument("issue_number", help="Local issue number.")
+    p_rem_ps.add_argument("--provider", choices=list(VALID_REMOTE_PROVIDERS), required=True)
+    p_rem_ps.add_argument("--repo", required=True)
+    p_rem_ps.add_argument("--token", default=None)
+    p_rem_ps.add_argument("--api-base", default=None)
+    p_rem_ps.add_argument("--dry-run", action="store_true")
+    p_rem_ps.set_defaults(_handler="remote_push")
+    p_rem.set_defaults(_handler="remote_help")
+
+    # Human-Diffable JSONL Ledger & Zero-Conflict Git Merge Driver (#1)
+    p_led = subparsers.add_parser("ledger", parents=[global_parent], help="Manage human-diffable JSONL ledger (itrack-issues/ledger.jsonl).")
+    led_sub = p_led.add_subparsers(dest="ledger_action", metavar="<status|sync|rebuild>")
+    led_sub.add_parser("status", parents=[global_parent], help="Check ledger.jsonl sync status.").set_defaults(_handler="ledger_status")
+    led_sub.add_parser("sync", parents=[global_parent], help="Write deterministic JSONL ledger snapshot.").set_defaults(_handler="ledger_sync")
+    led_sub.add_parser("rebuild", parents=[global_parent], help="Rebuild SQLite tables from ledger.jsonl.").set_defaults(_handler="ledger_rebuild")
+    p_led.set_defaults(_handler="ledger_help")
+
+    p_md = subparsers.add_parser("merge-driver", parents=[global_parent], help="Configure or invoke zero-conflict 3-way Git merge driver for itrack.db & ledger.jsonl.")
+    md_sub = p_md.add_subparsers(dest="md_action", metavar="<status|install|remove|run>")
+    for act in ("status", "install", "remove"):
+        p_md_act = md_sub.add_parser(act, parents=[global_parent], help=f"{act.title()} Git merge driver configuration.")
+        p_md_act.add_argument("--repo", default=None, help="Git repository root (default: CWD).")
+        p_md_act.set_defaults(_handler=f"merge_driver_{act}")
+    p_md_run = md_sub.add_parser("run", parents=[global_parent], help="Run 3-way merge (%O %A %B), writing merged result to %A.")
+    p_md_run.add_argument("base_file", help="Ancestor (%O) path.")
+    p_md_run.add_argument("ours_file", help="Current branch (%A) path (overwritten with merged output).")
+    p_md_run.add_argument("theirs_file", help="Incoming branch (%B) path.")
+    p_md_run.set_defaults(_handler="merge_driver_run")
+    p_md.set_defaults(_handler="merge_driver_help")
+
+    # Content-Addressed Asset Dedup & Disk-Budget GC (#2)
+    p_gc = subparsers.add_parser("gc", parents=[global_parent], help="Deduplicate assets by SHA-256, prune orphans, check disk budget, and VACUUM SQLite.")
+    p_gc.add_argument("--dry-run", action="store_true", help="Inspect savings without modifying files or DB.")
+    p_gc.add_argument("--no-dedupe", action="store_true", help="Skip SHA-256 asset deduplication.")
+    p_gc.add_argument("--no-prune-orphans", action="store_true", help="Skip orphaned asset deletion.")
+    p_gc.add_argument("--no-vacuum", action="store_true", help="Skip SQLite VACUUM.")
+    p_gc.add_argument("--budget-mb", type=float, default=None, help="Optional disk budget threshold in MB.")
+    p_gc.set_defaults(_handler="gc")
+
+    # One-Command Drop-In Self-Upgrader (#3)
+    p_upg = subparsers.add_parser("upgrade", parents=[global_parent], help="Check latest ddastoor/itrack release or apply a verified drop-in upgrade without touching itrack-issues/.")
+    p_upg.add_argument("--check", action="store_true", help="Only check latest release version without modifying disk.")
+    p_upg.add_argument("--repo", default="ddastoor/itrack", help="Release repository (default: ddastoor/itrack).")
+    p_upg.add_argument("--zip", dest="zip_path", default=None, help="Apply upgrade from a local itrack-v*.zip archive.")
+    p_upg.add_argument("--sha256", dest="expected_sha256", default=None, help="Expected SHA-256 hex digest for verification.")
+    p_upg.add_argument("--target-dir", default=None, help="Target drop-in directory (default: ./itrack).")
+    p_upg.add_argument("--host-repo", default=None, help="Host repository root for onboarding refresh (default: CWD).")
+    p_upg.add_argument("--no-refresh-onboard", action="store_true", help="Skip refreshing Continuation Mode onboarding fences.")
+    p_upg.add_argument("--force", action="store_true", help="Allow overwriting even if source-repo marker is present.")
+    p_upg.set_defaults(_handler="upgrade")
 
     # Checklists: checklist & check
     p_cl = subparsers.add_parser("checklist", parents=[global_parent], help="Manage per-issue acceptance checklists.")
@@ -1234,6 +1504,9 @@ def _print_json(data: Any) -> None:
 
 def _format_comment_traceability_line(cmt: dict[str, Any]) -> str | None:
     parts: list[str] = []
+    tags = cmt.get("tags") or []
+    if tags:
+        parts.append(f"tags:[{', '.join(str(t) for t in tags)}]")
     if cmt.get("commit_sha"):
         sha_s = str(cmt["commit_sha"])
         br = f" ({cmt['git_branch']})" if cmt.get("git_branch") else ""
@@ -1412,7 +1685,29 @@ def _print_issue_detail_human(
     if issue.get("parent_number"):
         lines.append(f"Parent Issue: #{issue['parent_number']}")
     if issue.get("claimed_by"):
-        lines.append(f"Claimed By: {issue['claimed_by']} at {format_timestamp_seconds(issue.get('claimed_at'))}")
+        lease_note = ""
+        if issue.get("claim_expires_at"):
+            stale_tag = " [STALE]" if issue.get("is_claim_stale") else ""
+            lease_note = f" | Lease Expires: {format_timestamp_seconds(issue.get('claim_expires_at'))}{stale_tag}"
+        lines.append(f"Claimed By: {issue['claimed_by']} at {format_timestamp_seconds(issue.get('claimed_at'))}{lease_note}")
+    if issue.get("file_scopes"):
+        lines.append(f"File Scopes: {', '.join(issue['file_scopes'])}")
+    if issue.get("review_state") and issue.get("review_state") != "none":
+        rev_by = f" by {issue['review_updated_by']}" if issue.get("review_updated_by") else ""
+        lines.append(f"Review State: {issue['review_state']}{rev_by}")
+    latest_v = issue.get("latest_verification")
+    if isinstance(latest_v, dict):
+        lines.append(
+            f"Latest Verification: {latest_v['status']} (exit={latest_v['exit_code']}) `{latest_v['command']}`"
+        )
+    rl = issue.get("remote_link")
+    if isinstance(rl, dict) and rl.get("provider") and rl.get("repo"):
+        lines.append(
+            f"Remote Link: {rl['provider']}:{rl['repo']}#{rl.get('number') or ''}"
+            + (f" ({rl['url']})" if rl.get("url") else "")
+        )
+    if issue.get("before_after_pairs"):
+        lines.append(f"Before/After Visual Pairs: {len(issue['before_after_pairs'])}")
     lines.append(f"Ready Queue Eligible: {'yes' if issue.get('is_ready') else 'no'}")
     lines.append("")
     lines.append("Description:")
@@ -1575,6 +1870,34 @@ def _print_resume_briefing_human(
         f"Total: {res['total']} | With [SYNC-POINT]: {res['with_sync_point']} | "
         f"Active Without Sync Point: {res['active_without_sync_point']}\n"
     )
+    repo_iss = res.get("repo_issue")
+    if isinstance(repo_iss, dict):
+        sys.stdout.write(
+            f"  [PINNED REPO LOG] {repo_iss['display_id']} — {repo_iss['summary']} "
+            f"(Comments: {repo_iss.get('comment_count', 0)} | Updated: {format_timestamp_seconds(repo_iss.get('updated_at'))})\n"
+        )
+    stale_claims = res.get("stale_claims") or []
+    if stale_claims:
+        sys.stdout.write(
+            f"  [STALE CLAIMS] {len(stale_claims)} expired claim lease(s): "
+            + ", ".join(f"#{c['number']} ({c.get('claimed_by')})" for c in stale_claims)
+            + "\n"
+        )
+    pending_revs = res.get("pending_reviews") or []
+    if pending_revs:
+        sys.stdout.write(
+            f"  [PENDING REVIEWS] {len(pending_revs)} issue(s): "
+            + ", ".join(f"#{r['number']} ({r.get('review_state')})" for r in pending_revs)
+            + "\n"
+        )
+    for bucket_lbl, bucket_key in (
+        ("KEY DECISIONS", "key_decisions"),
+        ("ACTIVE CAVEATS", "active_caveats"),
+        ("ACTIVE BLOCKERS", "active_blockers"),
+    ):
+        tagged = res.get(bucket_key) or []
+        if tagged:
+            sys.stdout.write(f"  [{bucket_lbl}] {len(tagged)} tagged note(s)\n")
     if not items:
         sys.stdout.write("  No active issues or [SYNC-POINT] resume handoffs found.\n")
         return
@@ -1850,6 +2173,15 @@ def _subcommand_help_tokens(args: argparse.Namespace) -> list[str]:
         "view_action",
         "git_hook_action",
         "commit_action",
+        "onboard_action",
+        "asset_action",
+        "scope_action",
+        "review_action",
+        "verify_action",
+        "template_action",
+        "remote_action",
+        "ledger_action",
+        "md_action",
     ):
         sub_val = getattr(args, attr, None)
         if isinstance(sub_val, str) and sub_val:
@@ -2035,6 +2367,13 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             "commit_help",
             "onboard_help",
             "asset_help",
+            "scope_help",
+            "review_help",
+            "verify_help",
+            "template_help",
+            "remote_help",
+            "ledger_help",
+            "merge_driver_help",
         ):
             raise ValidationError("Incomplete subcommand. Run with --help to see available subcommands.")
 
@@ -2180,6 +2519,84 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 _print_onboard_status_human(res)
             return 0
 
+        if handler == "merge_driver_status":
+            res = get_merge_driver_status(repo_path=args.repo)
+            if json_mode:
+                _print_json(res)
+            else:
+                st_lbl = "installed" if res["installed"] else "not installed"
+                sys.stdout.write(
+                    f"iTrack Git merge driver is {st_lbl} (repo={res['repo_root']}, "
+                    f"git_config={res['git_config_configured']}, gitattributes={res['gitattributes_configured']})\n"
+                )
+            return 0
+
+        if handler == "merge_driver_install":
+            itrack_entry = DEFAULT_REPO_ROOT / "itrack.py"
+            res = install_merge_driver(
+                repo_path=args.repo,
+                itrack_script=itrack_entry if itrack_entry.is_file() else None,
+            )
+            if json_mode:
+                _print_json(res)
+            else:
+                sys.stdout.write(
+                    f"Installed iTrack 3-way Git merge driver in {res['repo_root']} ({res['gitattributes_path']})\n"
+                )
+            return 0
+
+        if handler == "merge_driver_remove":
+            res = remove_merge_driver(repo_path=args.repo)
+            if json_mode:
+                _print_json(res)
+            else:
+                sys.stdout.write(f"Removed iTrack Git merge driver configuration from {res['repo_root']}.\n")
+            return 0
+
+        if handler == "merge_driver_run":
+            res = run_three_way_merge(args.base_file, args.ours_file, args.theirs_file)
+            if json_mode:
+                _print_json(res)
+            else:
+                sys.stdout.write(
+                    f"Merged {res['mode']} cleanly (issues={res.get('merged_issues', 0)}, "
+                    f"renumbered={res.get('renumbered_conflicts', 0)}) -> {res['output_path']}\n"
+                )
+            return 0
+
+        if handler == "upgrade":
+            if args.check:
+                res = check_for_upgrade(repo=args.repo)
+                if json_mode:
+                    _print_json(res)
+                else:
+                    avail = "UPDATE AVAILABLE" if res["update_available"] else "up to date"
+                    sys.stdout.write(
+                        f"iTrack Upgrade Check ({res['repo']}): current={res['current_version']} | "
+                        f"latest={res['latest_version']} ({avail})\n"
+                    )
+                    if res.get("release_url"):
+                        sys.stdout.write(f"  Release: {res['release_url']}\n")
+                return 0
+            res = apply_upgrade(
+                target_dir=args.target_dir,
+                data_dir=data_dir_arg,
+                repo=args.repo,
+                zip_path=args.zip_path,
+                expected_sha256=args.expected_sha256,
+                refresh_onboard=not bool(args.no_refresh_onboard),
+                repo_path=args.host_repo,
+                force=bool(args.force),
+            )
+            if json_mode:
+                _print_json(res)
+            else:
+                sys.stdout.write(
+                    f"Upgraded iTrack drop-in at {res['target_dir']} from {res['bundle_zip']} "
+                    f"(sha256={res['sha256'][:16]}..., migrated={res['sqlite_migrated']})\n"
+                )
+            return 0
+
         store = IssueStore(data_dir_arg)
         try:
             if handler in ("create", "subissue_add"):
@@ -2194,6 +2611,28 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 preloaded_atts = _validate_readable_files(args.attach, label="Attachment")
                 all_labels = normalize_label_list([*(args.label_list or []), *([args.labels_csv] if args.labels_csv else [])])
                 rels = _parse_link_specs(args.link)
+                file_scopes_arg = normalize_file_scopes(args.file_scopes) if args.file_scopes else None
+                check_dups = bool(getattr(args, "check_duplicates", False))
+                fail_dup = bool(getattr(args, "fail_on_duplicate", False))
+                force_create = bool(getattr(args, "force", False))
+                similar_hits: list[dict[str, Any]] = []
+                if (check_dups or fail_dup) and args.summary:
+                    sim_res = find_similar_issues(store, str(args.summary).strip(), limit=5, include_closed=True)
+                    similar_hits = list(sim_res.get("matches") or [])
+                    if not similar_hits and raw_desc:
+                        sim_res = find_similar_issues(
+                            store, f"{args.summary} {raw_desc}".strip(), limit=5, include_closed=True
+                        )
+                        similar_hits = list(sim_res.get("matches") or [])
+                    if fail_dup and not force_create:
+                        high_conf = [m for m in similar_hits if float(m.get("score") or 0.0) >= 0.45]
+                        if high_conf:
+                            top = high_conf[0]
+                            raise ConflictError(
+                                f"Likely duplicate of {top['display_id']} ({top['summary']}, score={top['score']}). "
+                                "Review existing issues or pass --force to create anyway.",
+                                code="likely_duplicate",
+                            )
                 uploaded_assets: list[str] = []
                 try:
                     imgs_html = _build_embedded_images_html(
@@ -2203,7 +2642,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     parent_arg = args.parent_number
                     issue = store.create_issue(
                         summary=args.summary,
-                        description=full_desc,  # type: ignore[arg-type]
+                        description=full_desc,
                         status=args.status,
                         priority=args.priority,
                         issue_type=args.issue_type,
@@ -2215,6 +2654,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         relationships=rels,
                         parent_number=parent_arg,
                         checklist=args.checklist_items,
+                        file_scopes=file_scopes_arg,
+                        template=getattr(args, "template", None),
                         actor=explicit_actor,
                     )
                     if preloaded_atts:
@@ -2229,10 +2670,18 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 except Exception:
                     store.delete_orphan_assets(uploaded_assets)
                     raise
+                if check_dups:
+                    issue["similar_issues"] = [m for m in similar_hits if m.get("number") != issue["number"]]
                 if json_mode:
                     _print_json(issue)
                 else:
                     _print_issue_detail_human(issue)
+                    if check_dups and issue.get("similar_issues"):
+                        sys.stdout.write("\nSimilar / Potential Duplicate Issues:\n")
+                        for m in issue["similar_issues"]:
+                            sys.stdout.write(
+                                f"  - {m['display_id']} [{m['status']}] (score={m['score']}) {m['summary']}\n"
+                            )
                 return 0
 
             if handler in ("list", "search", "find"):
@@ -2286,6 +2735,17 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 return 0
 
             if handler == "context":
+                if getattr(args, "compact", False):
+                    packed = pack_compact_issue_context(
+                        store,
+                        args.issue_number,
+                        max_tokens=int(getattr(args, "max_tokens", 1500)),
+                    )
+                    if json_mode:
+                        _print_json(packed)
+                    else:
+                        sys.stdout.write(packed["markdown"] + "\n")
+                    return 0
                 disp_mode, osc8, _surf = _resolve_display_context(getattr(args, "display", DEFAULT_DISPLAY_MODE))
                 ctx = store.get_issue_context(args.issue_number)
                 attach_http_urls_to_media(ctx, _get_live_server_url(store.data_dir))
@@ -2353,6 +2813,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     raise ValidationError("Cannot combine --parent and --clear-parent.")
                 if args.clear_labels and args.set_labels is not None:
                     raise ValidationError("Cannot combine --set-labels and --clear-labels.")
+                if getattr(args, "clear_scopes", False) and getattr(args, "file_scopes", None) is not None:
+                    raise ValidationError("Cannot combine --scope and --clear-scopes.")
 
                 use_editor = bool(getattr(args, "editor", False))
                 desc_sources = sum(
@@ -2426,6 +2888,12 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     elif args.set_labels is not None:
                         set_labels_arg = normalize_label_list(args.set_labels)
 
+                    file_scopes_edit: Any = ...
+                    if getattr(args, "clear_scopes", False):
+                        file_scopes_edit = []
+                    elif getattr(args, "file_scopes", None) is not None:
+                        file_scopes_edit = normalize_file_scopes(args.file_scopes)
+
                     issue = store.update_issue(
                         args.issue_number,
                         summary=args.summary,
@@ -2441,6 +2909,10 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         set_labels=set_labels_arg,
                         add_labels=args.add_label,
                         remove_labels=args.remove_label,
+                        file_scopes=file_scopes_edit,
+                        require_checklist_complete=bool(getattr(args, "require_checklist_complete", False)),
+                        require_green_verify=bool(getattr(args, "require_green_verify", False)),
+                        require_approved=bool(getattr(args, "require_approved", False)),
                         actor=actor,
                     )
                     for att_id in rem_att_ids:
@@ -2465,7 +2937,14 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 return 0
 
             if handler == "status":
-                issue = store.update_issue(args.issue_number, status=args.status_value, actor=actor)
+                issue = store.update_issue(
+                    args.issue_number,
+                    status=args.status_value,
+                    require_checklist_complete=bool(getattr(args, "require_checklist_complete", False)),
+                    require_green_verify=bool(getattr(args, "require_green_verify", False)),
+                    require_approved=bool(getattr(args, "require_approved", False)),
+                    actor=actor,
+                )
                 if json_mode:
                     _print_json(issue)
                 else:
@@ -2481,7 +2960,13 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 return 0
 
             if handler == "close":
-                issue = store.close_issue(args.issue_number, actor=actor)
+                issue = store.close_issue(
+                    args.issue_number,
+                    require_checklist_complete=bool(getattr(args, "require_checklist_complete", False)),
+                    require_green_verify=bool(getattr(args, "require_green_verify", False)),
+                    require_approved=bool(getattr(args, "require_approved", False)),
+                    actor=actor,
+                )
                 if json_mode:
                     _print_json(issue)
                 else:
@@ -2611,6 +3096,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     raise ValidationError("Cannot combine --assignee and --unassign.")
                 if args.clear_labels and args.set_labels is not None:
                     raise ValidationError("Cannot combine --set-labels and --clear-labels.")
+                if getattr(args, "clear_scopes", False) and getattr(args, "file_scopes", None) is not None:
+                    raise ValidationError("Cannot combine --scope and --clear-scopes.")
                 assignee_arg = ...
                 if args.unassign:
                     assignee_arg = None
@@ -2671,19 +3158,26 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     editor_cmd=getattr(args, "editor_cmd", None),
                 )
                 trace_kw, _ = _resolve_cli_comment_traceability(args, partial=False)
+                cmt_tags = normalize_comment_tags(args.comment_tags) if getattr(args, "comment_tags", None) else []
+                diff_html = ""
+                if bool(getattr(args, "diff_stat", False)):
+                    dstat = inspect_git_diff_stat(repo_path=getattr(args, "git_repo", None))
+                    diff_html = format_diff_stat_html(dstat)
                 uploaded_assets = []
                 eff_actor = _resolve_comment_actor(args.author, actor) or actor
                 try:
                     imgs_html = _build_embedded_images_html(
                         store, args.image, args.image_url, args.image_alt, uploaded_asset_ids=uploaded_assets
                     )
-                    full_body = _combine_rich_text_and_images(raw_body, imgs_html)
+                    extra_html = "\n\n".join(x for x in (imgs_html, diff_html) if x)
+                    full_body = _combine_rich_text_and_images(raw_body, extra_html)
                     if args.sync_point:
                         cmt = store.sync_comment(
                             args.issue_number,
                             full_body,
                             replace_latest=False,
                             author=eff_actor,
+                            tags=cmt_tags,
                             **trace_kw,
                         )
                     else:
@@ -2691,6 +3185,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                             args.issue_number,
                             full_body,  # type: ignore[arg-type]
                             author=eff_actor,
+                            tags=cmt_tags,
                             **trace_kw,
                         )
                     cmt = _finalize_comment_attachments_and_status(
@@ -2727,7 +3222,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 if args.all_comments and (args.issue_number is not None or args.issue_filter is not None):
                     raise ValidationError("Cannot combine --all with an issue number filter.")
                 target_issue_raw = args.issue_number if args.issue_number is not None else args.issue_filter
-                has_query = any(
+                filter_tags = normalize_comment_tags(args.comment_tags) if getattr(args, "comment_tags", None) else []
+                has_query = bool(filter_tags) or any(
                     v is not None and v != ""
                     for v in (args.page, args.per_page, args.author, args.search, args.sort_order)
                 )
@@ -2758,6 +3254,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         per_page=args.per_page or 10,
                         author=args.author,
                         search=args.search,
+                        tags=filter_tags or None,
                         sort_order=args.sort_order,
                         include_archived=bool(args.include_archived),
                     )
@@ -2850,7 +3347,11 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 preloaded_atts = _validate_readable_files(args.attach, label="Attachment")
                 rem_att_ids = _parse_unique_attachment_ids(getattr(args, "remove_attachment", None))
                 trace_kw, has_trace = _resolve_cli_comment_traceability(args, partial=True)
-                has_media_inputs = bool(args.image or args.image_url or preloaded_atts)
+                raw_edit_tags = getattr(args, "comment_tags", None)
+                edit_tags_arg: Any = normalize_comment_tags(raw_edit_tags) if raw_edit_tags is not None else ...
+                has_tags_change = raw_edit_tags is not None
+                want_diff_stat = bool(getattr(args, "diff_stat", False))
+                has_media_inputs = bool(args.image or args.image_url or preloaded_atts or want_diff_stat)
                 has_any_change = bool(
                     args.body is not None
                     or args.body_file is not None
@@ -2861,6 +3362,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     or args.sync_point
                     or target_status is not None
                     or has_trace
+                    or has_tags_change
                 )
                 if is_append and not has_any_change:
                     raise ValidationError(
@@ -2896,16 +3398,21 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     imgs_html = _build_embedded_images_html(
                         store, args.image, args.image_url, args.image_alt, uploaded_asset_ids=uploaded_assets
                     )
-                    has_text_or_img = raw_body is not None or bool(imgs_html)
+                    diff_html = ""
+                    if want_diff_stat:
+                        diff_html = format_diff_stat_html(inspect_git_diff_stat(repo_path=getattr(args, "git_repo", None)))
+                    extra_html = "\n\n".join(x for x in (imgs_html, diff_html) if x)
+                    has_text_or_img = raw_body is not None or bool(extra_html)
                     if is_append:
                         if has_text_or_img:
-                            append_body = _combine_rich_text_and_images(raw_body, imgs_html)
+                            append_body = _combine_rich_text_and_images(raw_body, extra_html)
                             cmt = store.append_comment(
                                 args.issue_number,
                                 args.comment_id,
                                 append_body,  # type: ignore[arg-type]
                                 actor=eff_actor,
                                 as_sync_point=bool(args.sync_point),
+                                tags=edit_tags_arg,
                                 **trace_kw,
                             )
                         elif args.sync_point:
@@ -2914,14 +3421,16 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                                 None,
                                 comment_id=existing_cmt["id"],
                                 author=eff_actor,
+                                tags=edit_tags_arg,
                                 **trace_kw,
                             )
-                        elif preloaded_atts or rem_att_ids or has_trace:
+                        elif preloaded_atts or rem_att_ids or has_trace or has_tags_change:
                             cmt = store.update_comment(
                                 args.issue_number,
                                 args.comment_id,
                                 existing_cmt["body"],
                                 actor=eff_actor,
+                                tags=edit_tags_arg,
                                 **trace_kw,
                             )
                         else:
@@ -2934,29 +3443,32 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                                     None,
                                     comment_id=existing_cmt["id"],
                                     author=eff_actor,
+                                    tags=edit_tags_arg,
                                     **trace_kw,
                                 )
-                            elif preloaded_atts or rem_att_ids or has_trace:
+                            elif preloaded_atts or rem_att_ids or has_trace or has_tags_change:
                                 cmt = store.update_comment(
                                     args.issue_number,
                                     args.comment_id,
                                     existing_cmt["body"],
                                     actor=eff_actor,
+                                    tags=edit_tags_arg,
                                     **trace_kw,
                                 )
                             else:
                                 cmt = existing_cmt
                         else:
-                            if imgs_html and raw_body is None:
-                                body_arg: str | None = f"{existing_cmt['body']}\n\n{imgs_html}"
+                            if extra_html and raw_body is None:
+                                body_arg: str | None = f"{existing_cmt['body']}\n\n{extra_html}"
                             else:
-                                body_arg = _combine_rich_text_and_images(raw_body, imgs_html)
+                                body_arg = _combine_rich_text_and_images(raw_body, extra_html)
                             if args.sync_point:
                                 cmt = store.sync_comment(
                                     args.issue_number,
                                     body_arg,
                                     comment_id=existing_cmt["id"],
                                     author=eff_actor,
+                                    tags=edit_tags_arg,
                                     **trace_kw,
                                 )
                             else:
@@ -2965,6 +3477,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                                     args.comment_id,
                                     body_arg,
                                     actor=eff_actor,
+                                    tags=edit_tags_arg,
                                     **trace_kw,
                                 )
                     cmt = _finalize_comment_attachments_and_status(
@@ -3044,24 +3557,31 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 )
                 is_sync_update = sync_existing_cmt is not None
                 trace_kw, _ = _resolve_cli_comment_traceability(args, partial=is_sync_update)
+                raw_sync_tags = getattr(args, "comment_tags", None)
+                sync_tags_arg: Any = normalize_comment_tags(raw_sync_tags) if raw_sync_tags is not None else ...
+                diff_html = ""
+                if bool(getattr(args, "diff_stat", False)):
+                    diff_html = format_diff_stat_html(inspect_git_diff_stat(repo_path=getattr(args, "git_repo", None)))
                 uploaded_assets = []
                 eff_actor = _resolve_comment_actor(args.author, actor) or actor
                 try:
                     imgs_html = _build_embedded_images_html(
                         store, args.image, args.image_url, args.image_alt, uploaded_asset_ids=uploaded_assets
                     )
-                    if args.comment_id is not None and raw_body is None and not imgs_html:
+                    extra_html = "\n\n".join(x for x in (imgs_html, diff_html) if x)
+                    if args.comment_id is not None and raw_body is None and not extra_html:
                         sync_body: str | None = None
-                    elif sync_existing_cmt is not None and raw_body is None and imgs_html:
-                        sync_body = f"{sync_existing_cmt['body']}\n\n{imgs_html}"
+                    elif sync_existing_cmt is not None and raw_body is None and extra_html:
+                        sync_body = f"{sync_existing_cmt['body']}\n\n{extra_html}"
                     else:
-                        sync_body = _combine_rich_text_and_images(raw_body, imgs_html)
+                        sync_body = _combine_rich_text_and_images(raw_body, extra_html)
                     cmt = store.sync_comment(
                         args.issue_number,
                         sync_body,
                         comment_id=args.comment_id,
                         replace_latest=bool(args.replace_latest),
                         author=eff_actor,
+                        tags=sync_tags_arg,
                         **trace_kw,
                     )
                     cmt = _finalize_comment_attachments_and_status(
@@ -3305,6 +3825,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     assignee=args.assignee,
                     milestone=args.milestone,
                     search=args.search,
+                    avoid_scope_conflicts=bool(getattr(args, "avoid_scope_conflicts", False)),
                 )
                 if json_mode:
                     _print_json(res)
@@ -3326,13 +3847,551 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         priority=args.priority,
                         labels=args.labels,
                         milestone=args.milestone,
+                        ttl=getattr(args, "ttl", None),
+                        avoid_scope_conflicts=bool(getattr(args, "avoid_scope_conflicts", False)),
                     )
                 else:
-                    issue = store.claim_issue(args.issue_number, actor=actor, force=bool(args.force))
+                    issue = store.claim_issue(
+                        args.issue_number,
+                        actor=actor,
+                        force=bool(args.force),
+                        ttl=getattr(args, "ttl", None),
+                        strict_scopes=bool(getattr(args, "strict_scopes", False)),
+                    )
                 if json_mode:
                     _print_json(issue)
                 else:
                     _print_issue_detail_human(issue)
+                return 0
+
+            if handler == "heartbeat":
+                issue = store.heartbeat_issue(args.issue_number, ttl=args.ttl, actor=actor)
+                if json_mode:
+                    _print_json(issue)
+                else:
+                    sys.stdout.write(
+                        f"Heartbeat renewed on {issue['display_id']} by {actor} "
+                        f"(expires {format_timestamp_seconds(issue.get('claim_expires_at'))}).\n"
+                    )
+                return 0
+
+            if handler == "reap_stale":
+                res = store.reap_stale_claims(
+                    dry_run=bool(args.dry_run),
+                    reset_status=args.reset_status,
+                    actor=actor,
+                )
+                if json_mode:
+                    _print_json(res)
+                else:
+                    mode_lbl = "Dry-run stale claims" if res["dry_run"] else "Reaped stale claims"
+                    sys.stdout.write(
+                        f"{mode_lbl}: {res['stale_count']} stale, {res['reaped_count']} reaped "
+                        f"(reset_status={res['reset_status']})\n"
+                    )
+                    for item in res.get("items") or []:
+                        sys.stdout.write(
+                            f"  {item['display_id']} claimed_by={item.get('claimed_by')} "
+                            f"expired_at={format_timestamp_seconds(item.get('claim_expires_at'))} — {item['summary']}\n"
+                        )
+                return 0
+
+            if handler == "repo_issue":
+                if args.ensure:
+                    ens = store.ensure_repo_issue(
+                        summary=args.summary,
+                        description=args.description,
+                        actor=explicit_actor,
+                    )
+                    payload_repo: dict[str, Any] = {
+                        "ok": True,
+                        "exists": True,
+                        "created": bool(ens["created"]),
+                        "issue": ens["issue"],
+                    }
+                else:
+                    found_repo = store.get_repo_issue()
+                    payload_repo = {"ok": True, "exists": found_repo is not None, "created": False, "issue": found_repo}
+                if json_mode:
+                    _print_json(payload_repo)
+                else:
+                    if payload_repo["issue"] is None:
+                        sys.stdout.write(
+                            "No singleton 'repo' issue exists yet. Run `itrack.py repo --ensure` to create one.\n"
+                        )
+                    else:
+                        if payload_repo["created"]:
+                            sys.stdout.write("Created singleton 'repo' Captain's Log:\n")
+                        _print_issue_detail_human(payload_repo["issue"])
+                return 0
+
+            if handler == "scope_check":
+                res = store.check_scope_conflicts(
+                    issue_number=getattr(args, "issue_number", None),
+                    scopes=getattr(args, "scopes", None),
+                )
+                if json_mode:
+                    _print_json(res)
+                else:
+                    scope_lbl = f"#{res['issue_number']}" if res.get("issue_number") else "patterns"
+                    sys.stdout.write(
+                        f"File Scopes for {scope_lbl}: {', '.join(res.get('file_scopes') or []) or '(none)'} | "
+                        f"Overlaps: {res['conflict_count']}\n"
+                    )
+                    for conf in res.get("conflicts") or []:
+                        ov_str = ", ".join(
+                            f"{p[0]}<->{p[1]}" if isinstance(p, (list, tuple)) and len(p) >= 2 else str(p)
+                            for p in (conf.get("overlaps") or [])
+                        )
+                        sys.stdout.write(
+                            f"  OVERLAP with {conf['display_id']} ({conf.get('claimed_by') or conf.get('assignee') or 'unassigned'}): "
+                            f"{ov_str}\n"
+                        )
+                return 0
+
+            if handler in ("scope_set", "scope_add", "scope_remove"):
+                mode_map = {"scope_set": "set", "scope_add": "add", "scope_remove": "remove"}
+                issue = store.set_issue_scopes(
+                    args.issue_number,
+                    args.patterns,
+                    mode=mode_map[handler],
+                    actor=actor,
+                )
+                if json_mode:
+                    _print_json(issue)
+                else:
+                    sys.stdout.write(
+                        f"Updated file scopes on {issue['display_id']}: {', '.join(issue.get('file_scopes') or []) or '(none)'}\n"
+                    )
+                return 0
+
+            if handler == "review_request":
+                issue = store.request_review(
+                    args.issue_number,
+                    note=args.note,
+                    keep_status=bool(args.keep_status),
+                    actor=actor,
+                )
+                if json_mode:
+                    _print_json(issue)
+                else:
+                    sys.stdout.write(
+                        f"Review requested on {issue['display_id']} (status={issue['status']}, review_state={issue['review_state']}).\n"
+                    )
+                return 0
+
+            if handler == "review_approve":
+                issue = store.approve_review(args.issue_number, note=args.note, actor=actor)
+                if json_mode:
+                    _print_json(issue)
+                else:
+                    sys.stdout.write(
+                        f"Approved {issue['display_id']} by {actor} (review_state={issue['review_state']}).\n"
+                    )
+                return 0
+
+            if handler == "review_changes_requested":
+                issue = store.request_changes(
+                    args.issue_number,
+                    note=args.note,
+                    move_to_in_progress=bool(args.move_to_in_progress),
+                    actor=actor,
+                )
+                if json_mode:
+                    _print_json(issue)
+                else:
+                    sys.stdout.write(
+                        f"Changes requested on {issue['display_id']} by {actor} (status={issue['status']}, review_state={issue['review_state']}).\n"
+                    )
+                return 0
+
+            if handler == "review_status":
+                issue = store.get_issue(args.issue_number)
+                rev_payload = {
+                    "issue_number": issue["number"],
+                    "display_id": issue["display_id"],
+                    "status": issue["status"],
+                    "review_state": issue.get("review_state", "none"),
+                    "review_updated_by": issue.get("review_updated_by"),
+                    "review_updated_at": issue.get("review_updated_at"),
+                    "review_note": issue.get("review_note") or "",
+                    "reviews": issue.get("reviews") or [],
+                }
+                if json_mode:
+                    _print_json(rev_payload)
+                else:
+                    sys.stdout.write(
+                        f"Review Status for {issue['display_id']}: {rev_payload['review_state']} "
+                        f"(by {rev_payload['review_updated_by'] or '-'}, note: {rev_payload['review_note'] or '-'})\n"
+                    )
+                    for r in rev_payload["reviews"]:
+                        sys.stdout.write(
+                            f"  [{r['id']}] {format_timestamp_seconds(r['created_at'])} {r['action']} by {r['actor']}: {r['note'] or '(no note)'}\n"
+                        )
+                return 0
+
+            if handler == "review_list":
+                items = store.list_reviews(state=args.state)
+                if json_mode:
+                    _print_json({"items": items, "total": len(items), "state_filter": args.state})
+                else:
+                    sys.stdout.write(f"Review Queue ({len(items)}):\n")
+                    for it in items:
+                        sys.stdout.write(
+                            f"  {it['display_id']} [{it['review_state']}] ({it['status']}) {it['summary']} "
+                            f"— by {it.get('review_updated_by') or '-'}\n"
+                        )
+                return 0
+
+            if handler == "verify_record":
+                rec = store.record_verification(
+                    args.issue_number,
+                    command=args.cmd,
+                    exit_code=args.exit_code,
+                    status=args.status,
+                    passed_count=args.passed_count,
+                    failed_count=args.failed_count,
+                    skipped_count=args.skipped_count,
+                    duration_ms=args.duration_ms,
+                    commit_sha=args.commit_sha,
+                    excerpt=args.excerpt,
+                    actor=actor,
+                )
+                if json_mode:
+                    _print_json(rec)
+                else:
+                    sys.stdout.write(
+                        f"Recorded verification #{rec['id']} on #{rec['issue_number']}: "
+                        f"{rec['status']} (exit={rec['exit_code']}) `{rec['command']}`\n"
+                    )
+                return 0
+
+            if handler == "verify_run":
+                store.get_issue(args.issue_number)
+                raw_cmd = str(args.cmd or "").strip()
+                if not raw_cmd:
+                    raise ValidationError("--cmd cannot be empty.")
+                try:
+                    cmd_argv = shlex.split(raw_cmd, posix=(os.name != "nt"))
+                except ValueError as exc:
+                    raise ValidationError(f"Invalid --cmd syntax: {exc}") from exc
+                if not cmd_argv:
+                    raise ValidationError("--cmd cannot be empty.")
+                if args.timeout <= 0:
+                    raise ValidationError("--timeout must be > 0.")
+                t0 = time.monotonic()
+                try:
+                    proc = subprocess.run(
+                        cmd_argv,
+                        capture_output=True,
+                        text=True,
+                        timeout=args.timeout,
+                        check=False,
+                    )
+                    exit_code = int(proc.returncode)
+                    combined_out = "\n".join(x for x in (proc.stdout.strip(), proc.stderr.strip()) if x)
+                except subprocess.TimeoutExpired as exc:
+                    exit_code = 124
+                    combined_out = f"Command timed out after {args.timeout}s: {exc}"
+                except FileNotFoundError as exc:
+                    raise ValidationError(f"Verification executable not found: '{cmd_argv[0]}'") from exc
+                except OSError as exc:
+                    raise ValidationError(f"Failed to execute verification command: {exc}") from exc
+                elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
+                head_sha: str | None = None
+                try:
+                    head_info = inspect_git_head()
+                    if head_info.get("is_git_repo") and head_info.get("commit_sha"):
+                        head_sha = str(head_info["commit_sha"])
+                except Exception:
+                    head_sha = None
+                rec = store.record_verification(
+                    args.issue_number,
+                    command=raw_cmd,
+                    exit_code=exit_code,
+                    duration_ms=elapsed_ms,
+                    commit_sha=head_sha,
+                    excerpt=combined_out[-2000:],
+                    actor=actor,
+                )
+                if json_mode:
+                    _print_json(rec)
+                else:
+                    sys.stdout.write(
+                        f"Executed verification #{rec['id']} on #{rec['issue_number']}: "
+                        f"{rec['status']} (exit={rec['exit_code']}, {elapsed_ms}ms) `{rec['command']}`\n"
+                    )
+                return 0 if exit_code == 0 else 1
+
+            if handler == "verify_list":
+                num = parse_issue_number(args.issue_number)
+                recs = store.list_verifications(num)
+                if json_mode:
+                    _print_json({"issue_number": num, "verifications": recs, "total": len(recs)})
+                else:
+                    sys.stdout.write(f"Verifications for #{num} ({len(recs)}):\n")
+                    for r in recs:
+                        dur = f", {r['duration_ms']}ms" if r.get("duration_ms") is not None else ""
+                        sys.stdout.write(
+                            f"  [{r['id']}] {format_timestamp_seconds(r['created_at'])} {r['status']} "
+                            f"(exit={r['exit_code']}{dur}) by {r['actor']}: `{r['command']}`\n"
+                        )
+                return 0
+
+            if handler == "similar":
+                res = find_similar_issues(
+                    store,
+                    args.query,
+                    limit=args.limit,
+                    exclude_number=args.exclude_number,
+                    include_closed=not bool(args.open_only),
+                )
+                if json_mode:
+                    _print_json(res)
+                else:
+                    sys.stdout.write(f"Similar issues for '{res['query']}' ({res['total']} matches):\n")
+                    for m in res["matches"]:
+                        sys.stdout.write(
+                            f"  {m['display_id']} [{m['status']}] (score={m['score']}, overlap={','.join(m['matched_terms']) or '-'}) — {m['summary']}\n"
+                        )
+                return 0
+
+            if handler == "doctor":
+                res = run_workspace_doctor(store, repo_path=args.repo, fix=bool(args.fix), actor=actor)
+                if json_mode:
+                    _print_json(res)
+                else:
+                    sys.stdout.write(
+                        f"iTrack Workspace Doctor — Health: {res['health'].upper()} "
+                        f"(ok={res['summary']['ok']}, warn={res['summary']['warn']}, error={res['summary']['error']})\n"
+                    )
+                    for chk in res["checks"]:
+                        sys.stdout.write(f"  [{chk['status'].upper():5s}] {chk['name']}: {chk['message']}\n")
+                    if res.get("fixes_applied"):
+                        sys.stdout.write("  Fixes Applied:\n")
+                        for fx in res["fixes_applied"]:
+                            sys.stdout.write(f"    - {fx}\n")
+                return 0 if res["ok"] else 1
+
+            if handler == "changelog":
+                res = generate_changelog(
+                    store,
+                    since=args.since,
+                    until=args.until,
+                    milestone=args.milestone,
+                    release_tag=args.release_tag,
+                    title=args.title,
+                    include_open=bool(args.include_open),
+                    repo_path=args.repo,
+                )
+                if args.output is not None:
+                    out_p = Path(args.output)
+                    if out_p.exists() and out_p.is_dir():
+                        raise ValidationError(f"Output path is an existing directory: {out_p}")
+                    out_p.parent.mkdir(parents=True, exist_ok=True)
+                    out_p.write_text(res["markdown"], encoding="utf-8")
+                    res["output"] = str(out_p)
+                if json_mode:
+                    _print_json(res)
+                else:
+                    if args.output is not None:
+                        sys.stdout.write(f"Wrote changelog ({res['total_issues']} issues) to {args.output}\n")
+                    else:
+                        sys.stdout.write(res["markdown"] + ("\n" if not res["markdown"].endswith("\n") else ""))
+                return 0
+
+            if handler == "template_list":
+                tpls = store.list_templates()
+                if json_mode:
+                    _print_json({"templates": tpls, "total": len(tpls)})
+                else:
+                    sys.stdout.write(f"Issue Templates ({len(tpls)}):\n")
+                    for t in tpls:
+                        sys.stdout.write(
+                            f"  {t['name']} ({t['issue_type']}, {t['priority']}) — {t['description'] or 'no description'} "
+                            f"[checklist={len(t['checklist'])}, scopes={len(t['file_scopes'])}]\n"
+                        )
+                return 0
+
+            if handler == "template_show":
+                tpl = store.get_template(args.name)
+                if json_mode:
+                    _print_json(tpl)
+                else:
+                    sys.stdout.write(
+                        f"Template '{tpl['name']}' ({tpl['issue_type']}, {tpl['priority']})\n"
+                        f"  Description   : {tpl['description'] or '-'}\n"
+                        f"  Summary Prefix: {tpl['summary_prefix'] or '-'}\n"
+                        f"  Labels        : {', '.join(tpl['labels']) or 'none'}\n"
+                        f"  File Scopes   : {', '.join(tpl['file_scopes']) or 'none'}\n"
+                        f"  Checklist     : {len(tpl['checklist'])} item(s)\n"
+                    )
+                return 0
+
+            if handler == "template_create":
+                tpl = store.create_template(
+                    args.name,
+                    description=args.description,
+                    issue_type=args.issue_type,
+                    priority=args.priority,
+                    labels=normalize_label_list([args.labels]) if args.labels else [],
+                    summary_prefix=args.summary_prefix,
+                    body_template=args.body,
+                    checklist=args.checklist,
+                    file_scopes=args.file_scopes,
+                    actor=actor,
+                )
+                if json_mode:
+                    _print_json(tpl)
+                else:
+                    sys.stdout.write(f"Created template '{tpl['name']}' ({tpl['issue_type']}, {tpl['priority']}).\n")
+                return 0
+
+            if handler == "template_delete":
+                if not args.yes:
+                    raise ValidationError("Confirmation required: pass --yes to delete a template.")
+                res = store.delete_template(args.name, actor=actor)
+                if json_mode:
+                    _print_json(res)
+                else:
+                    sys.stdout.write(f"Deleted template '{res['name']}'.\n")
+                return 0
+
+            if handler == "template_seed":
+                res = store.seed_builtin_templates(actor=actor)
+                if json_mode:
+                    _print_json(res)
+                else:
+                    sys.stdout.write(
+                        f"Seeded built-in templates: created={len(res['created'])}, skipped={len(res['skipped'])}\n"
+                    )
+                return 0
+
+            if handler == "remote_status":
+                res = get_remote_status(store, provider=args.provider, repo=args.repo)
+                if json_mode:
+                    _print_json(res)
+                else:
+                    sys.stdout.write(f"Remote Issue Links ({res['linked_count']}):\n")
+                    for it in res["issues"]:
+                        rl = it["remote_link"]
+                        sys.stdout.write(
+                            f"  {it['display_id']} [{it['status']}] <-> {rl['provider']}:{rl['repo']}#{rl['number']} ({rl.get('url') or '-'})\n"
+                        )
+                return 0
+
+            if handler == "remote_link":
+                issue = store.set_remote_link(
+                    args.issue_number,
+                    provider=args.provider,
+                    repo=args.repo,
+                    remote_issue_number=args.remote_number,
+                    remote_url=args.url,
+                    actor=actor,
+                )
+                if json_mode:
+                    _print_json(issue)
+                else:
+                    rl = issue.get("remote_link") or {}
+                    sys.stdout.write(
+                        f"Linked {issue['display_id']} <-> {rl.get('provider')}:{rl.get('repo')}#{rl.get('number')}\n"
+                    )
+                return 0
+
+            if handler == "remote_pull":
+                res = pull_remote_issues(
+                    store,
+                    provider=args.provider,
+                    repo=args.repo,
+                    state=args.state,
+                    label=args.label,
+                    limit=args.limit,
+                    token=args.token,
+                    api_base=args.api_base,
+                    dry_run=bool(args.dry_run),
+                    actor=actor,
+                )
+                if json_mode:
+                    _print_json(res)
+                else:
+                    sys.stdout.write(
+                        f"Remote pull ({res['provider']}:{res['repo']}): created={len(res['created'])}, "
+                        f"updated={len(res['updated'])}, dry_run={res['dry_run']}\n"
+                    )
+                return 0
+
+            if handler == "remote_push":
+                res = push_remote_issue(
+                    store,
+                    args.issue_number,
+                    provider=args.provider,
+                    repo=args.repo,
+                    token=args.token,
+                    api_base=args.api_base,
+                    dry_run=bool(args.dry_run),
+                    actor=actor,
+                )
+                if json_mode:
+                    _print_json(res)
+                else:
+                    sys.stdout.write(
+                        f"Remote push #{res['issue_number']} -> {res['provider']}:{res['repo']} "
+                        f"action={res['action']} (dry_run={res['dry_run']})\n"
+                    )
+                return 0
+
+            if handler == "ledger_status":
+                res = get_ledger_status(store)
+                if json_mode:
+                    _print_json(res)
+                else:
+                    st_lbl = "in-sync" if res["in_sync"] else ("missing" if not res["exists"] else "stale")
+                    sys.stdout.write(
+                        f"JSONL Ledger ({res['ledger_path']}): {st_lbl} "
+                        f"(expected={res['expected_records']}, actual={res['actual_records']})\n"
+                    )
+                return 0
+
+            if handler == "ledger_sync":
+                res = sync_ledger(store, actor=actor)
+                if json_mode:
+                    _print_json(res)
+                else:
+                    sys.stdout.write(
+                        f"Synced JSONL ledger -> {res['ledger_path']} ({res['records']} records, {res['size_bytes']} bytes)\n"
+                    )
+                return 0
+
+            if handler == "ledger_rebuild":
+                res = rebuild_from_ledger(store)
+                if json_mode:
+                    _print_json(res)
+                else:
+                    total_rebuilt = sum(int(v) for v in (res.get("rebuilt_counts") or {}).values())
+                    sys.stdout.write(
+                        f"Rebuilt SQLite store from {res['ledger_path']} ({total_rebuilt} records).\n"
+                    )
+                return 0
+
+            if handler == "gc":
+                res = run_workspace_gc(
+                    store,
+                    dedupe=not bool(args.no_dedupe),
+                    prune_orphans=not bool(args.no_prune_orphans),
+                    vacuum=not bool(args.no_vacuum),
+                    dry_run=bool(args.dry_run),
+                    budget_mb=args.budget_mb,
+                    actor=actor,
+                )
+                if json_mode:
+                    _print_json(res)
+                else:
+                    mode_lbl = "Dry-run GC" if res["dry_run"] else "Workspace GC"
+                    sys.stdout.write(
+                        f"{mode_lbl}: deduped={res['deduped_count']}, pruned_orphans={res['pruned_orphan_count']}, "
+                        f"vacuumed={res['vacuumed']}, bytes_freed={res['bytes_freed']}, "
+                        f"total_mb={res['after']['total_mb']}\n"
+                    )
                 return 0
 
             if handler == "checklist_list":

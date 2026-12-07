@@ -16,16 +16,29 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 
 from itrack_core.analytics import compute_workspace_stats
+from itrack_core.changelog import generate_changelog
+from itrack_core.context_packer import pack_compact_issue_context
 from itrack_core.exporter import export_issues, import_issues_json
 from itrack_core.git_tracker import (
+    format_diff_stat_html,
     get_git_hook_status,
     inspect_git_commit,
+    inspect_git_diff_stat,
     inspect_git_head,
     install_git_hook,
     remove_git_hook,
     resolve_comment_traceability_with_git,
     sync_repo_commits,
 )
+from itrack_core.ledger import (
+    get_ledger_status,
+    get_merge_driver_status,
+    install_merge_driver,
+    rebuild_from_ledger,
+    remove_merge_driver,
+    sync_ledger,
+)
+from itrack_core.maintenance import inspect_gc_report, run_workspace_doctor, run_workspace_gc
 from itrack_core.mcp_server import get_mcp_tools_manifest
 from itrack_core.models import (
     DEFAULT_TUI_VIEW,
@@ -44,6 +57,8 @@ from itrack_core.onboarding import (
     install_repo_onboarding,
     remove_repo_onboarding,
 )
+from itrack_core.remote_sync import get_remote_status, pull_remote_issues, push_remote_issue
+from itrack_core.similarity import find_similar_issues
 from itrack_core.storage import (
     DEFAULT_REPO_ROOT,
     IssueStore,
@@ -52,6 +67,7 @@ from itrack_core.storage import (
 )
 from itrack_core.tui import render_tui_snapshot
 from itrack_core.ui import render_spa_html
+from itrack_core.upgrader import apply_upgrade, check_for_upgrade
 
 _UNSET = object()
 
@@ -321,6 +337,21 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             milestone=payload.get("milestone"),
         )
 
+    @app.get("/api/issues/similar")
+    async def find_similar_issues_endpoint(
+        q: str = Query(...),
+        limit: int = Query(5),
+        include_closed: bool = Query(True),
+        exclude: str | None = Query(None),
+    ) -> dict[str, Any]:
+        return find_similar_issues(
+            store,
+            q,
+            limit=limit,
+            include_closed=include_closed,
+            exclude_number=exclude,
+        )
+
     @app.post("/api/issues", status_code=201)
     async def create_issue_endpoint(request: Request) -> dict[str, Any]:
         payload = await _read_json_dict(request)
@@ -329,12 +360,13 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         raw_type = payload["issue_type"] if "issue_type" in payload else payload.get("type")
         raw_parent = payload.get("parent_number")
         eff_parent = None if (raw_parent is None or str(raw_parent).strip() == "") else raw_parent
-        return store.create_issue(
+        tpl_name = payload.get("template")
+        created = store.create_issue(
             summary=payload.get("summary"),  # type: ignore[arg-type]
-            description=payload.get("description"),  # type: ignore[arg-type]
+            description=payload.get("description"),
             status="open" if raw_status is None else raw_status,
-            priority="medium" if raw_priority is None else raw_priority,
-            issue_type="task" if raw_type is None else raw_type,
+            priority=raw_priority if tpl_name else ("medium" if raw_priority is None else raw_priority),
+            issue_type=raw_type if tpl_name else ("task" if raw_type is None else raw_type),
             labels=payload.get("labels"),
             assignee=payload.get("assignee"),
             reporter=payload.get("reporter"),
@@ -343,8 +375,19 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             relationships=payload.get("relationships"),
             parent_number=eff_parent,
             checklist=payload.get("checklist"),
+            file_scopes=payload.get("file_scopes"),
+            template=tpl_name,
             actor=payload.get("actor"),
         )
+        if _opt_bool(payload, "check_duplicates", False):
+            sim = find_similar_issues(
+                store,
+                f"{created['summary']} {created['description_text'][:200]}",
+                exclude_number=created["number"],
+                limit=5,
+            )
+            created["similar_issues"] = sim["matches"]
+        return created
 
     @app.post("/api/issues/bulk")
     async def bulk_issues_endpoint(request: Request) -> dict[str, Any]:
@@ -388,7 +431,14 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         return attach_http_urls_to_media(store.get_issue(number), str(request.base_url))
 
     @app.get("/api/issues/{number}/context")
-    async def get_issue_context_endpoint(number: str, request: Request) -> dict[str, Any]:
+    async def get_issue_context_endpoint(
+        number: str,
+        request: Request,
+        compact: bool = Query(False),
+        max_tokens: int = Query(1500),
+    ) -> dict[str, Any]:
+        if compact:
+            return pack_compact_issue_context(store, number, max_tokens=max_tokens)
         return attach_http_urls_to_media(store.get_issue_context(number), str(request.base_url))
 
     @app.patch("/api/issues/{number}")
@@ -430,6 +480,11 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             parent_arg = None if (raw_parent is None or str(raw_parent).strip() == "") else raw_parent
 
         issue_type_val = payload["issue_type"] if "issue_type" in payload else payload.get("type")
+        scopes_arg: Any = ...
+        if _opt_bool(payload, "clear_scopes", False):
+            scopes_arg = []
+        elif "file_scopes" in payload:
+            scopes_arg = payload.get("file_scopes")
 
         return store.update_issue(
             number,
@@ -446,6 +501,10 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             set_labels=payload.get("set_labels"),
             add_labels=payload.get("add_labels"),
             remove_labels=payload.get("remove_labels"),
+            file_scopes=scopes_arg,
+            require_checklist_complete=_opt_bool(payload, "require_checklist_complete", False),
+            require_green_verify=_opt_bool(payload, "require_green_verify", False),
+            require_approved=_opt_bool(payload, "require_approved", False),
             actor=payload.get("actor"),
         )
 
@@ -456,6 +515,99 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             number,
             actor=payload.get("actor"),
             force=_opt_bool(payload, "force", False),
+            ttl=payload.get("ttl"),
+            strict_scopes=_opt_bool(payload, "strict_scopes", False),
+        )
+
+    @app.post("/api/issues/{number}/heartbeat")
+    async def heartbeat_issue_endpoint(number: str, request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request, allow_empty=True)
+        return store.heartbeat_issue(
+            number,
+            actor=payload.get("actor"),
+            ttl=payload.get("ttl", "30m"),
+        )
+
+    @app.get("/api/claims/stale")
+    async def list_stale_claims_endpoint() -> dict[str, Any]:
+        stale = store.list_stale_claims()
+        return {"ok": True, "count": len(stale), "items": stale}
+
+    @app.post("/api/claims/reap-stale")
+    async def reap_stale_claims_endpoint(request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request, allow_empty=True)
+        return store.reap_stale_claims(
+            reset_status=str(payload.get("reset_status") or "open"),
+            dry_run=_opt_bool(payload, "dry_run", False),
+            actor=payload.get("actor"),
+        )
+
+    @app.put("/api/issues/{number}/scopes")
+    async def set_issue_scopes_endpoint(number: str, request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request)
+        return store.set_issue_scopes(
+            number,
+            payload.get("file_scopes"),
+            mode=str(payload.get("mode") or "set"),
+            actor=payload.get("actor"),
+        )
+
+    @app.get("/api/issues/{number}/scope-conflicts")
+    async def check_scope_conflicts_endpoint(number: str) -> dict[str, Any]:
+        return store.check_scope_conflicts(number)
+
+    @app.get("/api/issues/{number}/reviews")
+    async def list_issue_reviews_endpoint(number: str) -> dict[str, Any]:
+        iss = store.get_issue(number)
+        return {"issue_number": iss["number"], "review_state": iss["review_state"], "reviews": iss["reviews"]}
+
+    @app.post("/api/issues/{number}/review")
+    async def review_issue_endpoint(number: str, request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request)
+        raw_act = str(payload.get("action") or "").strip().lower().replace("-", "_")
+        note = str(payload.get("note") or "")
+        actor = payload.get("actor")
+        if raw_act == "request":
+            return store.request_review(number, actor=actor, note=note, keep_status=_opt_bool(payload, "keep_status", False))
+        if raw_act == "approve":
+            return store.approve_review(number, actor=actor, note=note)
+        if raw_act == "changes_requested":
+            return store.request_changes(
+                number,
+                actor=actor,
+                note=note,
+                move_to_in_progress=_opt_bool(payload, "move_to_in_progress", False),
+            )
+        raise ValidationError("review action must be 'request', 'approve', or 'changes_requested'.")
+
+    @app.get("/api/reviews")
+    async def list_all_reviews_endpoint(state: str | None = Query(None)) -> dict[str, Any]:
+        items = store.list_reviews(state=state if (state and state.strip()) else None)
+        return {"ok": True, "count": len(items), "items": items}
+
+    @app.get("/api/issues/{number}/verifications")
+    async def list_verifications_endpoint(number: str) -> dict[str, Any]:
+        num = parse_issue_number(number)
+        items = store.list_verifications(num)
+        return {"issue_number": num, "count": len(items), "verifications": items, "latest": items[-1] if items else None}
+
+    @app.post("/api/issues/{number}/verifications", status_code=201)
+    async def record_verification_endpoint(number: str, request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request)
+        if "exit_code" not in payload:
+            raise ValidationError("exit_code is required.")
+        return store.record_verification(
+            number,
+            command=str(payload.get("command") or ""),
+            exit_code=int(payload["exit_code"]),
+            status=payload.get("status"),
+            passed_count=payload.get("passed_count"),
+            failed_count=payload.get("failed_count"),
+            skipped_count=payload.get("skipped_count"),
+            duration_ms=payload.get("duration_ms"),
+            commit_sha=payload.get("commit_sha"),
+            excerpt=str(payload.get("excerpt") or ""),
+            actor=payload.get("actor"),
         )
 
     @app.get("/api/issues/{number}/graph")
@@ -577,7 +729,13 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
     @app.post("/api/issues/{number}/close")
     async def close_issue_endpoint(number: str, request: Request) -> dict[str, Any]:
         payload = await _read_json_dict(request, allow_empty=True)
-        return store.close_issue(number, actor=payload.get("actor"))
+        return store.close_issue(
+            number,
+            require_checklist_complete=_opt_bool(payload, "require_checklist_complete", False),
+            require_green_verify=_opt_bool(payload, "require_green_verify", False),
+            require_approved=_opt_bool(payload, "require_approved", False),
+            actor=payload.get("actor"),
+        )
 
     @app.post("/api/issues/{number}/reopen")
     async def reopen_issue_endpoint(number: str, request: Request) -> dict[str, Any]:
@@ -623,8 +781,14 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         return store.remove_relationship(number, relationship_id=relationship_id)
 
     @app.get("/api/git-head")
-    async def git_head_endpoint(repo_path: str | None = Query(None)) -> dict[str, Any]:
-        return inspect_git_head(repo_path=repo_path)
+    async def git_head_endpoint(
+        repo_path: str | None = Query(None),
+        diff_stat: bool = Query(False),
+    ) -> dict[str, Any]:
+        info = inspect_git_head(repo_path=repo_path)
+        if diff_stat:
+            info["diff_stat"] = inspect_git_diff_stat(repo_path=repo_path)
+        return info
 
     @app.get("/api/comments")
     async def list_all_comments_endpoint(
@@ -634,16 +798,19 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         issue_number: str | None = Query(None),
         author: str | None = Query(None),
         search: str | None = Query(None),
+        tag: str | None = Query(None),
         sort_order: str | None = Query(None),
         include_archived: bool = Query(False),
     ) -> dict[str, Any]:
         issue_arg = issue_number if (issue_number is not None and issue_number.strip() != "") else None
+        tag_arg = tag if (tag is not None and tag.strip() != "") else None
         res = store.list_comments_paginated(
             issue_number=issue_arg,
             page=page,
             per_page=per_page,
             author=author,
             search=search,
+            tags=tag_arg,
             sort_order=sort_order,
             include_archived=include_archived,
         )
@@ -661,9 +828,10 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         per_page: str | None = Query(None),
         author: str | None = Query(None),
         search: str | None = Query(None),
+        tag: str | None = Query(None),
         sort_order: str | None = Query(None),
     ) -> dict[str, Any]:
-        has_query = any(v is not None and v != "" for v in (page, per_page, author, search, sort_order))
+        has_query = any(v is not None and v != "" for v in (page, per_page, author, search, tag, sort_order))
         if has_query:
             res = store.list_comments_paginated(
                 issue_number=number,
@@ -671,6 +839,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
                 per_page=per_page or "10",
                 author=author,
                 search=search,
+                tags=tag if (tag and tag.strip()) else None,
                 sort_order=sort_order,
             )
             return attach_http_urls_to_media(res, str(request.base_url))
@@ -731,8 +900,13 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         target_status = validate_enum(raw_status, VALID_STATUSES, "status") if raw_status is not None else None
         clean_author, eff_actor = _resolve_comment_actors(payload)
         trace_kw, _ = _extract_comment_traceability(payload, partial=False)
+        body_raw = payload.get("body")
+        if _opt_bool(payload, "include_diff_stat", False) and isinstance(body_raw, str):
+            stat_html = format_diff_stat_html(inspect_git_diff_stat(repo_path=validate_optional_text(payload.get("repo_path"))))
+            if stat_html:
+                body_raw = f"{body_raw}\n{stat_html}"
         store.get_issue(number)
-        cmt = store.add_comment(number, payload.get("body"), author=clean_author, **trace_kw)  # type: ignore[arg-type]
+        cmt = store.add_comment(number, body_raw, author=clean_author, tags=payload.get("tags"), **trace_kw)  # type: ignore[arg-type]
         if target_status is not None:
             store.update_issue(number, status=target_status, actor=eff_actor)
         return cmt
@@ -746,13 +920,19 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         _, eff_actor = _resolve_comment_actors(payload, author_first=True)
         is_update_target = payload.get("comment_id") is not None or replace_latest
         trace_kw, _ = _extract_comment_traceability(payload, partial=is_update_target)
+        body_raw = payload.get("body")
+        if _opt_bool(payload, "include_diff_stat", False) and isinstance(body_raw, str):
+            stat_html = format_diff_stat_html(inspect_git_diff_stat(repo_path=validate_optional_text(payload.get("repo_path"))))
+            if stat_html:
+                body_raw = f"{body_raw}\n{stat_html}"
         store.get_issue(number)
         cmt = store.sync_comment(
             number,
-            payload.get("body"),
+            body_raw,
             comment_id=payload.get("comment_id"),
             replace_latest=replace_latest,
             author=eff_actor,
+            tags=payload.get("tags"),
             **trace_kw,
         )
         if target_status is not None:
@@ -770,6 +950,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         target_status = validate_enum(raw_status, VALID_STATUSES, "status") if raw_status is not None else None
         _, eff_actor = _resolve_comment_actors(payload)
         trace_kw, has_trace = _extract_comment_traceability(payload, partial=True)
+        tags_arg = payload.get("tags") if "tags" in payload else _STORE_UNSET
         if "body" in payload:
             if payload["body"] is None:
                 raise ValidationError("'body' cannot be null.")
@@ -778,19 +959,21 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
                 comment_id,
                 payload["body"],
                 actor=eff_actor,
+                tags=tags_arg,
                 **trace_kw,
             )
-        elif has_trace:
+        elif has_trace or tags_arg is not _STORE_UNSET:
             cmt = store.update_comment(
                 number,
                 comment_id,
                 None,
                 actor=eff_actor,
+                tags=tags_arg,
                 **trace_kw,
             )
         else:
             if target_status is None:
-                raise ValidationError("Provide 'body', traceability metadata, or 'status' to update comment.")
+                raise ValidationError("Provide 'body', tags, traceability metadata, or 'status' to update comment.")
             cmt = store.get_comment(number, comment_id)
         if target_status is not None:
             store.update_issue(number, status=target_status, actor=eff_actor)
@@ -1189,6 +1372,205 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             width=width,
             height=height,
             repo_path=repo_path,
+        )
+
+    @app.get("/api/repo")
+    async def get_repo_issue_endpoint(request: Request) -> dict[str, Any]:
+        repo_iss = store.get_repo_issue()
+        return {
+            "ok": True,
+            "exists": repo_iss is not None,
+            "issue": attach_http_urls_to_media(repo_iss, str(request.base_url)) if repo_iss else None,
+        }
+
+    @app.post("/api/repo/ensure")
+    async def ensure_repo_issue_endpoint(request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request, allow_empty=True)
+        res = store.ensure_repo_issue(
+            summary=payload.get("summary"),
+            description=payload.get("description"),
+            actor=payload.get("actor"),
+        )
+        res["issue"] = attach_http_urls_to_media(res["issue"], str(request.base_url))
+        return res
+
+    @app.get("/api/doctor")
+    async def doctor_endpoint(repo_path: str | None = Query(None)) -> dict[str, Any]:
+        return run_workspace_doctor(store, repo_path=repo_path, fix=False)
+
+    @app.post("/api/doctor/fix")
+    async def doctor_fix_endpoint(request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request, allow_empty=True)
+        return run_workspace_doctor(
+            store,
+            repo_path=payload.get("repo_path"),
+            fix=True,
+            actor=payload.get("actor"),
+        )
+
+    @app.get("/api/ledger/status")
+    async def ledger_status_endpoint() -> dict[str, Any]:
+        return get_ledger_status(store)
+
+    @app.post("/api/ledger/sync")
+    async def ledger_sync_endpoint(request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request, allow_empty=True)
+        return sync_ledger(store, actor=payload.get("actor"))
+
+    @app.post("/api/ledger/rebuild")
+    async def ledger_rebuild_endpoint() -> dict[str, Any]:
+        return rebuild_from_ledger(store)
+
+    @app.get("/api/merge-driver/status")
+    async def merge_driver_status_endpoint(repo_path: str | None = Query(None)) -> dict[str, Any]:
+        return get_merge_driver_status(repo_path=repo_path)
+
+    @app.post("/api/merge-driver/install")
+    async def merge_driver_install_endpoint(request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request, allow_empty=True)
+        return install_merge_driver(repo_path=payload.get("repo_path"))
+
+    @app.delete("/api/merge-driver")
+    async def merge_driver_remove_endpoint(repo_path: str | None = Query(None)) -> dict[str, Any]:
+        return remove_merge_driver(repo_path=repo_path)
+
+    @app.get("/api/gc/report")
+    async def gc_report_endpoint(budget_mb: float | None = Query(None)) -> dict[str, Any]:
+        return inspect_gc_report(store, budget_mb=budget_mb)
+
+    @app.post("/api/gc/run")
+    async def gc_run_endpoint(request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request, allow_empty=True)
+        return run_workspace_gc(
+            store,
+            dedupe=_opt_bool(payload, "dedupe", True),
+            prune_orphans=_opt_bool(payload, "prune_orphans", True),
+            vacuum=_opt_bool(payload, "vacuum", True),
+            dry_run=_opt_bool(payload, "dry_run", False),
+            budget_mb=payload.get("budget_mb"),
+            actor=payload.get("actor"),
+        )
+
+    @app.get("/api/upgrade/check")
+    async def upgrade_check_endpoint(repo: str = Query("ddastoor/itrack")) -> dict[str, Any]:
+        return check_for_upgrade(repo=repo)
+
+    @app.post("/api/upgrade/apply")
+    async def upgrade_apply_endpoint(request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request, allow_empty=True)
+        return apply_upgrade(
+            target_dir=payload.get("target_dir"),
+            data_dir=store.data_dir,
+            repo=str(payload.get("repo") or "ddastoor/itrack"),
+            zip_path=payload.get("zip_path"),
+            expected_sha256=payload.get("expected_sha256"),
+            refresh_onboard=_opt_bool(payload, "refresh_onboard", True),
+            repo_path=payload.get("repo_path"),
+            force=_opt_bool(payload, "force", False),
+        )
+
+    @app.get("/api/changelog")
+    async def changelog_endpoint(
+        since: str | None = Query(None),
+        until: str | None = Query(None),
+        milestone: str | None = Query(None),
+        release_tag: str | None = Query(None),
+        title: str | None = Query(None),
+        include_open: bool = Query(False),
+        repo_path: str | None = Query(None),
+    ) -> dict[str, Any]:
+        return generate_changelog(
+            store,
+            since=since,
+            until=until,
+            milestone=milestone,
+            release_tag=release_tag,
+            title=title,
+            include_open=include_open,
+            repo_path=repo_path,
+        )
+
+    @app.get("/api/templates")
+    async def list_templates_endpoint() -> dict[str, Any]:
+        items = store.list_templates()
+        return {"ok": True, "count": len(items), "total": len(items), "templates": items}
+
+    @app.get("/api/templates/{name}")
+    async def get_template_endpoint(name: str) -> dict[str, Any]:
+        return store.get_template(name)
+
+    @app.post("/api/templates", status_code=201)
+    async def create_template_endpoint(request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request)
+        return store.create_template(
+            str(payload.get("name") or ""),
+            description=str(payload.get("description") or ""),
+            issue_type=str(payload.get("issue_type") or "task"),
+            priority=str(payload.get("priority") or "medium"),
+            labels=payload.get("labels"),
+            summary_prefix=str(payload.get("summary_prefix") or ""),
+            body_template=str(payload.get("body_template") or ""),
+            checklist=payload.get("checklist"),
+            file_scopes=payload.get("file_scopes"),
+            actor=payload.get("actor"),
+        )
+
+    @app.post("/api/templates/seed")
+    async def seed_templates_endpoint(request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request, allow_empty=True)
+        return store.seed_builtin_templates(actor=payload.get("actor"))
+
+    @app.delete("/api/templates/{name}")
+    async def delete_template_endpoint(name: str) -> dict[str, Any]:
+        return store.delete_template(name)
+
+    @app.get("/api/remote/status")
+    async def remote_status_endpoint(
+        provider: str | None = Query(None),
+        repo: str | None = Query(None),
+    ) -> dict[str, Any]:
+        return get_remote_status(store, provider=provider, repo=repo)
+
+    @app.post("/api/remote/link")
+    async def remote_link_endpoint(request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request)
+        return store.set_remote_link(
+            payload.get("issue_number", ""),
+            provider=str(payload.get("provider") or ""),
+            repo=str(payload.get("repo") or ""),
+            remote_issue_number=payload.get("remote_issue_number", ""),
+            remote_url=payload.get("remote_url"),
+            actor=payload.get("actor"),
+        )
+
+    @app.post("/api/remote/pull")
+    async def remote_pull_endpoint(request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request)
+        return pull_remote_issues(
+            store,
+            provider=str(payload.get("provider") or ""),
+            repo=str(payload.get("repo") or ""),
+            state=str(payload.get("state") or "open"),
+            label=payload.get("label"),
+            limit=int(payload.get("limit") or 20),
+            token=payload.get("token"),
+            api_base=payload.get("api_base"),
+            dry_run=_opt_bool(payload, "dry_run", False),
+            actor=payload.get("actor"),
+        )
+
+    @app.post("/api/remote/push")
+    async def remote_push_endpoint(request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request)
+        return push_remote_issue(
+            store,
+            payload.get("issue_number", ""),
+            provider=str(payload.get("provider") or ""),
+            repo=str(payload.get("repo") or ""),
+            token=payload.get("token"),
+            api_base=payload.get("api_base"),
+            dry_run=_opt_bool(payload, "dry_run", False),
+            actor=payload.get("actor"),
         )
 
     @app.get("/api/events")

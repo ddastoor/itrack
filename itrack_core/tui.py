@@ -15,13 +15,28 @@ import textwrap
 from typing import Any, Literal, cast
 
 from itrack_core.analytics import compute_workspace_stats
+from itrack_core.changelog import generate_changelog
+from itrack_core.context_packer import pack_compact_issue_context
 from itrack_core.exporter import export_issues, import_issues_json
 from itrack_core.git_tracker import (
+    format_diff_stat_html,
     get_git_hook_status,
     inspect_git_commit,
+    inspect_git_diff_stat,
     inspect_git_head,
     resolve_comment_traceability_with_git,
     sync_repo_commits,
+)
+from itrack_core.ledger import (
+    get_ledger_status,
+    get_merge_driver_status,
+    install_merge_driver,
+    sync_ledger,
+)
+from itrack_core.maintenance import (
+    inspect_gc_report,
+    run_workspace_doctor,
+    run_workspace_gc,
 )
 from itrack_core.models import (
     DEFAULT_TUI_VIEW,
@@ -29,17 +44,21 @@ from itrack_core.models import (
     ITrackError,
     SYNC_POINT_MARKER,
     VALID_BOARD_GROUP_BY,
+    VALID_COMMENT_TAGS,
     VALID_EXPORT_FORMATS,
     VALID_ISSUE_TYPES,
     VALID_PRIORITIES,
     VALID_RELATIONSHIP_TYPES,
     VALID_RELEASE_STATUSES,
+    VALID_REMOTE_PROVIDERS,
     VALID_SORT_FIELDS,
     VALID_STATUSES,
     VALID_TUI_VIEWS,
     VERSION,
     ValidationError,
     format_timestamp_seconds,
+    normalize_comment_tags,
+    normalize_file_scopes,
     normalize_label_list,
     parse_comment_id,
     parse_issue_number,
@@ -51,9 +70,12 @@ from itrack_core.onboarding import (
     install_repo_onboarding,
     remove_repo_onboarding,
 )
+from itrack_core.remote_sync import get_remote_status
 from itrack_core.richtext import render_rich_html_for_cli
 from itrack_core.server_ctl import get_server_status, start_server, stop_server
+from itrack_core.similarity import find_similar_issues
 from itrack_core.storage import IssueStore
+from itrack_core.upgrader import check_for_upgrade
 
 BOARD_STATUS_ORDER: tuple[str, ...] = (
     "open",
@@ -69,15 +91,16 @@ TUI_KEYBINDINGS: tuple[tuple[str, str, str], ...] = (
     ("Global", "1-6 / Tab / #", "Views: 1=Resume, 2=Issues, 3=Board, 4=Detail, 5=Comments, 6=Ops | #=Jump to #N"),
     ("Global", "r / ? / q", "Refresh live store / Toggle Help & Features overlay / Quit TUI"),
     ("Navigation", "j/k, Up/Down, PgUp/Dn", "Move selection or scroll; g/G top/bottom; Enter open; b/Esc back"),
-    ("Resume", "c / Enter", "Atomically claim next ready issue / Open selected active or [SYNC-POINT] issue"),
-    ("Issues", "/ f P t L A M u H", "Search / Status / Priority / Type / Label / Assignee / Milestone / Ready / Archived"),
-    ("Issues", "s / o / x / n / V", "Sort field / Order / Clear filters / Create issue / Run or Save Saved View"),
+    ("Resume", "c / R / Z / Enter", "Claim next ready / Open or ensure singleton 'repo' log / Reap stale claims / Open issue"),
+    ("Issues", "/ F f P t L A M u H", "Search / Find Similar / Status / Priority / Type / Label / Assignee / Milestone / Ready / Archived"),
+    ("Issues", "s / o / x / n / W / V", "Sort field / Order / Clear filters / Create / Create from Template / Saved View"),
     ("Issues", "Space / B / D", "Multi-select issue / Bulk Update selected / Bulk Delete selected (yes confirm)"),
     ("Board", "h/l, j/k, m/>/<, g", "Switch cols/cards, move card across workflow cols, cycle swimlane group-by"),
-    ("Detail", "e s p T c X C A D", "Edit / Status / Priority / Type / Claim / Close-Reopen / Clone / Archive / Delete"),
-    ("Detail", "N L U d + Space -", "Add sub-issue / Link add / Link remove / Toggle DAG / Checklist add/toggle/remove"),
-    ("Detail", "a S E z F R K H", "Comment add / [SYNC-POINT] / Edit-Append / Delete / Attach / Rm-Attach / Commit / History"),
-    ("Comments", "[ / ] / / A o x Enter", "Prev/Next page / Search / Author filter / Sort order / Clear / Jump to issue #N"),
+    ("Detail", "e s p T c h X C A D", "Edit / Status / Priority / Type / Claim / Heartbeat / Close-Reopen / Clone / Archive / Delete"),
+    ("Detail", "O v V x t N L U d", "File Scopes / Review Gate / Verify Record / Compact Context / Tag Filter / Sub / Link / DAG"),
+    ("Detail", "+ Space - a S M E z F R K H", "Checklist +/-/Toggle / Comment / [SYNC-POINT] / Tagged+DiffStat / Edit / Del / Attach / Commit / Log"),
+    ("Comments", "[ / ] / / A t o x Enter", "Prev/Next page / Search / Author / Tag filter / Sort / Clear / Jump to issue #N"),
+    ("Ops", "R d D y Y c C T P b u", "Repo Log / Doctor / Auto-Fix / Ledger Sync / Merge Driver / GC / Templates / Changelog / Remote / Upgrade"),
     ("Ops", "l v E M G I U W", "Labels mgr / Views mgr / Export / Import / Git-Sync / Onboard +/- / Web Server"),
 )
 
@@ -187,6 +210,7 @@ class TuiController:
         self.comments_per_page: int = 20
         self.comments_search: str = ""
         self.comments_author: str = ""
+        self.comments_tag_filter: str | None = None
         self.comments_sort_order: str = "desc"
         self.comments_idx: int = 0
         self.comments_data: dict[str, Any] = {}
@@ -194,7 +218,14 @@ class TuiController:
         # Detail toggles & cursors
         self.show_detail_graph: bool = False
         self.show_detail_history: bool = False
+        self.detail_tag_filter: str | None = None
         self.detail_graph_data: dict[str, Any] | None = None
+        self.detail_scope_conflicts: dict[str, Any] | None = None
+
+        # Info modal overlay (Compact Context, Similar Issues, Changelog, Doctor, Upgrade)
+        self.info_overlay_title: str | None = None
+        self.info_overlay_lines: list[str] = []
+        self.info_overlay_scroll: int = 0
 
         # Selection / scroll cursors
         self.resume_idx: int = 0
@@ -274,6 +305,7 @@ class TuiController:
             per_page=self.comments_per_page,
             author=self.comments_author or None,
             search=self.comments_search or None,
+            tags=[self.comments_tag_filter] if self.comments_tag_filter else None,
             sort_order=self.comments_sort_order,
             include_archived=self.include_archived,
         )
@@ -292,6 +324,10 @@ class TuiController:
                 self.detail_issue = self.store.get_issue(self.selected_issue_number)
                 cl = self.detail_issue.get("checklist") or []
                 self.detail_checklist_idx = max(0, min(self.detail_checklist_idx, len(cl) - 1)) if cl else 0
+                if self.detail_issue.get("file_scopes"):
+                    self.detail_scope_conflicts = self.store.check_scope_conflicts(self.selected_issue_number)
+                else:
+                    self.detail_scope_conflicts = None
                 if self.show_detail_graph:
                     self.detail_graph_data = self.store.get_dependency_graph(self.selected_issue_number)
                 else:
@@ -299,10 +335,12 @@ class TuiController:
             except ITrackError:
                 self.detail_issue = None
                 self.detail_graph_data = None
+                self.detail_scope_conflicts = None
                 self.selected_issue_number = None
         else:
             self.detail_issue = None
             self.detail_graph_data = None
+            self.detail_scope_conflicts = None
 
         self._refresh_ops_data()
 
@@ -334,6 +372,27 @@ class TuiController:
         from itrack_core.mcp_server import get_mcp_tools_manifest
 
         mcp_manifest = get_mcp_tools_manifest()
+        try:
+            ledger_st = get_ledger_status(self.store)
+        except Exception:  # pragma: no cover
+            ledger_st = {"exists": False, "in_sync": False}
+        try:
+            md_st = get_merge_driver_status(repo_path=self.repo_path)
+        except Exception:  # pragma: no cover
+            md_st = {"installed": False}
+        try:
+            gc_rep = inspect_gc_report(self.store)
+        except Exception:  # pragma: no cover
+            gc_rep = {"duplicate_asset_count": 0, "orphan_disk_files": [], "total_mb": 0.0}
+        try:
+            doctor_rep = run_workspace_doctor(self.store, repo_path=self.repo_path, fix=False)
+        except Exception:  # pragma: no cover
+            doctor_rep = {"health": "unknown", "summary": {"ok": 0, "warn": 0, "error": 0}, "checks": []}
+        templates = self.store.list_templates()
+        remote_st = get_remote_status(self.store)
+        repo_iss = self.store.get_repo_issue()
+        stale_claims = self.store.list_stale_claims()
+        pending_reviews = self.store.list_reviews(state="pending")
         self.ops_data = {
             "stats": stats,
             "milestones": milestones,
@@ -349,6 +408,15 @@ class TuiController:
             "server": server,
             "features_count": len(FEATURES_CATALOG),
             "mcp_tools_count": int(mcp_manifest.get("total") or 0),
+            "ledger": ledger_st,
+            "merge_driver": md_st,
+            "gc": gc_rep,
+            "doctor": doctor_rep,
+            "templates": templates,
+            "remote": remote_st,
+            "repo_issue": repo_iss,
+            "stale_claims": stale_claims,
+            "pending_reviews": pending_reviews,
         }
 
     def open_issue(self, number: int, *, remember_prev: bool = True) -> None:
@@ -438,20 +506,54 @@ class TuiController:
                 labels = normalize_label_list(vals.get("labels", "")) if vals.get("labels", "").strip() else []
                 parent_raw = vals.get("parent", "").strip()
                 parent_num = parse_issue_number(parent_raw) if parent_raw else None
+                scopes_raw = vals.get("file_scopes", "").strip()
+                file_scopes = normalize_file_scopes([scopes_raw]) if scopes_raw else None
+                tpl_name = vals.get("template", "").strip() or None
+                raw_type = vals.get("issue_type", "").strip().lower() or None
+                raw_prio = vals.get("priority", "").strip().lower() or None
                 created = self.store.create_issue(
                     vals.get("summary", "").strip(),
                     vals.get("description", "").strip(),
-                    issue_type=vals.get("issue_type", "task").strip().lower() or "task",
-                    priority=vals.get("priority", "medium").strip().lower() or "medium",
+                    issue_type=raw_type,
+                    priority=raw_prio,
                     labels=labels,
                     assignee=vals.get("assignee", "").strip() or None,
                     milestone=vals.get("milestone", "").strip() or None,
                     due_date=vals.get("due_date", "").strip() or None,
                     parent_number=parent_num,
+                    file_scopes=file_scopes,
+                    template=tpl_name,
                     actor=self.actor,
                 )
                 self.open_issue(int(created["number"]))
                 self._set_status(f"Created #{created['number']} ({created['issue_type']}/{created['priority']}).", "ok")
+            elif kind == "comment_tagged" and self.selected_issue_number is not None:
+                raw_tags = vals.get("tags", "").strip()
+                tags_list = normalize_comment_tags([raw_tags]) if raw_tags else []
+                body_str = vals.get("body", "").strip()
+                if vals.get("diff_stat", "n").strip().lower() in ("y", "yes", "1", "true"):
+                    dhtml = format_diff_stat_html(inspect_git_diff_stat(repo_path=self.repo_path))
+                    if dhtml:
+                        body_str = f"{body_str}\n\n{dhtml}" if body_str else dhtml
+                is_sp = vals.get("sync_point", "n").strip().lower() in ("y", "yes", "1", "true")
+                if is_sp:
+                    trace = resolve_comment_traceability_with_git(auto_git=True, repo_path=self.repo_path)
+                    cmt = self.store.sync_comment(
+                        self.selected_issue_number,
+                        body_str,
+                        author=self.actor,
+                        tags=tags_list,
+                        **trace,
+                    )
+                else:
+                    cmt = self.store.add_comment(
+                        self.selected_issue_number,
+                        body_str,
+                        author=self.actor,
+                        tags=tags_list,
+                    )
+                self.refresh()
+                self._set_status(f"Posted tagged comment {cmt['display_id']} on #{self.selected_issue_number}.", "ok")
             elif kind == "create_subissue" and self.selected_issue_number is not None:
                 parent_n = int(self.selected_issue_number)
                 created = self.store.create_issue(
@@ -530,16 +632,26 @@ class TuiController:
                 self.switch_view("issues")
                 self._set_status(f"Deleted issue #{num}.", "ok")
             elif kind == "add_comment" and self.selected_issue_number is not None:
+                raw_tags = vals.get("tags", "").strip()
+                tags_list = normalize_comment_tags([raw_tags]) if raw_tags else []
                 cmt = self.store.add_comment(
                     self.selected_issue_number,
                     vals.get("body", "").strip(),
                     author=self.actor,
+                    tags=tags_list,
                 )
                 self.refresh()
                 self._set_status(f"Added comment {cmt['display_id']} on #{self.selected_issue_number}.", "ok")
             elif kind == "sync_point" and self.selected_issue_number is not None:
                 rel_tag = vals.get("release_tag", "").strip() or None
                 rel_st = vals.get("release_status", "").strip().lower() or None
+                raw_tags = vals.get("tags", "").strip()
+                tags_list = normalize_comment_tags([raw_tags]) if raw_tags else []
+                body_str = vals.get("body", "").strip()
+                if vals.get("diff_stat", "n").strip().lower() in ("y", "yes", "1", "true"):
+                    dhtml = format_diff_stat_html(inspect_git_diff_stat(repo_path=self.repo_path))
+                    if dhtml:
+                        body_str = f"{body_str}\n\n{dhtml}" if body_str else dhtml
                 trace = resolve_comment_traceability_with_git(
                     release_tag=rel_tag,
                     release_status=rel_st,
@@ -548,8 +660,9 @@ class TuiController:
                 )
                 cmt = self.store.sync_comment(
                     self.selected_issue_number,
-                    vals.get("body", "").strip(),
+                    body_str,
                     author=self.actor,
+                    tags=tags_list,
                     **trace,
                 )
                 self.refresh()
@@ -772,10 +885,125 @@ class TuiController:
                 res = import_issues_json(self.store, in_path.read_text(encoding="utf-8"), actor=self.actor)
                 self.refresh()
                 self._set_status(f"Imported {res.get('imported_count', 0)} issue(s) from {in_path.name}.", "ok")
+            elif kind == "similar_search":
+                q = vals.get("query", "").strip()
+                sim = find_similar_issues(self.store, q, limit=10, include_closed=True)
+                lines_out = [f"Query: {sim['query']}  ({sim['total']} match(es))", ""]
+                for m in sim.get("matches") or []:
+                    lines_out.append(
+                        f"  {m['display_id']} [{m['status']}] score={m['score']} ({','.join(m.get('matched_terms') or [])}) — {m['summary']}"
+                    )
+                if not sim.get("matches"):
+                    lines_out.append("  No similar issues found.")
+                self._open_info_overlay("Similar / Potential Duplicate Issues", lines_out)
+                self._set_status(f"Found {sim['total']} similar issue(s).", "ok")
+            elif kind == "scope_edit" and self.selected_issue_number is not None:
+                mode = vals.get("mode", "set").strip().lower() or "set"
+                pats = normalize_file_scopes([vals.get("patterns", "")]) if vals.get("patterns", "").strip() else []
+                updated = self.store.set_issue_scopes(self.selected_issue_number, pats, mode=mode, actor=self.actor)
+                self.refresh()
+                self._set_status(
+                    f"Updated file scopes on #{updated['number']}: {', '.join(updated.get('file_scopes') or []) or 'none'}.",
+                    "ok",
+                )
+            elif kind == "review_action" and self.selected_issue_number is not None:
+                act = vals.get("action", "request").strip().lower()
+                note = vals.get("note", "").strip()
+                if act == "request":
+                    updated = self.store.request_review(self.selected_issue_number, note=note, actor=self.actor)
+                elif act == "approve":
+                    updated = self.store.approve_review(self.selected_issue_number, note=note, actor=self.actor)
+                elif act in ("changes", "changes_requested", "changes-requested"):
+                    updated = self.store.request_changes(
+                        self.selected_issue_number, note=note, move_to_in_progress=True, actor=self.actor
+                    )
+                else:
+                    raise ValidationError("Review action must be request, approve, or changes_requested.")
+                self.refresh()
+                self._set_status(
+                    f"Review on #{updated['number']} -> {updated.get('review_state')} (status={updated['status']}).",
+                    "ok",
+                )
+            elif kind == "verify_record" and self.selected_issue_number is not None:
+                cmd_str = vals.get("command", "").strip()
+                exit_raw = vals.get("exit_code", "0").strip()
+                try:
+                    exit_int = int(exit_raw)
+                except ValueError as exc:
+                    raise ValidationError("exit_code must be an integer.") from exc
+                rec = self.store.record_verification(
+                    self.selected_issue_number,
+                    command=cmd_str,
+                    exit_code=exit_int,
+                    excerpt=vals.get("excerpt", "").strip(),
+                    actor=self.actor,
+                )
+                self.refresh()
+                self._set_status(
+                    f"Recorded verification #{rec['id']} ({rec['status']}, exit={rec['exit_code']}) on #{self.selected_issue_number}.",
+                    "ok" if rec["exit_code"] == 0 else "warn",
+                )
+            elif kind == "template_action":
+                act = vals.get("action", "seed").strip().lower()
+                tname = vals.get("name", "").strip()
+                if act == "seed":
+                    res = self.store.seed_builtin_templates(actor=self.actor)
+                    self.refresh()
+                    self._set_status(
+                        f"Templates seeded: created={len(res['created'])}, skipped={len(res['skipped'])}.",
+                        "ok",
+                    )
+                elif act == "create":
+                    tpl = self.store.create_template(
+                        tname,
+                        description=vals.get("description", "").strip(),
+                        issue_type=vals.get("issue_type", "task").strip().lower() or "task",
+                        priority=vals.get("priority", "medium").strip().lower() or "medium",
+                        actor=self.actor,
+                    )
+                    self.refresh()
+                    self._set_status(f"Created template '{tpl['name']}'.", "ok")
+                elif act == "delete":
+                    res = self.store.delete_template(tname, actor=self.actor)
+                    self.refresh()
+                    self._set_status(f"Deleted template '{res['name']}'.", "ok")
+                else:
+                    raise ValidationError("Template action must be seed, create, or delete.")
+            elif kind == "remote_link":
+                num = parse_issue_number(vals.get("issue_number", ""))
+                prov = validate_enum(vals.get("provider", "github"), VALID_REMOTE_PROVIDERS, "provider")
+                updated = self.store.set_remote_link(
+                    num,
+                    provider=prov,
+                    repo=vals.get("repo", "").strip(),
+                    remote_issue_number=vals.get("remote_number", "").strip(),
+                    actor=self.actor,
+                )
+                self.refresh()
+                rl = updated.get("remote_link") or {}
+                self._set_status(
+                    f"Linked #{updated['number']} <-> {prov}:{rl.get('repo')}#{rl.get('number')}.",
+                    "ok",
+                )
         except ITrackError as err:
             self._set_status(f"Error: {err.message}", "error")
         except OSError as exc:
             self._set_status(f"I/O Error: {exc}", "error")
+
+    def _open_info_overlay(self, title: str, lines: list[str]) -> None:
+        self.info_overlay_title = title
+        self.info_overlay_lines = list(lines)
+        self.info_overlay_scroll = 0
+
+    def _open_or_ensure_repo_issue(self) -> None:
+        try:
+            ens = self.store.ensure_repo_issue(actor=self.actor)
+            iss = ens["issue"]
+            self.open_issue(int(iss["number"]))
+            verb = "Created & opened" if ens["created"] else "Opened"
+            self._set_status(f"{verb} singleton 'repo' Captain's Log (#{iss['number']}).", "ok")
+        except ITrackError as err:
+            self._set_status(f"Repo log error: {err.message}", "error")
 
     # ------------------------------------------------------------------
     # Key Dispatch
@@ -784,6 +1012,20 @@ class TuiController:
         """Process a normalized key event ('UP','DOWN','LEFT','RIGHT','ENTER','ESC','TAB','BTAB','PPAGE','NPAGE','BACKSPACE', or single char)."""
         if self.prompt is not None:
             return self._handle_prompt_key(key)
+
+        if self.info_overlay_title is not None:
+            if key in ("j", "DOWN"):
+                self.info_overlay_scroll += 1
+                return True
+            if key in ("k", "UP"):
+                self.info_overlay_scroll = max(0, self.info_overlay_scroll - 1)
+                return True
+            if key in ("ESC", "\x1b", "q", "ENTER", "\n", "\r", "x"):
+                self.info_overlay_title = None
+                self.info_overlay_lines = []
+                self.info_overlay_scroll = 0
+                return True
+            return False
 
         if self.show_help:
             if key in ("?", "ESC", "\x1b", "q", "ENTER", "\n", "\r"):
@@ -863,6 +1105,17 @@ class TuiController:
             except ITrackError as err:
                 self._set_status(f"Claim failed: {err.message}", "warn")
             return True
+        if key == "R":
+            self._open_or_ensure_repo_issue()
+            return True
+        if key == "Z":
+            try:
+                res = self.store.reap_stale_claims(dry_run=False, actor=self.actor)
+                self.refresh()
+                self._set_status(f"Reaped {res['reaped_count']} stale claim(s).", "ok")
+            except ITrackError as err:
+                self._set_status(f"Reap stale failed: {err.message}", "error")
+            return True
         return False
 
     def _handle_issues_key(self, key: str) -> bool:
@@ -929,6 +1182,9 @@ class TuiController:
             return True
         if key == "/":
             self._start_prompt("search", [("query", "Search query (blank to clear)", "")])
+            return True
+        if key == "F":
+            self._start_prompt("similar_search", [("query", "Find similar/duplicate issues for text", "")])
             return True
         if key == "f":
             cycle: list[str | None] = [None, *VALID_STATUSES]
@@ -1024,6 +1280,17 @@ class TuiController:
                     ("milestone", "Milestone (optional)", ""),
                     ("due_date", "Due date YYYY-MM-DD (optional)", ""),
                     ("parent", "Parent issue #N (optional)", ""),
+                ],
+            )
+            return True
+        if key == "W":
+            self._start_prompt(
+                "create_issue",
+                [
+                    ("template", "Template name (e.g. bug-report)", ""),
+                    ("summary", "New issue summary", ""),
+                    ("description", "Description (blank=template body)", ""),
+                    ("file_scopes", "File scopes CSV (optional, e.g. src/auth/**)", ""),
                 ],
             )
             return True
@@ -1164,6 +1431,59 @@ class TuiController:
             except ITrackError as err:
                 self._set_status(f"Claim failed: {err.message}", "warn")
             return True
+        if key == "h":
+            try:
+                upd = self.store.heartbeat_issue(num, ttl="30m", actor=self.actor)
+                self.refresh()
+                self._set_status(
+                    f"Renewed lease on #{num} until {format_timestamp_seconds(upd.get('claim_expires_at'))}.",
+                    "ok",
+                )
+            except ITrackError as err:
+                self._set_status(f"Heartbeat failed: {err.message}", "warn")
+            return True
+        if key == "O":
+            self._start_prompt(
+                "scope_edit",
+                [
+                    ("mode", "Scope action (set/add/remove)", "set"),
+                    ("patterns", "Glob patterns CSV (e.g. src/auth/**,tests/**)", ""),
+                ],
+            )
+            return True
+        if key == "v":
+            self._start_prompt(
+                "review_action",
+                [
+                    ("action", "Review action (request/approve/changes_requested)", "request"),
+                    ("note", "Review note (optional)", ""),
+                ],
+            )
+            return True
+        if key == "V":
+            self._start_prompt(
+                "verify_record",
+                [
+                    ("command", "Verification command", "pytest -q"),
+                    ("exit_code", "Exit code (0=passed)", "0"),
+                    ("excerpt", "Short output excerpt (optional)", ""),
+                ],
+            )
+            return True
+        if key == "x":
+            try:
+                packed = pack_compact_issue_context(self.store, num, max_tokens=1500)
+                hdr = f"Compact Context #{num} ({packed['estimated_tokens']}/{packed['max_tokens']} est tokens)"
+                self._open_info_overlay(hdr, packed["markdown"].splitlines())
+                self._set_status(f"Opened {hdr}.", "ok")
+            except ITrackError as err:
+                self._set_status(f"Compact context failed: {err.message}", "error")
+            return True
+        if key == "t":
+            tag_cycle: list[str | None] = [None, *VALID_COMMENT_TAGS]
+            self.detail_tag_filter = tag_cycle[(tag_cycle.index(self.detail_tag_filter) + 1) % len(tag_cycle)]
+            self._set_status(f"Detail comment tag filter: {self.detail_tag_filter or 'all'}.")
+            return True
         if key == "X":
             try:
                 if self.detail_issue["status"] in ("closed", "canceled"):
@@ -1250,8 +1570,19 @@ class TuiController:
                 "sync_point",
                 [
                     ("body", f"{SYNC_POINT_MARKER} update on #{num}", ""),
-                    ("release_tag", "Optional release tag (e.g. v1.8.0, blank=auto)", ""),
+                    ("release_tag", "Optional release tag (e.g. v2.0.0, blank=auto)", ""),
                     ("release_status", f"Optional release status ({'/'.join(VALID_RELEASE_STATUSES)}, blank=auto)", ""),
+                ],
+            )
+            return True
+        if key == "M":
+            self._start_prompt(
+                "comment_tagged",
+                [
+                    ("body", f"Tagged comment on #{num}", ""),
+                    ("tags", f"Tags CSV ({'/'.join(VALID_COMMENT_TAGS)})", "decision"),
+                    ("sync_point", "Mark as [SYNC-POINT]? (y/n)", "n"),
+                    ("diff_stat", "Embed git diff --stat summary? (y/n)", "n"),
                 ],
             )
             return True
@@ -1366,9 +1697,17 @@ class TuiController:
             self.refresh()
             self._set_status(f"Comments sort order: {self.comments_sort_order}.")
             return True
+        if key == "t":
+            tag_cycle: list[str | None] = [None, *VALID_COMMENT_TAGS]
+            self.comments_tag_filter = tag_cycle[(tag_cycle.index(self.comments_tag_filter) + 1) % len(tag_cycle)]
+            self.comments_page = 1
+            self.refresh()
+            self._set_status(f"Comments tag filter: {self.comments_tag_filter or 'all'}.")
+            return True
         if key == "x":
             self.comments_search = ""
             self.comments_author = ""
+            self.comments_tag_filter = None
             self.comments_page = 1
             self.refresh()
             self._set_status("Cleared comment filters.", "ok")
@@ -1469,6 +1808,107 @@ class TuiController:
             except ITrackError as err:
                 self._set_status(f"Server toggle failed: {err.message}", "warn")
             return True
+        if key == "R":
+            self._open_or_ensure_repo_issue()
+            return True
+        if key in ("d", "D"):
+            do_fix = key == "D"
+            try:
+                rep = run_workspace_doctor(self.store, repo_path=self.repo_path, fix=do_fix, actor=self.actor)
+                self.refresh()
+                lines_out = [
+                    f"Health: {rep['health'].upper()} (ok={rep['summary']['ok']}, warn={rep['summary']['warn']}, error={rep['summary']['error']})",
+                    "",
+                ]
+                for chk in rep.get("checks") or []:
+                    lines_out.append(f"  [{chk['status'].upper():5s}] {chk['name']}: {chk['message']}")
+                if rep.get("fixes_applied"):
+                    lines_out.append("")
+                    lines_out.append("Fixes Applied:")
+                    for fx in rep["fixes_applied"]:
+                        lines_out.append(f"  - {fx}")
+                self._open_info_overlay("Workspace Doctor" + (" (Auto-Fix)" if do_fix else ""), lines_out)
+                self._set_status(f"Doctor {rep['health'].upper()} (fixes={len(rep.get('fixes_applied') or [])}).", "ok" if rep["ok"] else "warn")
+            except ITrackError as err:
+                self._set_status(f"Doctor failed: {err.message}", "error")
+            return True
+        if key == "y":
+            try:
+                res = sync_ledger(self.store, actor=self.actor)
+                self.refresh()
+                self._set_status(f"Synced ledger.jsonl ({res['records']} records, {res['size_bytes']} B).", "ok")
+            except ITrackError as err:
+                self._set_status(f"Ledger sync failed: {err.message}", "error")
+            return True
+        if key == "Y":
+            try:
+                res = install_merge_driver(repo_path=self.repo_path)
+                self.refresh()
+                self._set_status(f"Installed 3-way Git merge driver in {res['repo_root']}.", "ok")
+            except ITrackError as err:
+                self._set_status(f"Merge driver install failed: {err.message}", "warn")
+            return True
+        if key in ("c", "C"):
+            is_dry = key == "c"
+            try:
+                res = run_workspace_gc(self.store, dry_run=is_dry, actor=self.actor)
+                self.refresh()
+                lbl = "GC dry-run" if is_dry else "GC completed"
+                self._set_status(
+                    f"{lbl}: deduped={res['deduped_count']}, pruned={res['pruned_orphan_count']}, freed={_format_bytes(res['bytes_freed'])}.",
+                    "ok",
+                )
+            except ITrackError as err:
+                self._set_status(f"GC failed: {err.message}", "error")
+            return True
+        if key == "T":
+            self._start_prompt(
+                "template_action",
+                [
+                    ("action", "Template action (seed/create/delete)", "seed"),
+                    ("name", "Template name (blank for seed)", ""),
+                    ("description", "Description (for create)", ""),
+                    ("issue_type", f"Default type ({'/'.join(VALID_ISSUE_TYPES)})", "task"),
+                    ("priority", f"Default priority ({'/'.join(VALID_PRIORITIES)})", "medium"),
+                ],
+            )
+            return True
+        if key == "P":
+            try:
+                chg = generate_changelog(self.store, include_open=False, repo_path=self.repo_path)
+                self._open_info_overlay(
+                    f"Release Changelog ({chg['total_issues']} issue(s))",
+                    chg["markdown"].splitlines(),
+                )
+                self._set_status(f"Generated changelog ({chg['total_issues']} issue(s)).", "ok")
+            except ITrackError as err:
+                self._set_status(f"Changelog failed: {err.message}", "error")
+            return True
+        if key == "b":
+            self._start_prompt(
+                "remote_link",
+                [
+                    ("issue_number", "Local issue #N to link", str(self.selected_issue_number or "")),
+                    ("provider", f"Provider ({'/'.join(VALID_REMOTE_PROVIDERS)})", "github"),
+                    ("repo", "Remote repo (owner/repo)", ""),
+                    ("remote_number", "Remote issue #/IID", ""),
+                ],
+            )
+            return True
+        if key == "u":
+            try:
+                info = check_for_upgrade()
+                lines_out = [
+                    f"Installed Version : {info['current_version']}",
+                    f"Latest Release    : {info['latest_version']} ({info.get('latest_tag') or '-'})",
+                    f"Update Available  : {'YES' if info['update_available'] else 'no (up to date)'}",
+                    f"Release URL       : {info.get('release_url') or '-'}",
+                ]
+                self._open_info_overlay("iTrack Self-Upgrader", lines_out)
+                self._set_status(f"Upgrade check: current={info['current_version']} latest={info['latest_version']}.", "ok")
+            except ITrackError as err:
+                self._set_status(f"Upgrade check: {err.message}", "warn")
+            return True
         return False
 
     # ------------------------------------------------------------------
@@ -1497,12 +1937,12 @@ class TuiController:
                 _StyledLine(_pad(prompt_bar, width), "header"),
             ]
         hints_by_view = {
-            "resume": "j/k:Move  Enter:Open  c:Claim Next  #:Jump  r:Refresh  1-6:Views  ?:Help  q:Quit",
-            "issues": "j/k:Move Enter:Open /:Find f/P/t/L/A/M/u/H:Filter Space:Sel B/D:Bulk n:New V:Views x:Clear",
+            "resume": "j/k:Move Enter:Open c:Claim R:RepoLog Z:ReapStale #:Jump r:Refresh 1-6:Views ?:Help q:Quit",
+            "issues": "j/k:Move Enter:Open /:Find F:Similar f/P/t/L/A/M/u/H:Filter Space:Sel B/D:Bulk n:New V:Views x:Clear",
             "board": "h/l:Col  j/k:Card  Enter:Open  m/>:Next Col  <:Prev Col  g:GroupBy  r:Refresh  1-6:Views",
-            "detail": "e:Edit s/p/T/c/X C:Clone A:Arch D:Del N:Sub L/U:Link d:DAG a/S/E/z:Cmt +/-/Spc:Chk F/R:Att K:Git H:Log",
-            "comments": "j/k:Move  [/]:Page  /:Search  A:Author  o:Sort  x:Clear  Enter:Open Issue  1-6:Views",
-            "ops": "j/k:Scroll  l:Labels  v:Views  E:Export  M:Import  G:GitSync  I/U:Onboard  W:WebServer",
+            "detail": "e:Edit s/p/T/c/h/X O:Scope v:Rev V:Verify x:Compact t:Tag a/S/E/z:Cmt +/-/Spc:Chk F/R:Att K:Git H:Log",
+            "comments": "j/k:Move  [/]:Page  /:Search  A:Author  t:Tag  o:Sort  x:Clear  Enter:Open Issue  1-6:Views",
+            "ops": "j/k:Scroll R:Repo d/D:Doctor y/Y:Ledger c/C:GC T:Tpl P:Changelog b:Remote u:Upgr l:Lbl v:View G:Git W:Web",
         }
         return [
             _StyledLine("-" * width, "dim"),
@@ -1541,6 +1981,37 @@ class TuiController:
             f"  |  Total Issues: {stats.get('total_issues', 0)}  |  Ready Queue: {stats.get('ready_count', 0)}"
         )
         lines: list[_StyledLine] = [_StyledLine(_pad(summary, width), "accent")]
+        repo_iss = self.resume_data.get("repo_issue")
+        if isinstance(repo_iss, dict):
+            lines.append(
+                _StyledLine(
+                    _pad(
+                        f" [REPO LOG] #{repo_iss['number']} — {repo_iss['summary']} "
+                        f"(Comments: {repo_iss.get('comment_count', 0)} | Press R to open)",
+                        width,
+                    ),
+                    "ok",
+                )
+            )
+        stale_claims = self.resume_data.get("stale_claims") or []
+        pending_revs = self.resume_data.get("pending_reviews") or []
+        if stale_claims or pending_revs:
+            alerts: list[str] = []
+            if stale_claims:
+                alerts.append(f"Stale Claims: {len(stale_claims)} (Z:Reap)")
+            if pending_revs:
+                alerts.append(f"Pending Reviews: {len(pending_revs)}")
+            lines.append(_StyledLine(_pad(" [ALERTS] " + "  |  ".join(alerts), width), "warn"))
+        k_dec = len(self.resume_data.get("key_decisions") or [])
+        k_cav = len(self.resume_data.get("active_caveats") or [])
+        k_blk = len(self.resume_data.get("active_blockers") or [])
+        if k_dec or k_cav or k_blk:
+            lines.append(
+                _StyledLine(
+                    _pad(f" [TAGGED MEMORY] Decisions: {k_dec}  |  Caveats: {k_cav}  |  Blockers: {k_blk}", width),
+                    "dim",
+                )
+            )
         if not items:
             lines.append(_StyledLine("", "normal"))
             lines.append(_StyledLine(_pad("  No active or [SYNC-POINT] issues right now. Press '2' for Issues or 'c' to claim next ready.", width), "dim"))
@@ -1715,6 +2186,67 @@ class TuiController:
             f"  |  Closed: {format_timestamp_seconds(iss.get('closed_at'))}"
         )
         out.append(_StyledLine(_pad(ts_line, width), "dim"))
+        if iss.get("claim_expires_at"):
+            stale_mark = " [STALE]" if iss.get("is_claim_stale") else ""
+            out.append(
+                _StyledLine(
+                    _pad(
+                        f" Claim Lease: expires {format_timestamp_seconds(iss.get('claim_expires_at'))}{stale_mark}  (h:Renew Heartbeat)",
+                        width,
+                    ),
+                    "warn" if iss.get("is_claim_stale") else "dim",
+                )
+            )
+        scopes = iss.get("file_scopes") or []
+        if scopes:
+            conf_cnt = int((self.detail_scope_conflicts or {}).get("conflict_count") or 0)
+            conf_note = f"  [OVERLAP: {conf_cnt} active issue(s)!]" if conf_cnt else "  [no overlap]"
+            out.append(
+                _StyledLine(
+                    _pad(f" File Scopes: {', '.join(scopes)}{conf_note}  (O:Edit)", width),
+                    "warn" if conf_cnt else "dim",
+                )
+            )
+        rstate = iss.get("review_state")
+        if rstate and rstate != "none":
+            rby = iss.get("reviewed_by") or iss.get("review_requested_by") or "-"
+            rnote = f" — {iss['review_note']}" if iss.get("review_note") else ""
+            out.append(
+                _StyledLine(
+                    _pad(f" Review Gate: {rstate.upper()} (by {rby}){rnote}  (v:Update)", width),
+                    "ok" if rstate == "approved" else ("warn" if rstate == "changes_requested" else "accent"),
+                )
+            )
+        latest_v = iss.get("latest_verification")
+        if isinstance(latest_v, dict):
+            out.append(
+                _StyledLine(
+                    _pad(
+                        f" Verification: {latest_v['status'].upper()} (exit={latest_v['exit_code']}) `{latest_v['command']}`  (V:Record)",
+                        width,
+                    ),
+                    "ok" if latest_v["exit_code"] == 0 else "error",
+                )
+            )
+        rl = iss.get("remote_link")
+        if isinstance(rl, dict) and rl.get("provider") and rl.get("repo"):
+            out.append(
+                _StyledLine(
+                    _pad(
+                        f" Remote Bridge: {rl['provider']}:{rl['repo']}#{rl.get('number') or ''}",
+                        width,
+                    ),
+                    "dim",
+                )
+            )
+        ba_pairs = iss.get("before_after_pairs") or []
+        if ba_pairs:
+            out.append(
+                _StyledLine(
+                    _pad(f" Visual Evidence: {len(ba_pairs)} Before/After pair(s) (open Web UI lightbox slider to compare)", width),
+                    "accent",
+                )
+            )
         out.append(_StyledLine("", "normal"))
 
         # Description
@@ -1821,14 +2353,27 @@ class TuiController:
 
         # Comments
         comments = iss.get("comments") or []
+        if self.detail_tag_filter:
+            comments = [c for c in comments if self.detail_tag_filter in (c.get("tags") or [])]
+        tag_hdr = f" [tag={self.detail_tag_filter}]" if self.detail_tag_filter else ""
         out.append(_StyledLine("", "normal"))
-        out.append(_StyledLine(_pad(f" Comments ({len(comments)}):  (a:Add  S:[SYNC-POINT]  E:Edit/Append  z:Delete)", width), "tab"))
+        out.append(
+            _StyledLine(
+                _pad(
+                    f" Comments ({len(comments)}){tag_hdr}:  (a:Add  S:[SYNC-POINT]  t:FilterTag  E:Edit/Append  z:Delete)",
+                    width,
+                ),
+                "tab",
+            )
+        )
         if not comments:
-            out.append(_StyledLine(_pad("   (no comments yet — press 'a' to add or 'S' for [SYNC-POINT])", width), "dim"))
+            out.append(_StyledLine(_pad("   (no matching comments — press 'a' to add, 'S' for [SYNC-POINT], or 't' to clear tag)", width), "dim"))
         else:
             for cmt in comments:
                 cts = format_timestamp_seconds(cmt.get("updated_at") or cmt.get("created_at"))
                 badges: list[str] = []
+                if cmt.get("tags"):
+                    badges.append("#" + ",#".join(str(tg) for tg in cmt["tags"]))
                 if cmt.get("commit_sha"):
                     badges.append(f"git:{str(cmt['commit_sha'])[:7]}")
                 if cmt.get("release_tag"):
@@ -1879,6 +2424,8 @@ class TuiController:
         page = int(data.get("page") or 1)
         total_pages = int(data.get("total_pages") or 1)
         f_parts = [f"page={page}/{total_pages}", f"sort={self.comments_sort_order}"]
+        if self.comments_tag_filter:
+            f_parts.append(f"tag={self.comments_tag_filter}")
         if self.comments_author:
             f_parts.append(f"author={self.comments_author}")
         if self.comments_search:
@@ -1902,9 +2449,10 @@ class TuiController:
             upd = format_timestamp_seconds(cm.get("updated_at") or cm.get("created_at"))
             excerpt = " ".join((cm.get("body_text") or "").split())
             rel_tag = f" [{cm['release_tag']}]" if cm.get("release_tag") else ""
+            tg_str = (" [" + ",".join(f"#{tg}" for tg in cm["tags"]) + "]") if cm.get("tags") else ""
             row = (
                 f"{prefix}{cm['display_id']:<6} #{cm['issue_number']:<6} {str(cm.get('issue_status') or '-'):<12} "
-                f"{str(cm.get('author') or '-'):<12} {upd:<23} {excerpt}{rel_tag}"
+                f"{str(cm.get('author') or '-'):<12} {upd:<23} {excerpt}{tg_str}{rel_tag}"
             )
             style = "selected" if idx == self.comments_idx else "normal"
             lines.append(_StyledLine(_pad(row, width), style))
@@ -2024,6 +2572,65 @@ class TuiController:
         else:
             lines.append(_StyledLine(_pad("   (no onboarding status available)", width), "dim"))
 
+        lines.append(_StyledLine("", "normal"))
+        repo_iss = ops.get("repo_issue")
+        doctor = ops.get("doctor") or {}
+        ledger = ops.get("ledger") or {}
+        md = ops.get("merge_driver") or {}
+        gc_rep = ops.get("gc") or {}
+        tpls = ops.get("templates") or []
+        rem_st = ops.get("remote") or {}
+        lines.append(_StyledLine(_pad(" [v2.0 Agentic Ops: Repo Log, Doctor, Ledger, GC, Templates, Remote, Upgrader]", width), "tab"))
+        repo_desc = f"#{repo_iss['number']} ({repo_iss['summary']})" if isinstance(repo_iss, dict) else "not created yet (press R to ensure)"
+        lines.append(_StyledLine(_pad(f"   Repo Log    : {repo_desc}  (R:Open/Ensure)", width), "ok" if repo_iss else "dim"))
+        doc_sum = doctor.get("summary") or {}
+        doc_health = str(doctor.get("health") or "unknown").upper()
+        lines.append(
+            _StyledLine(
+                _pad(
+                    f"   Doctor      : {doc_health} (ok={doc_sum.get('ok', 0)}, warn={doc_sum.get('warn', 0)}, err={doc_sum.get('error', 0)})  (d:Audit  D:Auto-Fix)",
+                    width,
+                ),
+                "ok" if doc_health == "HEALTHY" else "warn",
+            )
+        )
+        led_lbl = "in-sync" if ledger.get("in_sync") else ("missing" if not ledger.get("exists") else "stale")
+        md_lbl = "installed" if md.get("installed") else "not installed"
+        lines.append(
+            _StyledLine(
+                _pad(f"   Ledger/Merge: ledger={led_lbl} | merge-driver={md_lbl}  (y:Sync  Y:InstallDriver)", width),
+                "ok" if (ledger.get("in_sync") and md.get("installed")) else "dim",
+            )
+        )
+        lines.append(
+            _StyledLine(
+                _pad(
+                    f"   Dedup & GC  : total={gc_rep.get('total_mb', 0.0)} MB | dup_assets={gc_rep.get('duplicate_asset_count', 0)} | "
+                    f"orphans={len(gc_rep.get('orphan_disk_files') or [])}  (c:DryRun  C:RunGC)",
+                    width,
+                ),
+                "normal",
+            )
+        )
+        tpl_names = ", ".join(t["name"] for t in tpls[:5]) or "(none — press T -> seed)"
+        lines.append(
+            _StyledLine(
+                _pad(f"   Templates   : {len(tpls)} ({tpl_names})  (T:Manage  P:Changelog  u:Upgrade)", width),
+                "normal",
+            )
+        )
+        lines.append(
+            _StyledLine(
+                _pad(
+                    f"   Remote Sync : {rem_st.get('linked_count', 0)} linked issue(s)  |  "
+                    f"Stale Claims: {len(ops.get('stale_claims') or [])}  |  "
+                    f"Pending Reviews: {len(ops.get('pending_reviews') or [])}  (b:LinkRemote)",
+                    width,
+                ),
+                "normal",
+            )
+        )
+
         if recent_events:
             lines.append(_StyledLine("", "normal"))
             lines.append(_StyledLine(_pad(f" [Recent Workspace Events ({len(recent_events)})]", width), "tab"))
@@ -2045,6 +2652,16 @@ class TuiController:
 
         if self.show_help:
             body = self._render_help_overlay(w, body_h)
+        elif self.info_overlay_title is not None:
+            hdr_line = _StyledLine(_pad(f" {self.info_overlay_title}  [j/k:Scroll  Esc/Enter/q:Close]", w), "accent")
+            wrapped: list[_StyledLine] = []
+            for raw_ln in self.info_overlay_lines:
+                for wl in textwrap.wrap(raw_ln, width=max(20, w - 2)) or [""]:
+                    wrapped.append(_StyledLine(_pad(f" {wl}", w), "normal"))
+            avail_h = max(1, body_h - 2)
+            max_sc = max(0, len(wrapped) - avail_h)
+            self.info_overlay_scroll = max(0, min(self.info_overlay_scroll, max_sc))
+            body = [hdr_line, _StyledLine("-" * w, "dim"), *wrapped[self.info_overlay_scroll : self.info_overlay_scroll + avail_h]]
         elif self.view == "resume":
             body = self._render_resume_body(w, body_h)
         elif self.view == "issues":

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from itrack_core.models import (
     DONE_STATUSES,
+    SINGLETON_REPO_TYPE,
     TERMINAL_STATUSES,
     VALID_ISSUE_TYPES,
     VALID_PRIORITIES,
@@ -175,7 +176,7 @@ def compute_workspace_stats(
         issue_rows = cur.execute(
             f"""
             SELECT i.*,
-                   CASE WHEN i.archived = 0 AND i.status = 'open' AND {_is_issue_unblocked_sql('i')} THEN 1 ELSE 0 END AS is_ready
+                   CASE WHEN i.archived = 0 AND i.status = 'open' AND i.issue_type != '{SINGLETON_REPO_TYPE}' AND {_is_issue_unblocked_sql('i')} THEN 1 ELSE 0 END AS is_ready
             FROM issues i
             {where_sql}
             ORDER BY i.number ASC;
@@ -196,8 +197,12 @@ def compute_workspace_stats(
         issue_map: dict[int, sqlite3.Row] = {}
         lead_hours: list[float] = []
 
+        repo_issue_number: int | None = None
         for r in issue_rows:
             num = int(r["number"])
+            if r["issue_type"] == SINGLETON_REPO_TYPE:
+                repo_issue_number = num
+                continue
             issue_numbers.append(num)
             issue_map[num] = r
             st = r["status"]
@@ -359,7 +364,8 @@ def compute_workspace_stats(
     )
 
     return {
-        "total_issues": len(issue_rows),
+        "total_issues": len(issue_numbers),
+        "repo_issue_number": repo_issue_number,
         "archived_count": archived_count,
         "ready_count": ready_count,
         "blocked_count": blocked_count,

@@ -15,7 +15,7 @@ When a user tells an AI agent in a brand-new project:
 
 The agent executes **Bootstrap Mode** once:
 
-1. **Download and unpack the latest release bundle (`itrack-v1.8.0.zip`) into `./itrack/` at the host project root:**
+1. **Download and unpack the latest release bundle (`itrack-v2.0.0.zip`) into `./itrack/` at the host project root:**
    ```bash
    gh release download --repo ddastoor/itrack --pattern 'itrack-v*.zip' --dir .
    unzip -o itrack-v*.zip
@@ -44,11 +44,12 @@ The agent executes **Bootstrap Mode** once:
    ```
    This creates `./itrack-issues/` with `.itrack-marker.json`, `itrack.db`, `assets/`, and a Git-safe `itrack-issues/.gitignore` that ignores **only** ephemeral server/WAL sidecar files (`server.pid`, `server.json`, `server.log`, `server.lock`, `itrack.db-wal`, `itrack.db-shm`, `itrack.db-journal`) while keeping `itrack.db`, `.itrack-marker.json`, and `assets/` cleanly tracked in Git.
 
-4. **Install Continuation Mode instructions in the host repository (`AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, and `GEMINI.md`):**
+4. **Install Continuation Mode instructions, migrate legacy tracking files & initialize the singleton `repo` Captain's Log:**
    ```bash
    python3 itrack/itrack.py onboard install --json
+   python3 itrack/itrack.py repo --ensure --json
    ```
-   This non-destructively adds a fenced Continuation Mode block (`<!-- BEGIN ITRACK CONTINUATION INSTRUCTIONS --> ... <!-- END ITRACK CONTINUATION INSTRUCTIONS -->`) into `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, and `GEMINI.md` by default (covering Antigravity, Claude Code, Codex, OpenCode, Windsurf, GitHub Copilot, and Gemini CLI — configurable via `--files`).
+   This non-destructively adds a fenced Continuation Mode block (`<!-- BEGIN ITRACK CONTINUATION INSTRUCTIONS --> ... <!-- END ITRACK CONTINUATION INSTRUCTIONS -->`) into `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, and `GEMINI.md` by default (covering Antigravity, Claude Code, Codex, OpenCode, Windsurf, GitHub Copilot, and Gemini CLI — configurable via `--files`). During first-time Bootstrap Mode, the agent also scans and migrates any existing `TODO.md`, `POTENTIAL.md`, `TASKS.md`, `ROADMAP.md`, or `SYNCPOINT.md` files into iTrack and uses iTrack exclusively going forward.
 
 5. **Check the ENTIRE dropped-in iTrack system into the host project's Git repository:**
    ```bash
@@ -82,6 +83,17 @@ python3 itrack/itrack.py tui --issue 1
 # Non-interactive snapshot (safe for pipes, CI, and AI agents):
 python3 itrack/itrack.py tui --snapshot --view resume --json
 ```
+
+---
+
+## v2.0 Agentic Superpowers (100% CLI ↔ Web GUI ↔ TUI Parity)
+
+- **Singleton Ever-Open `repo` Captain's Log (`repo --ensure`)**: Protected ever-open repository status/release log pinned in `resume` and excluded from work queues/lead-time stats.
+- **Git & Multi-Worktree Superpowers**: Human-diffable JSONL ledger (`ledger sync|status|rebuild`), zero-conflict 3-way Git merge driver (`merge-driver install|run`), SHA-256 asset dedup & disk-budget GC (`gc`), and SHA-256-verified self-upgrader (`upgrade --check|--zip`).
+- **Multi-Agent & Swarm Coordination**: Timed claim leases (`claim --ttl`), heartbeats (`heartbeat`), stale-claim recovery (`reap-stale`), declared file ownership globs (`--scope`, `scope`, `next --avoid-scope-conflicts`, `claim --strict-scopes`), and human review gates (`review request|approve|changes-requested`).
+- **Proof-of-Work & Visual Evidence**: Structured verification ledger (`verify record|run|list`), optional close gates (`--require-checklist-complete`, `--require-green-verify`, `--require-approved`), auto `git diff --stat` on comments (`--diff-stat`), and interactive Before/After Comparison Slider in the Web UI lightbox.
+- **LLM Context & Institutional Memory**: Token-budgeted compact context packer (`context <N> --compact --max-tokens 1500`), first-class typed comment tags (`--tag decision|caveat|blocker|release|sync-point|verification|review`), and FTS5 + Jaccard duplicate/similar detector (`similar`, `create --check-duplicates`).
+- **Automation, Diagnostics & Remote Bridge**: Workspace health doctor (`doctor [--fix]`), release changelog generator (`changelog --since ...`), reusable issue templates (`template seed|create`, `create --template`), and opt-in GitHub/GitLab remote bridge (`remote status|link|pull|push`).
 
 ---
 

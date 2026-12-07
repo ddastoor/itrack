@@ -8,16 +8,28 @@ import sys
 from typing import Any, BinaryIO, TextIO
 
 from itrack_core.analytics import compute_workspace_stats
+from itrack_core.changelog import generate_changelog
+from itrack_core.context_packer import pack_compact_issue_context
 from itrack_core.git_tracker import (
     inspect_git_head,
     resolve_comment_traceability_with_git,
     sync_repo_commits,
 )
+from itrack_core.ledger import (
+    get_ledger_status,
+    get_merge_driver_status,
+    install_merge_driver,
+    rebuild_from_ledger,
+    sync_ledger,
+)
+from itrack_core.maintenance import run_workspace_doctor, run_workspace_gc
 from itrack_core.onboarding import (
     inspect_repo_onboarding,
     install_repo_onboarding,
     remove_repo_onboarding,
 )
+from itrack_core.remote_sync import get_remote_status, pull_remote_issues, push_remote_issue
+from itrack_core.similarity import find_similar_issues
 from itrack_core.models import (
     ITrackError,
     VALID_BOARD_GROUP_BY,
@@ -32,6 +44,7 @@ from itrack_core.models import (
 )
 from itrack_core.storage import IssueStore
 from itrack_core.tui import render_tui_snapshot
+from itrack_core.upgrader import apply_upgrade, check_for_upgrade
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
@@ -448,6 +461,223 @@ MCP_TOOLS_CATALOG: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "itrack_repo_issue",
+        "description": "Get or idempotently ensure the ever-open singleton 'repo' issue (Repo Captain's Log).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ensure": {"type": "boolean", "default": False},
+                "summary": {"type": "string"},
+                "description": {"type": "string"},
+                "actor": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "itrack_compact_context",
+        "description": "Pack a token-budgeted, HTML-free compact LLM digest of an issue (headers, scopes, unchecked checklists, blockers, latest verification, [SYNC-POINT], tagged decisions/caveats).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["issue_number"],
+            "properties": {
+                "issue_number": {"type": ["integer", "string"]},
+                "max_tokens": {"type": "integer", "default": 1500},
+            },
+        },
+    },
+    {
+        "name": "itrack_find_similar_issues",
+        "description": "Find potential duplicate or closely related issues via SQLite FTS5 BM25 + token overlap.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": {"type": "string"},
+                "limit": {"type": "integer", "default": 5},
+                "include_closed": {"type": "boolean", "default": True},
+                "exclude_number": {"type": ["integer", "string"]},
+            },
+        },
+    },
+    {
+        "name": "itrack_heartbeat_issue",
+        "description": "Renew the timed claim lease heartbeat on an in_progress issue.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["issue_number"],
+            "properties": {
+                "issue_number": {"type": ["integer", "string"]},
+                "ttl": {"type": "string", "default": "30m"},
+                "actor": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "itrack_reap_stale_claims",
+        "description": "Detect or release expired timed claim leases across the workspace.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "reset_status": {"type": "string", "default": "open"},
+                "dry_run": {"type": "boolean", "default": False},
+                "actor": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "itrack_set_file_scopes",
+        "description": "Set/add/remove/check declared file ownership globs on an issue and return any overlaps with active in_progress issues.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["issue_number"],
+            "properties": {
+                "issue_number": {"type": ["integer", "string"]},
+                "file_scopes": {"type": "array", "items": {"type": "string"}},
+                "mode": {"type": "string", "enum": ["set", "add", "remove", "check"], "default": "set"},
+                "actor": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "itrack_review_issue",
+        "description": "Request human review, approve, or request changes on an issue's Review Gate.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["issue_number", "action"],
+            "properties": {
+                "issue_number": {"type": ["integer", "string"]},
+                "action": {"type": "string", "enum": ["request", "approve", "changes_requested"]},
+                "note": {"type": "string", "default": ""},
+                "keep_status": {"type": "boolean", "default": False},
+                "move_to_in_progress": {"type": "boolean", "default": False},
+                "actor": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "itrack_record_verification",
+        "description": "Record a structured proof-of-work verification run (command, exit code, pass/fail counts, duration, SHA, excerpt) on an issue.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["issue_number", "command", "exit_code"],
+            "properties": {
+                "issue_number": {"type": ["integer", "string"]},
+                "command": {"type": "string"},
+                "exit_code": {"type": "integer"},
+                "passed_count": {"type": "integer"},
+                "failed_count": {"type": "integer"},
+                "duration_ms": {"type": "integer"},
+                "commit_sha": {"type": "string"},
+                "excerpt": {"type": "string"},
+                "actor": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "itrack_doctor",
+        "description": "Audit workspace SQLite integrity, WAL, .gitignore, ledger.jsonl, assets, stale claims, onboarding fences, and Git hooks (optionally auto-fixing safe items).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_path": {"type": "string"},
+                "fix": {"type": "boolean", "default": False},
+                "actor": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "itrack_generate_changelog",
+        "description": "Generate grouped Markdown & structured JSON release changelog from iTrack issues and linked commits.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "since": {"type": "string"},
+                "until": {"type": "string"},
+                "milestone": {"type": "string"},
+                "release_tag": {"type": "string"},
+                "title": {"type": "string"},
+                "include_open": {"type": "boolean", "default": False},
+                "repo_path": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "itrack_templates",
+        "description": "List, seed built-ins, create, or delete reusable project issue templates.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "seed", "create", "delete"], "default": "list"},
+                "name": {"type": "string"},
+                "description": {"type": "string"},
+                "issue_type": {"type": "string"},
+                "priority": {"type": "string"},
+                "labels": {"type": "array", "items": {"type": "string"}},
+                "checklist": {"type": "array", "items": {"type": "string"}},
+                "body_template": {"type": "string"},
+                "actor": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "itrack_ledger_and_merge_driver",
+        "description": "Inspect/sync/rebuild the deterministic JSONL ledger (`ledger.jsonl`) or inspect/install the zero-conflict Git merge driver.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["status", "sync", "rebuild", "merge_driver_status", "merge_driver_install"], "default": "status"},
+                "repo_path": {"type": "string"},
+                "actor": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "itrack_gc",
+        "description": "Run content-addressed SHA-256 asset deduplication, orphan pruning, disk-budget reporting, and SQLite VACUUM.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "dry_run": {"type": "boolean", "default": True},
+                "dedupe": {"type": "boolean", "default": True},
+                "prune_orphans": {"type": "boolean", "default": True},
+                "vacuum": {"type": "boolean", "default": True},
+                "budget_mb": {"type": "number"},
+                "actor": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "itrack_upgrade",
+        "description": "Check latest ddastoor/itrack release or apply a verified local/remote drop-in upgrade without touching itrack-issues/.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["check", "apply"], "default": "check"},
+                "repo": {"type": "string", "default": "ddastoor/itrack"},
+                "zip_path": {"type": "string"},
+                "expected_sha256": {"type": "string"},
+                "target_dir": {"type": "string"},
+                "repo_path": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "itrack_remote_sync",
+        "description": "Inspect, link, pull, or push optional GitHub/GitLab remote issue mirrors.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["status", "link", "pull", "push"], "default": "status"},
+                "provider": {"type": "string", "enum": ["github", "gitlab"]},
+                "repo": {"type": "string"},
+                "issue_number": {"type": ["integer", "string"]},
+                "remote_issue_number": {"type": ["integer", "string"]},
+                "dry_run": {"type": "boolean", "default": False},
+                "actor": {"type": "string"},
+            },
+        },
+    },
 ]
 
 
@@ -547,6 +777,7 @@ def _dispatch_tool(store: IssueStore, name: str, args: dict[str, Any]) -> Any:
             per_page=args.get("per_page", 10),
             author=args.get("author"),
             search=args.get("search"),
+            tags=args.get("tags"),
             sort_order=args.get("sort_order"),
             include_archived=bool(args.get("include_archived", False)),
         )
@@ -699,6 +930,184 @@ def _dispatch_tool(store: IssueStore, name: str, args: dict[str, Any]) -> Any:
             height=int(args.get("height", 36)),
             repo_path=args.get("repo_path"),
         )
+    if name == "itrack_repo_issue":
+        if bool(args.get("ensure", False)):
+            return store.ensure_repo_issue(
+                summary=args.get("summary"),
+                description=args.get("description"),
+                actor=args.get("actor"),
+            )
+        repo_iss = store.get_repo_issue()
+        return {"ok": True, "exists": repo_iss is not None, "issue": repo_iss}
+    if name == "itrack_compact_context":
+        return pack_compact_issue_context(
+            store,
+            args["issue_number"],
+            max_tokens=int(args.get("max_tokens", 1500)),
+        )
+    if name == "itrack_find_similar_issues":
+        return find_similar_issues(
+            store,
+            str(args["query"]),
+            limit=int(args.get("limit", 5)),
+            include_closed=bool(args.get("include_closed", True)),
+            exclude_number=args.get("exclude_number"),
+        )
+    if name == "itrack_heartbeat_issue":
+        return store.heartbeat_issue(
+            args["issue_number"],
+            actor=args.get("actor"),
+            ttl=args.get("ttl", "30m"),
+        )
+    if name == "itrack_reap_stale_claims":
+        return store.reap_stale_claims(
+            reset_status=str(args.get("reset_status") or "open"),
+            dry_run=bool(args.get("dry_run", False)),
+            actor=args.get("actor"),
+        )
+    if name == "itrack_set_file_scopes":
+        mode = str(args.get("mode") or args.get("action") or "set").strip().lower()
+        if mode == "check":
+            return store.check_scope_conflicts(
+                args.get("issue_number"),
+                scopes=args.get("file_scopes"),
+            )
+        return store.set_issue_scopes(
+            args["issue_number"],
+            args.get("file_scopes") or [],
+            mode=mode,
+            actor=args.get("actor"),
+        )
+    if name == "itrack_review_issue":
+        act = str(args.get("action") or "").strip().lower()
+        note = str(args.get("note") or "")
+        if act == "request":
+            return store.request_review(
+                args["issue_number"],
+                actor=args.get("actor"),
+                note=note,
+                keep_status=bool(args.get("keep_status", False)),
+            )
+        if act == "approve":
+            return store.approve_review(args["issue_number"], actor=args.get("actor"), note=note)
+        if act == "changes_requested":
+            return store.request_changes(
+                args["issue_number"],
+                actor=args.get("actor"),
+                note=note,
+                move_to_in_progress=bool(args.get("move_to_in_progress", False)),
+            )
+        raise ValidationError("action must be request, approve, or changes_requested.")
+    if name == "itrack_record_verification":
+        return store.record_verification(
+            args["issue_number"],
+            command=str(args["command"]),
+            exit_code=int(args["exit_code"]),
+            passed_count=args.get("passed_count"),
+            failed_count=args.get("failed_count"),
+            duration_ms=args.get("duration_ms"),
+            commit_sha=args.get("commit_sha"),
+            excerpt=str(args.get("excerpt") or ""),
+            actor=args.get("actor"),
+        )
+    if name == "itrack_doctor":
+        return run_workspace_doctor(
+            store,
+            repo_path=args.get("repo_path"),
+            fix=bool(args.get("fix", False)),
+            actor=args.get("actor"),
+        )
+    if name == "itrack_generate_changelog":
+        return generate_changelog(
+            store,
+            since=args.get("since"),
+            until=args.get("until"),
+            milestone=args.get("milestone"),
+            release_tag=args.get("release_tag"),
+            title=args.get("title"),
+            include_open=bool(args.get("include_open", False)),
+            repo_path=args.get("repo_path"),
+        )
+    if name == "itrack_templates":
+        act = str(args.get("action") or "list").strip().lower()
+        if act == "seed":
+            return store.seed_builtin_templates(actor=args.get("actor"))
+        if act == "create":
+            return store.create_template(
+                str(args.get("name") or ""),
+                description=str(args.get("description") or ""),
+                issue_type=str(args.get("issue_type") or "task"),
+                priority=str(args.get("priority") or "medium"),
+                labels=args.get("labels"),
+                body_template=str(args.get("body_template") or ""),
+                checklist=args.get("checklist"),
+                actor=args.get("actor"),
+            )
+        if act == "delete":
+            return store.delete_template(str(args.get("name") or ""), actor=args.get("actor"))
+        items = store.list_templates()
+        return {"ok": True, "count": len(items), "templates": items}
+    if name == "itrack_ledger_and_merge_driver":
+        act = str(args.get("action") or "status").strip().lower()
+        if act == "sync":
+            return sync_ledger(store, actor=args.get("actor"))
+        if act == "rebuild":
+            return rebuild_from_ledger(store)
+        if act == "merge_driver_status":
+            return get_merge_driver_status(repo_path=args.get("repo_path"))
+        if act == "merge_driver_install":
+            return install_merge_driver(repo_path=args.get("repo_path"))
+        return get_ledger_status(store)
+    if name == "itrack_gc":
+        return run_workspace_gc(
+            store,
+            dedupe=bool(args.get("dedupe", True)),
+            prune_orphans=bool(args.get("prune_orphans", True)),
+            vacuum=bool(args.get("vacuum", True)),
+            dry_run=bool(args.get("dry_run", True)),
+            budget_mb=args.get("budget_mb"),
+            actor=args.get("actor"),
+        )
+    if name == "itrack_upgrade":
+        act = str(args.get("action") or "check").strip().lower()
+        if act == "apply":
+            return apply_upgrade(
+                target_dir=args.get("target_dir"),
+                data_dir=store.data_dir,
+                repo=str(args.get("repo") or "ddastoor/itrack"),
+                zip_path=args.get("zip_path"),
+                expected_sha256=args.get("expected_sha256"),
+                repo_path=args.get("repo_path"),
+            )
+        return check_for_upgrade(repo=str(args.get("repo") or "ddastoor/itrack"))
+    if name == "itrack_remote_sync":
+        act = str(args.get("action") or "status").strip().lower()
+        if act == "link":
+            return store.set_remote_link(
+                args["issue_number"],
+                provider=str(args["provider"]),
+                repo=str(args["repo"]),
+                remote_issue_number=args["remote_issue_number"],
+                actor=args.get("actor"),
+            )
+        if act == "pull":
+            return pull_remote_issues(
+                store,
+                provider=str(args["provider"]),
+                repo=str(args["repo"]),
+                dry_run=bool(args.get("dry_run", False)),
+                actor=args.get("actor"),
+            )
+        if act == "push":
+            return push_remote_issue(
+                store,
+                args["issue_number"],
+                provider=str(args["provider"]),
+                repo=str(args["repo"]),
+                dry_run=bool(args.get("dry_run", False)),
+                actor=args.get("actor"),
+            )
+        return get_remote_status(store, provider=args.get("provider"), repo=args.get("repo"))
     raise ValidationError(f"Unknown MCP tool '{name}'.", code="unknown_tool")
 
 

@@ -645,3 +645,164 @@ def resolve_comment_traceability_with_git(
         "commit_url": c_url_v,
         "release_url": r_url_v,
     }
+
+
+def _parse_numstat_output(raw: str) -> tuple[list[dict[str, Any]], int, int]:
+    files: list[dict[str, Any]] = []
+    total_ins = 0
+    total_del = 0
+    for line in (raw or "").splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        ins_raw, del_raw, path_raw = parts[0].strip(), parts[1].strip(), parts[2].strip()
+        if not path_raw:
+            continue
+        binary = ins_raw == "-" or del_raw == "-"
+        ins = 0 if binary else int(ins_raw)
+        dels = 0 if binary else int(del_raw)
+        total_ins += ins
+        total_del += dels
+        files.append({"path": path_raw, "insertions": ins, "deletions": dels, "binary": binary})
+    return files, total_ins, total_del
+
+
+def inspect_git_diff_stat(
+    repo_path: str | Path | None = None,
+    *,
+    commit_sha: str | None = None,
+    base_ref: str | None = None,
+    max_files: int = 20,
+) -> dict[str, Any]:
+    """Inspect compact git diff --numstat summary for working tree, range, or HEAD/commit."""
+    try:
+        repo_root, _ = _resolve_repo_paths(repo_path)
+    except ValidationError:
+        return {
+            "ok": True,
+            "available": False,
+            "source": "none",
+            "files_changed": 0,
+            "insertions": 0,
+            "deletions": 0,
+            "summary_line": "",
+            "files": [],
+            "truncated": False,
+            "omitted_files": 0,
+        }
+
+    source = "head_commit"
+    numstat_raw = ""
+    if base_ref:
+        source = f"range:{base_ref}..HEAD"
+        proc = subprocess.run(
+            ["git", "diff", "--numstat", f"{base_ref}..HEAD"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            numstat_raw = proc.stdout or ""
+    elif commit_sha:
+        source = f"commit:{commit_sha[:7]}"
+        proc = subprocess.run(
+            ["git", "show", "--numstat", "--format=", commit_sha],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            numstat_raw = proc.stdout or ""
+    else:
+        wt_proc = subprocess.run(
+            ["git", "diff", "--numstat", "HEAD"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if wt_proc.returncode == 0 and (wt_proc.stdout or "").strip():
+            source = "working_tree"
+            numstat_raw = wt_proc.stdout
+        else:
+            head_proc = subprocess.run(
+                ["git", "show", "--numstat", "--format=", "HEAD"],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if head_proc.returncode == 0:
+                source = "head_commit"
+                numstat_raw = head_proc.stdout or ""
+
+    files, total_ins, total_del = _parse_numstat_output(numstat_raw)
+    files_changed = len(files)
+    summary_line = (
+        f"{files_changed} file{'s' if files_changed != 1 else ''} changed, "
+        f"+{total_ins} insertions, -{total_del} deletions"
+        if files_changed
+        else "0 files changed"
+    )
+    return {
+        "ok": True,
+        "available": True,
+        "repo_root": str(repo_root),
+        "source": source,
+        "files_changed": files_changed,
+        "insertions": total_ins,
+        "deletions": total_del,
+        "summary_line": summary_line,
+        "files": files[:max_files],
+        "truncated": len(files) > max_files,
+        "omitted_files": max(0, len(files) - max_files),
+    }
+
+
+def format_diff_stat_html(stat: dict[str, Any]) -> str:
+    """Format a compact, XSS-safe HTML block representing a git diff --stat summary."""
+    import html as _html
+
+    if not stat or not stat.get("available") or int(stat.get("files_changed") or 0) == 0:
+        return ""
+    summary = _html.escape(str(stat.get("summary_line") or ""))
+    source = _html.escape(str(stat.get("source") or "git"))
+    lines = [f"<p><strong>Git Diff Stat ({source}):</strong> <code>{summary}</code></p><ul>"]
+    for item in stat.get("files") or []:
+        path = _html.escape(str(item.get("path") or ""))
+        delta = "binary" if item.get("binary") else f"+{int(item.get('insertions') or 0)}/-{int(item.get('deletions') or 0)}"
+        lines.append(f"<li><code>{path}</code> (<code>{delta}</code>)</li>")
+    omitted = int(stat.get("omitted_files") or 0)
+    if omitted > 0:
+        lines.append(f"<li><em>...and {omitted} more file(s)</em></li>")
+    lines.append("</ul>")
+    return "".join(lines)
+
+
+def resolve_git_ref_timestamp(ref: str, repo_path: str | Path | None = None) -> str | None:
+    """Resolve a Git tag/branch/commit ref to its UTC ISO-8601 committer timestamp, or None."""
+    cleaned = (ref or "").strip()
+    if not cleaned:
+        return None
+    try:
+        repo_root, _ = _resolve_repo_paths(repo_path)
+    except ValidationError:
+        return None
+    proc = subprocess.run(
+        ["git", "show", "-s", "--format=%cI", cleaned],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    raw_ts = (proc.stdout or "").strip().splitlines()
+    if not raw_ts:
+        return None
+    try:
+        return normalize_timestamp_utc(raw_ts[-1].strip())
+    except ValidationError:
+        return None

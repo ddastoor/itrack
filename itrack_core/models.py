@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-VERSION: str = "1.8.0"
+VERSION: str = "2.0.0"
 MAX_SQLITE_INT: int = (1 << 63) - 1
 
 VALID_STATUSES: tuple[str, ...] = (
@@ -43,7 +43,9 @@ PRIORITY_SORT_RANK: dict[str, int] = {
     "critical": 4,
 }
 
-VALID_ISSUE_TYPES: tuple[str, ...] = ("bug", "feature", "task", "improvement", "todo", "epic", "story", "subtask")
+VALID_ISSUE_TYPES: tuple[str, ...] = ("bug", "feature", "task", "improvement", "todo", "epic", "story", "subtask", "repo")
+WORK_ISSUE_TYPES: tuple[str, ...] = ("bug", "feature", "task", "improvement", "todo", "epic", "story", "subtask")
+SINGLETON_REPO_TYPE: str = "repo"
 DEFAULT_ISSUE_TYPE: str = "task"
 SYNC_POINT_MARKER: str = "[SYNC-POINT]"
 
@@ -93,12 +95,32 @@ DEFAULT_ONBOARD_FILES: tuple[str, ...] = (
 RESUME_ACTIVE_STATUSES: tuple[str, ...] = ("in_progress", "on_hold", "blocked", "in_review")
 VALID_TUI_VIEWS: tuple[str, ...] = ("resume", "issues", "board", "detail", "comments", "ops")
 DEFAULT_TUI_VIEW: str = "resume"
+VALID_COMMENT_TAGS: tuple[str, ...] = (
+    "decision",
+    "caveat",
+    "blocker",
+    "release",
+    "sync-point",
+    "verification",
+    "review",
+)
+VALID_REVIEW_STATES: tuple[str, ...] = ("pending", "approved", "changes_requested")
+VALID_REVIEW_ACTIONS: tuple[str, ...] = ("request", "approve", "changes_requested")
+VALID_VERIFICATION_STATUSES: tuple[str, ...] = ("passed", "failed", "skipped")
+VALID_REMOTE_PROVIDERS: tuple[str, ...] = ("github", "gitlab")
 VALID_EVENT_TYPES: tuple[str, ...] = (
     "issue_created",
     "issue_updated",
     "issue_closed",
     "issue_reopened",
     "issue_claimed",
+    "issue_heartbeat",
+    "stale_claims_reaped",
+    "scopes_updated",
+    "review_requested",
+    "review_approved",
+    "review_changes_requested",
+    "verification_recorded",
     "issue_cloned",
     "issue_archived",
     "issue_restored",
@@ -117,6 +139,9 @@ VALID_EVENT_TYPES: tuple[str, ...] = (
     "git_synced",
     "view_created",
     "view_deleted",
+    "template_created",
+    "template_updated",
+    "template_deleted",
     "attachment_added",
     "attachment_removed",
     "label_created",
@@ -124,12 +149,18 @@ VALID_EVENT_TYPES: tuple[str, ...] = (
     "label_deleted",
     "bulk_updated",
     "bulk_deleted",
+    "ledger_synced",
+    "gc_completed",
+    "remote_synced",
     "imported",
 )
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 _GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_DURATION_TOKEN_RE = re.compile(r"(\d+)\s*([smhd])", re.IGNORECASE)
+_TEMPLATE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
+_REMOTE_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+$")
 
 
 class ITrackError(Exception):
@@ -518,13 +549,259 @@ def validate_git_sha(raw: str | None) -> str:
     return cleaned.lower()
 
 
+def parse_duration_seconds(raw: int | float | str | None, *, field_name: str = "ttl") -> int | None:
+    """Parse a human duration like '30s', '30m', '2h', '1d', '1h30m', or positive seconds integer."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValidationError(f"Invalid {field_name}: boolean is not a valid duration.")
+    if isinstance(raw, (int, float)):
+        sec = int(raw)
+        if sec <= 0 or sec > 365 * 86400:
+            raise ValidationError(f"Invalid {field_name} '{raw}': must be between 1 second and 365 days.")
+        return sec
+    if not isinstance(raw, str):
+        raise ValidationError(f"Invalid {field_name}: expected duration like '30m', '2h', or seconds.")
+    cleaned = raw.strip().lower()
+    if not cleaned or cleaned in ("none", "clear", "off"):
+        return None
+    if cleaned.isascii() and cleaned.isdigit():
+        sec = int(cleaned)
+        if sec <= 0 or sec > 365 * 86400:
+            raise ValidationError(f"Invalid {field_name} '{raw}': must be between 1 second and 365 days.")
+        return sec
+    unit_mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+    pos = 0
+    total = 0
+    for match in _DURATION_TOKEN_RE.finditer(cleaned):
+        if cleaned[pos:match.start()].strip():
+            raise ValidationError(
+                f"Invalid {field_name} '{raw}': expected tokens like '30s', '30m', '2h', '1d'."
+            )
+        total += int(match.group(1)) * unit_mult[match.group(2).lower()]
+        pos = match.end()
+    if pos == 0 or cleaned[pos:].strip():
+        raise ValidationError(
+            f"Invalid {field_name} '{raw}': expected duration like '30s', '30m', '2h', '1d'."
+        )
+    if total <= 0 or total > 365 * 86400:
+        raise ValidationError(f"Invalid {field_name} '{raw}': must be between 1 second and 365 days.")
+    return total
+
+
+def normalize_comment_tags(raw: Any) -> list[str]:
+    """Normalize and validate first-class comment tags."""
+    if raw is None:
+        return []
+    candidates: list[str] = []
+    if isinstance(raw, str):
+        candidates = [part.strip().lower() for part in raw.split(",") if part.strip()]
+    elif isinstance(raw, (list, tuple, set)):
+        for item in raw:
+            if item is None:
+                continue
+            if not isinstance(item, str):
+                raise ValidationError("Each comment tag must be a string.")
+            for part in item.split(","):
+                cleaned = part.strip().lower()
+                if cleaned:
+                    candidates.append(cleaned)
+    else:
+        raise ValidationError("Comment tags must be a string or list of strings.")
+    aliases = {
+        "sync_point": "sync-point",
+        "syncpoint": "sync-point",
+        "sync": "sync-point",
+        "decisions": "decision",
+        "caveats": "caveat",
+        "blockers": "blocker",
+        "releases": "release",
+        "verify": "verification",
+    }
+    seen: set[str] = set()
+    out: list[str] = []
+    for cand in candidates:
+        mapped = aliases.get(cand, cand)
+        validated = validate_enum(mapped, VALID_COMMENT_TAGS, "comment_tag")
+        if validated not in seen:
+            seen.add(validated)
+            out.append(validated)
+    return out
+
+
+def normalize_file_scopes(raw: Any) -> list[str]:
+    """Normalize declared file/path ownership globs (e.g. 'src/auth/**', 'itrack_core/storage.py')."""
+    if raw is None:
+        return []
+    candidates: list[str] = []
+    if isinstance(raw, str):
+        candidates = [part.strip() for part in raw.split(",") if part.strip()]
+    elif isinstance(raw, (list, tuple, set)):
+        for item in raw:
+            if item is None:
+                continue
+            if not isinstance(item, str):
+                raise ValidationError("Each file scope must be a string path or glob pattern.")
+            for part in item.split(","):
+                cleaned = part.strip()
+                if cleaned:
+                    candidates.append(cleaned)
+    else:
+        raise ValidationError("file_scopes must be a comma-separated string or list of glob patterns.")
+    seen: set[str] = set()
+    out: list[str] = []
+    for cand in candidates:
+        if "\n" in cand or "\r" in cand:
+            raise ValidationError("File scope pattern cannot contain newlines.")
+        norm = cand.replace("\\", "/").strip()
+        while norm.startswith("./"):
+            norm = norm[2:]
+        norm = norm.lstrip("/")
+        norm = re.sub(r"/{2,}", "/", norm)
+        if not norm:
+            continue
+        parts = norm.split("/")
+        if ".." in parts:
+            raise ValidationError(f"Invalid file scope '{cand}': parent traversal '..' is not allowed.")
+        if norm.endswith("/"):
+            norm = f"{norm}**"
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return sorted(out)
+
+
+def _glob_static_prefix(pattern: str) -> str:
+    idx = len(pattern)
+    for ch in ("*", "?", "["):
+        pos = pattern.find(ch)
+        if pos != -1 and pos < idx:
+            idx = pos
+    prefix = pattern[:idx]
+    if idx < len(pattern):
+        prefix = prefix.rsplit("/", 1)[0] if "/" in prefix else ""
+    return prefix.rstrip("/")
+
+
+def _single_scope_overlaps(a: str, b: str) -> bool:
+    import fnmatch
+
+    if a == b:
+        return True
+    if a in ("**", "*") or b in ("**", "*"):
+        return True
+    if fnmatch.fnmatchcase(a, b) or fnmatch.fnmatchcase(b, a):
+        return True
+    a_dir = a[:-3].rstrip("/") if a.endswith("/**") else None
+    b_dir = b[:-3].rstrip("/") if b.endswith("/**") else None
+    if a_dir is not None and (b == a_dir or b.startswith(a_dir + "/")):
+        return True
+    if b_dir is not None and (a == b_dir or a.startswith(b_dir + "/")):
+        return True
+    if "**" in a or "**" in b:
+        pa = _glob_static_prefix(a)
+        pb = _glob_static_prefix(b)
+        if pa and pb and (pa == pb or pa.startswith(pb + "/") or pb.startswith(pa + "/")):
+            a_ext = Path(a).suffix if "*" not in Path(a).suffix else ""
+            b_ext = Path(b).suffix if "*" not in Path(b).suffix else ""
+            return not (a_ext and b_ext and a_ext != b_ext and not a.endswith("/**") and not b.endswith("/**"))
+    a_parent, _, a_leaf = a.rpartition("/")
+    b_parent, _, b_leaf = b.rpartition("/")
+    if a_parent == b_parent and ("*" in a_leaf or "*" in b_leaf):
+        if a_leaf == "*" or b_leaf == "*":
+            return True
+        if fnmatch.fnmatchcase(a_leaf, b_leaf) or fnmatch.fnmatchcase(b_leaf, a_leaf):
+            return True
+    return False
+
+
+def file_scopes_overlap(
+    scopes_a: list[str] | tuple[str, ...],
+    scopes_b: list[str] | tuple[str, ...],
+) -> list[dict[str, str]]:
+    """Return list of overlapping scope pairs between two normalized file scope collections."""
+    overlaps: list[dict[str, str]] = []
+    for left in scopes_a:
+        for right in scopes_b:
+            if _single_scope_overlaps(left, right):
+                overlaps.append({"left": left, "right": right})
+    return overlaps
+
+
+def validate_template_name(raw: str | None) -> str:
+    """Validate and normalize an issue template slug/name (lowercase, 1..80 chars)."""
+    if raw is None or not isinstance(raw, str):
+        raise ValidationError("Template name is required and must be a string.")
+    if "\n" in raw or "\r" in raw:
+        raise ValidationError("Template name must be single-line.")
+    cleaned = raw.strip().lower().replace(" ", "-")
+    if not cleaned or not _TEMPLATE_NAME_RE.match(cleaned):
+        raise ValidationError(
+            f"Invalid template name '{raw}': use 1-80 lowercase letters, digits, '-', '_', or '.'."
+        )
+    return cleaned
+
+
+def validate_remote_repo(raw: str | None) -> str:
+    """Validate remote repository slug ('owner/repo' or GitLab 'group/subgroup/repo')."""
+    if raw is None or not isinstance(raw, str):
+        raise ValidationError("Remote repo is required (e.g. 'owner/repo').")
+    cleaned = raw.strip().strip("/")
+    if cleaned.endswith(".git"):
+        cleaned = cleaned[:-4]
+    if not cleaned or not _REMOTE_REPO_RE.match(cleaned):
+        raise ValidationError(f"Invalid remote repo '{raw}': expected 'owner/repo' (or 'group/sub/repo').")
+    return cleaned
+
+
+def detect_before_after_pairs(images: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Detect paired 'before' and 'after' screenshots from an image metadata list."""
+    befores: list[tuple[str, dict[str, Any]]] = []
+    afters: list[tuple[str, dict[str, Any]]] = []
+    for img in images:
+        if not isinstance(img, dict):
+            continue
+        alt = str(img.get("alt") or "").strip()
+        src = str(img.get("src") or "").strip()
+        label = f"{alt} {Path(src).name}".lower()
+        has_before = bool(re.search(r"\bbefore\b", label))
+        has_after = bool(re.search(r"\bafter\b", label))
+        if has_before and not has_after:
+            key = re.sub(r"\bbefore\b", "", alt.lower()).strip(" :-_[]()") or "default"
+            befores.append((key, img))
+        elif has_after and not has_before:
+            key = re.sub(r"\bafter\b", "", alt.lower()).strip(" :-_[]()") or "default"
+            afters.append((key, img))
+    pairs: list[dict[str, Any]] = []
+    used_after: set[int] = set()
+    for b_key, b_img in befores:
+        matched_idx: int | None = None
+        for idx, (a_key, _) in enumerate(afters):
+            if idx in used_after:
+                continue
+            if a_key == b_key:
+                matched_idx = idx
+                break
+        if matched_idx is None:
+            for idx in range(len(afters)):
+                if idx not in used_after:
+                    matched_idx = idx
+                    break
+        if matched_idx is not None:
+            used_after.add(matched_idx)
+            a_key, a_img = afters[matched_idx]
+            label_title = b_key if b_key != "default" else (a_key if a_key != "default" else "Visual Comparison")
+            pairs.append({"label": label_title, "before": b_img, "after": a_img})
+    return pairs
+
+
 FEATURES_CATALOG: list[dict[str, str]] = [
     {
         "slug": "issue-creation",
-        "title": "Auto-Numbered Issue Creation & Mandatory Validation",
-        "description": "Creates sequential #1, #2, ... issues and sub-issues with mandatory one-line summary, mandatory rich-text description, status, priority, type (bug|feature|task|improvement|todo|epic|story|subtask), labels, assignee, reporter, milestone, due date, parent link, checklist items, and initial links.",
-        "ui_location": "Top bar -> + New Issue / + Todo button (create-issue-modal) & Issue Detail -> Sub-issues",
-        "cli_command": "itrack.py create --summary <TEXT> --description <HTML_OR_MD> [--parent N] [--checklist TEXT] | itrack.py todo add ... | itrack.py subissue add <PARENT> ...",
+        "title": "Auto-Numbered Issue Creation, Templates, Duplicate Detection, File Scopes & Singleton 'repo' Log",
+        "description": "Creates sequential #1, #2, ... issues and sub-issues with mandatory one-line summary, mandatory rich-text description, status, priority, type (bug|feature|task|improvement|todo|epic|story|subtask|repo), reusable project templates (`template`), duplicate/similar warnings (`similar`, `--check-duplicates`, `--fail-on-duplicate`), declared file ownership globs (`--scope`), and ever-open singleton 'repo' Captain's Log (`repo --ensure`).",
+        "ui_location": "Top bar -> + New Issue / + Todo button (create-issue-modal), Ops tab -> Templates & Repo Log",
+        "cli_command": "itrack.py create --summary <TEXT> --description <HTML_OR_MD> [--template NAME] [--scope GLOB] [--check-duplicates] | itrack.py todo add ... | itrack.py subissue add <PARENT> ... | itrack.py repo --ensure | itrack.py template seed|list|create|delete | itrack.py similar <QUERY>",
     },
     {
         "slug": "paginated-listing",
@@ -556,17 +833,17 @@ FEATURES_CATALOG: list[dict[str, str]] = [
     },
     {
         "slug": "issue-detail-and-lookup",
-        "title": "Issue Selection, Lookup, Sub-Issues, Context & Workspace Resume",
-        "description": "Opens any issue by #number showing full rich-text description, metadata, parent/sub-issue rollups, acceptance checklists, linked commits, SVG dependency graph, chronological comments, [SYNC-POINT] handoff context, workspace-wide active/interrupted resume scanner (`resume`), and activity audit log with explicit not-found errors.",
-        "ui_location": "Click any issue row, Jump to #N in header, Resume tab (nav-resume), or navigate via #/issues/<N> & #/resume",
-        "cli_command": "itrack.py show <ISSUE_NUMBER> [--display auto|cli|markdown|ide] [--open-images] [--json] | itrack.py context <N> | itrack.py resume [--all] | itrack.py subissue list <N> | itrack.py graph <N>",
+        "title": "Issue Lookup, Compact LLM Context Packer, Sub-Issues & Workspace Resume",
+        "description": "Opens any issue by #number showing rich-text description, metadata, parent/sub-issue rollups, acceptance checklists, file scopes, review gate, verification ledger, linked commits, SVG dependency graph, chronological comments, [SYNC-POINT] handoff context, token-budgeted compact LLM context (`context --compact --max-tokens`), workspace-wide active/interrupted resume scanner (`resume` with pinned singleton 'repo' log & stale claims), and activity audit log.",
+        "ui_location": "Click any issue row, Jump to #N, Detail -> Compact Context modal, Resume tab (nav-resume), or #/issues/<N>",
+        "cli_command": "itrack.py show <ISSUE_NUMBER> | itrack.py context <N> [--compact --max-tokens 1500] | itrack.py resume [--all] | itrack.py repo [--ensure] | itrack.py subissue list <N> | itrack.py graph <N>",
     },
     {
         "slug": "edit-and-workflow",
-        "title": "Issue Editing, Atomic Claiming, Checklists & Workflow Transitions",
-        "description": "Edits summary, rich-text description, metadata, issue type, parent_number, and labels with validation; atomically claims ready tickets (`claim` / `claim --next`), tracks acceptance checklists (`checklist` / `check`), and transitions status including close and reopen.",
-        "ui_location": "Issue Detail view -> Claim / Edit / Status / Type / Close / Reopen / Checklists controls",
-        "cli_command": "itrack.py edit <N> ... | itrack.py claim [<N>|--next] | itrack.py status <N> <STATUS> | itrack.py type <N> <TYPE> | itrack.py checklist ... | itrack.py check <N> <ID> | itrack.py close|reopen <N>",
+        "title": "Issue Editing, Timed Claim Leases, Scopes, Review Gates, Verification Ledger & Close Gates",
+        "description": "Edits issues with validation; atomically claims ready tickets with timed TTL leases (`claim --ttl`, `heartbeat`, `reap-stale`) and file-scope overlap avoidance (`scope`, `--avoid-scope-conflicts`, `--strict-scopes`); enforces optional human approval review gates (`review`) and structured proof-of-work verification ledger (`verify record|run|list`) with close gates (`--require-checklist-complete`, `--require-green-verify`, `--require-approved`).",
+        "ui_location": "Issue Detail -> Claim / Heartbeat / Edit / Status / Type / File Scopes / Review Gate / Verification Ledger / Close Gates / Reopen / Checklists",
+        "cli_command": "itrack.py edit <N> ... | type <N> <TYPE> | claim [<N>|--next] [--ttl 30m] [--strict-scopes] | heartbeat <N> | reap-stale | scope ... | review request|approve|changes-requested <N> | verify record|run|list <N> | close <N> [--require-checklist-complete] [--require-green-verify] [--require-approved]",
     },
     {
         "slug": "relationships",
@@ -598,24 +875,24 @@ FEATURES_CATALOG: list[dict[str, str]] = [
     },
     {
         "slug": "rich-text-and-images",
-        "title": "Rich-Text Formatting, Context-Aware Media Links, Image Lightbox & XSS Sanitization",
-        "description": "Supports bold, italic, underline, strikethrough, inline/block code, headings, blockquotes, lists, http(s)/mailto links, uploaded/data-URI/URL images with local_path/file_url/http_url enrichment, caller-aware CLI links (`--display`, `--open-images`, `asset open`), click-to-zoom Web UI image lightbox, and strict XSS sanitization.",
-        "ui_location": "WYSIWYG + HTML Rich-Text Editor toolbar & click-to-zoom Image Lightbox modal on descriptions and comments",
-        "cli_command": "itrack.py create / edit / comment add / comment edit with --image, --image-url | itrack.py show|comment list|comment show --display auto|cli|markdown|ide --open-images | itrack.py asset open <ASSET_ID>",
+        "title": "Rich-Text Formatting, Before/After Visual Comparison Slider, Media Links & XSS Sanitization",
+        "description": "Supports rich HTML/Markdown formatting, uploaded/data-URI/URL images with local_path/file_url/http_url enrichment, caller-aware CLI links (`--display`, `--open-images`, `asset open`), click-to-zoom Web UI Lightbox with interactive Before/After Comparison Slider & side-by-side mode, and strict XSS sanitization.",
+        "ui_location": "WYSIWYG + HTML Editor, Issue Detail -> Before/After Pairs & Image Lightbox Comparison Slider",
+        "cli_command": "itrack.py create / edit / comment add with --image, --image-alt \"Before ...\" / \"After ...\" | itrack.py asset open <ASSET_ID>",
     },
     {
         "slug": "rich-text-comments",
-        "title": "Rich-Text Comments (Paginated Views, Unique C-IDs, Commit/Release Traceability, Add, Edit, Append, Sync & Delete)",
-        "description": "Adds, paginates (per-issue and workspace-wide), uniquely identifies (`C-<ID>` + deep-link permalink), attaches optional Git commit SHA/branch and GitHub release tag/status/URLs (`--auto-git` / Fill from Git), looks up directly by ID, edits (with second-precision timestamps), appends logs/progress, marks [SYNC-POINT] handoff comments, optionally transitions status, supports opt-in --editor in CLI, and deletes rich-text comments.",
-        "ui_location": "Top bar -> Comments tab (nav-comments) & Issue Detail -> Paginated Comments thread with C-<ID> & commit/release badges",
-        "cli_command": "itrack.py comment list [<N>|--all] [--page N] [--per-page N] | comment show [<N>] <C-ID> | comment add|edit|append|sync|delete <N> [--auto-git|--commit-sha|--release-tag|--release-status] ... [--editor]",
+        "title": "Rich-Text Comments (Typed Tags, git diff --stat, C-IDs, Traceability, Edit, Append, Sync & Pagination)",
+        "description": "Adds, paginates, uniquely identifies (`C-<ID>`), filters by first-class typed tags (`--tag decision|caveat|blocker|release|sync-point|verification|review`), embeds `git diff --stat` summaries (`--diff-stat`), attaches Git commit/release traceability (`--auto-git`), edits, appends, marks [SYNC-POINT], and deletes rich-text comments.",
+        "ui_location": "Comments tab (nav-comments) & Issue Detail -> Comments thread with Tag chips/filters, diff-stat & traceability badges",
+        "cli_command": "itrack.py comment list [<N>|--all] [--tag TAG] | comment add|edit|append|sync|delete <N> [--tag decision|caveat|blocker|release] [--auto-git] [--diff-stat] ...",
     },
     {
         "slug": "activity-audit-log",
-        "title": "Per-Issue Activity Audit (Second-Precision Timestamps), Git Commits, Stats & Live SSE Events",
-        "description": "Automatically records second-precision UTC timestamps across every action (issues, comments, checklists, attachments, relationships, commits, and activity log), links Git commits (Refs/Fixes/Closes #N) with post-commit hook sync, computes lead/cycle-time & actor throughput analytics, and streams workspace events via SSE.",
-        "ui_location": "Issue Detail -> Activity History, Metadata, Checklists, Attachments, Relationships & Git Commits, Header Live Sync badge, Stats tab (nav-stats)",
-        "cli_command": "itrack.py history <N> | git-sync | git-hook install|status|remove | commit list|link|unlink | events | stats",
+        "title": "Audit Log, Git Commits, Changelog Generator, Health Doctor, Ledger & Remote Bridge",
+        "description": "Records second-precision UTC audit trails, links Git commits (`git-sync`, `git-hook`), generates grouped Markdown/JSON release changelogs (`changelog`), audits/repairs workspace health (`doctor [--fix]`), syncs human-diffable JSONL ledger + 3-way Git merge driver (`ledger`, `merge-driver`), deduplicates assets & vacuums DB (`gc`), self-upgrades (`upgrade`), and bridges GitHub/GitLab (`remote`).",
+        "ui_location": "Ops tab (nav-ops), Stats tab (nav-stats), Issue Detail -> Activity History & Git Commits",
+        "cli_command": "itrack.py doctor [--fix] | changelog --since <TAG> | ledger sync | merge-driver install | gc | upgrade --check | remote status|link|pull|push | history <N> | stats",
     },
     {
         "slug": "export-and-import",

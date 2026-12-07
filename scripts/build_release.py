@@ -478,13 +478,32 @@ A self-contained, drop-in issue tracker designed for **both AI agents and humans
    ```
 
 ### What's New in v{version}
-- **Zero-Dependency Interactive Terminal TUI with 100% CLI ↔ Web GUI ↔ TUI Three-Way Parity (Fixes #25):**
-  - Added `itrack_core/tui.py` — a 100% stdlib `curses` interactive Terminal UI (`itrack.py tui`) with **6 full-parity views** (`1:Resume`, `2:Issues`, `3:Board`, `4:Detail`, `5:Comments`, `6:Ops`) covering all 20 iTrack feature areas (full CRUD, multi-field filters & FTS5 search, Saved Views, Bulk update/delete, Kanban column moves & swimlanes, sub-issues, relationships & dependency DAG, checklists, attachments, comments add/edit/append/`[SYNC-POINT]`/delete, activity audit log, labels manager, milestones, git-sync & commit linking, JSON/CSV/Markdown export & JSON import, Two-Mode repo onboarding, and Web UI server start/stop) without requiring any external packages or running an HTTP server.
-  - Added deterministic non-interactive `--snapshot [--view ...] [--issue N] [--width W] [--height H] [--json]` mode (plus `non_interactive_tty` safety guard so autonomous agent shells never hang on a TTY), REST endpoint `GET /api/tui/snapshot`, MCP tool `itrack_tui_snapshot`, and a live Terminal TUI snapshot preview card in the Web UI Features/Help modal.
-- **Complete `--self-learn`, `--options` & Stricter Triage-First Pause Instructions:**
-  - Documented comprehensive agent instructions for the Terminal TUI (all 6 views, keybindings, `--snapshot` vs interactive TTY rules, MCP/REST parity) in `--self-learn`, `--options`, `onboarding.py`, `README.md`, and `INSTALLATION-INSTRUCTIONS.md`.
-  - Tightened `triage_first_wait_for_go_ahead` across `--self-learn` and Continuation Mode onboarding so agents never misread imperative prompts (*"build out X"*, *"implement Y"*) as permission to skip logging tickets and pausing for explicit go-ahead.
-- **Includes everything from v1.7.1:** Universal 4-file default multi-IDE onboarding (`AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, `GEMINI.md`), multi-VCS post-release extreme traceability, and full agent discretion over agile hierarchy types.
+- **Complete v2.0.0 Agentic Superpowers Suite — 100% Three-Way CLI ↔ Web GUI ↔ TUI Parity (+ REST API & MCP) (Fixes #19, #20, #21, #22, #23, #24, #26, #27, #28):**
+  - **Git & Multi-Worktree Superpowers (`#20`):**
+    - Deterministic human-diffable JSONL ledger (`itrack-issues/ledger.jsonl` via `ledger status|sync|rebuild`) and zero-conflict 3-way Git merge driver (`merge-driver status|install|remove|run`) that cleanly merges concurrent branches and renumbers colliding issue IDs.
+    - Content-addressed SHA-256 asset deduplication, orphan pruning, disk-budget reporting, and SQLite `VACUUM` (`gc [--dry-run] [--budget-mb N]`).
+    - One-command SHA-256-verified drop-in self-upgrader (`upgrade --check|--zip|--sha256`) that swaps `./itrack/` without touching `./itrack-issues/`, runs SQLite migrations, and refreshes Continuation Mode onboarding fences.
+  - **Multi-Agent & Swarm Coordination (`#21`):**
+    - Timed claim leases (`claim --ttl 30m`), heartbeats (`heartbeat <N>`), and stale-claim recovery (`reap-stale [--dry-run]`).
+    - Declared file/path ownership globs (`--scope`, `scope list|set|add|remove|check`) with live overlap warnings, `next --avoid-scope-conflicts`, and `claim --strict-scopes`.
+    - Lightweight human approval / review gates (`review request|approve|changes-requested|status|list`) with audit history and optional `--require-approved` close gate.
+  - **Proof-of-Work & Visual Evidence (`#22`):**
+    - Structured verification ledger (`verify record|run|list`) + optional close gates (`--require-checklist-complete`, `--require-green-verify`, `--require-approved`).
+    - Automatic `git diff --numstat` summary tables embedded on sync-point/progress comments (`--diff-stat` / Web UI checkbox / TUI prompt).
+    - Interactive **Before/After Visual Comparison Slider** (plus Side-by-Side mode) inside the Web UI Image Lightbox, auto-paired from `Before` / `After` image alt text.
+  - **LLM Context & Institutional Memory (`#23`):**
+    - Token-budgeted HTML-free Compact Context Packer (`context <N> --compact --max-tokens 1500`, REST `?compact=true`, MCP `itrack_compact_context`, TUI `x`, Web UI `Compact Context` modal).
+    - First-class typed comment tags (`--tag decision|caveat|blocker|release|sync-point|verification|review`) with workspace/issue filtering and automatic surfacing in `context` & `resume`.
+    - Smart FTS5 BM25 + token Jaccard duplicate & related-issue detector (`similar "<query>"`, `create --check-duplicates` / `--fail-on-duplicate`, live Web UI duplicate strip, TUI `F`).
+  - **Automation, Diagnostics & Remote Bridge (`#24`):**
+    - Workspace Health & Integrity Auditor (`doctor [--fix]`) checking SQLite integrity, WAL, `.gitignore`, ledger, assets, stale claims, onboarding, and Git hooks.
+    - Automatic grouped Markdown & JSON Release Changelog Generator (`changelog --since <TAG|DATE> [--milestone ...] [--output ...]`).
+    - Reusable project issue templates/blueprints (`template seed|list|show|create|delete` + 4 built-ins: `bug-report`, `cli-ui-parity-feature`, `security-audit`, `release-checklist`, applied via `create --template`).
+    - Optional opt-in GitHub & GitLab Remote Issue Bridge (`remote status|link|pull|push`, zero background network calls).
+  - **Ever-Open Singleton `repo` Captain's Log (`#28`) & Bootstrap Legacy Migration (`#27`):**
+    - Added protected singleton `issue_type="repo"` (`itrack.py repo [--ensure]`, pinned in `resume`, Ops tab & TUI `R`), permanently guarded against close/cancel/resolve/archive/delete/bulk-mutate and excluded from work queues and lead-time metrics.
+    - Added thorough Bootstrap Mode legacy-tracker migration guidance (`TODO.md`, `POTENTIAL.md`, `TASKS.md`, `ROADMAP.md`, `SYNCPOINT.md` -> iTrack) and complete, detailed `--self-learn` instructions for **every single v2.0.0 feature** (`#26`).
+  - **New Web UI Ops Tab (`#/ops`) & Expanded 6-View TUI (`itrack.py tui`) + 15 New MCP Tools:** Every single v2.0.0 capability is directly operable from CLI, Web GUI, Terminal TUI, REST API, and stdio MCP.
 
 ### Highlights
 - **Precompiled `.egg` Core:** `itrack_core` is compiled to sourceless `.pyc` bytecode inside `{egg_filename}` and loaded automatically by `itrack.py` and `itrack-server.py` via `zipimport`.

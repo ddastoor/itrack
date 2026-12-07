@@ -25,7 +25,7 @@ class TestTodoLifecycleAndExports:
         # 1. /api/meta advertises all 5 issue types including 'todo'
         meta = api_client.get("/api/meta")
         assert meta.status_code == 200
-        assert meta.json()["issue_types"] == ["bug", "feature", "task", "improvement", "todo", "epic", "story", "subtask"]
+        assert meta.json()["issue_types"] == ["bug", "feature", "task", "improvement", "todo", "epic", "story", "subtask", "repo"]
 
         # 1b. /api/features and `itrack.py features --json` reflect all updated catalog entries
         api_feats = api_client.get("/api/features")

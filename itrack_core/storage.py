@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import hashlib
 import mimetypes
@@ -26,24 +27,34 @@ from itrack_core.models import (
     NotFoundError,
     PRIORITY_SORT_RANK,
     RESUME_ACTIVE_STATUSES,
+    SINGLETON_REPO_TYPE,
     STATUS_SORT_RANK,
     SYNC_POINT_MARKER,
     TERMINAL_STATUSES,
     VALID_BOARD_GROUP_BY,
+    VALID_COMMENT_TAGS,
     VALID_COMMIT_LINK_KINDS,
     VALID_ISSUE_TYPES,
     VALID_PRIORITIES,
     VALID_RELATIONSHIP_TYPES,
     VALID_RELEASE_STATUSES,
+    VALID_REMOTE_PROVIDERS,
+    VALID_REVIEW_STATES,
     VALID_STATUSES,
+    VALID_VERIFICATION_STATUSES,
     VALID_VIEW_MODES,
     VERSION,
     ValidationError,
+    detect_before_after_pairs,
+    file_scopes_overlap,
     format_comment_display_id,
+    normalize_comment_tags,
+    normalize_file_scopes,
     normalize_filter_bound,
     normalize_label_list,
     normalize_timestamp_utc,
     parse_comment_id,
+    parse_duration_seconds,
     parse_issue_number,
     parse_positive_int,
     sanitize_attachment_filename,
@@ -56,9 +67,11 @@ from itrack_core.models import (
     validate_label_name,
     validate_optional_text,
     validate_optional_url,
+    validate_remote_repo,
     validate_sort_by,
     validate_sort_order,
     validate_summary,
+    validate_template_name,
     validate_view_name,
 )
 from itrack_core.richtext import (
@@ -155,12 +168,90 @@ ITRACK_KNOWN_DATA_DIR_ENTRIES: frozenset[str] = frozenset(
         "itrack.db-wal",
         "itrack.db-shm",
         "itrack.db-journal",
+        "ledger.jsonl",
         "assets",
         "server.pid",
         "server.json",
         "server.log",
         "server.lock",
     }
+)
+
+BUILTIN_ISSUE_TEMPLATES: tuple[dict[str, Any], ...] = (
+    {
+        "name": "bug-report",
+        "description": "Structured defect report with reproduction steps, expected vs actual behavior, and regression test checklist.",
+        "issue_type": "bug",
+        "priority": "high",
+        "labels": ["bug", "triage"],
+        "summary_prefix": "[Bug] ",
+        "body_template": (
+            "<h3>Summary & Impact</h3><p>Describe what broke and who/what is affected.</p>"
+            "<h3>Reproduction Steps</h3><ol><li>Step 1</li><li>Step 2</li></ol>"
+            "<h3>Expected vs. Actual</h3><p>Expected: ... / Actual: ...</p>"
+        ),
+        "checklist": [
+            "Reproduce bug with a failing automated regression test",
+            "Implement minimal, root-cause fix",
+            "Verify regression test and related checks pass",
+        ],
+        "file_scopes": [],
+    },
+    {
+        "name": "cli-ui-parity-feature",
+        "description": "Feature blueprint enforcing 100% three-way CLI <-> Web GUI <-> TUI parity plus --self-learn docs.",
+        "issue_type": "feature",
+        "priority": "high",
+        "labels": ["feature", "parity", "cli", "ui", "tui"],
+        "summary_prefix": "",
+        "body_template": (
+            "<h3>Goal</h3><p>Describe the user-facing capability and acceptance criteria.</p>"
+            "<h3>Parity Matrix</h3><ul><li>Storage &amp; Validators</li><li>REST API &amp; MCP</li>"
+            "<li>CLI (--json &amp; human)</li><li>Web GUI</li><li>Terminal TUI</li><li>--self-learn &amp; --options</li></ul>"
+        ),
+        "checklist": [
+            "Implement storage schema, validators, and core domain logic",
+            "Wire CLI, REST API, MCP, Web GUI, and Terminal TUI parity",
+            "Document detailed --self-learn and --options agent instructions",
+            "Add unit, CLI, TUI, and Playwright E2E parity tests",
+        ],
+        "file_scopes": [],
+    },
+    {
+        "name": "security-audit",
+        "description": "Security review blueprint covering threat model, input validation, auth/permissions, and regression tests.",
+        "issue_type": "task",
+        "priority": "critical",
+        "labels": ["security", "audit"],
+        "summary_prefix": "[Security] ",
+        "body_template": (
+            "<h3>Scope & Threat Model</h3><p>List entry points, trust boundaries, and assets reviewed.</p>"
+            "<h3>Findings & Mitigations</h3><p>Document vulnerabilities, severity, and remediation plan.</p>"
+        ),
+        "checklist": [
+            "Audit input sanitization, path traversal, and injection surfaces",
+            "Run static security scan (e.g. Bandit) with zero high-severity issues",
+            "Add security regression tests for each finding",
+        ],
+        "file_scopes": [],
+    },
+    {
+        "name": "release-checklist",
+        "description": "Release readiness blueprint covering version bump, changelog, verification gates, and post-release traceability.",
+        "issue_type": "task",
+        "priority": "high",
+        "labels": ["release"],
+        "summary_prefix": "[Release] ",
+        "body_template": (
+            "<h3>Release Scope</h3><p>List target version, included issues, and release highlights.</p>"
+        ),
+        "checklist": [
+            "Run full lint, static type, security, unit/CLI, and E2E verification gates",
+            "Bump version sources, generate changelog, and verify release artifacts",
+            "Commit, tag, push, publish release, and post release URL comments on all shipped issues",
+        ],
+        "file_scopes": [],
+    },
 )
 ITRACK_RUNTIME_ONLY_ENTRIES: frozenset[str] = frozenset(
     {"server.pid", "server.json", "server.log", "server.lock"}
@@ -954,6 +1045,49 @@ class IssueStore:
                 CREATE INDEX IF NOT EXISTS idx_commits_issue ON issue_commits(issue_number, committed_at, id);
                 CREATE INDEX IF NOT EXISTS idx_commits_sha ON issue_commits(sha);
                 CREATE INDEX IF NOT EXISTS idx_workspace_events_id ON workspace_events(id);
+
+                CREATE TABLE IF NOT EXISTS issue_reviews (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    issue_number INTEGER NOT NULL REFERENCES issues(number) ON DELETE CASCADE,
+                    action TEXT NOT NULL,
+                    actor TEXT NOT NULL DEFAULT 'anonymous',
+                    note TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_reviews_issue ON issue_reviews(issue_number, id);
+
+                CREATE TABLE IF NOT EXISTS issue_verifications (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    issue_number INTEGER NOT NULL REFERENCES issues(number) ON DELETE CASCADE,
+                    command TEXT NOT NULL,
+                    exit_code INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    passed_count INTEGER,
+                    failed_count INTEGER,
+                    skipped_count INTEGER,
+                    duration_ms INTEGER,
+                    commit_sha TEXT,
+                    excerpt TEXT NOT NULL DEFAULT '',
+                    actor TEXT NOT NULL DEFAULT 'anonymous',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_verifications_issue ON issue_verifications(issue_number, id);
+
+                CREATE TABLE IF NOT EXISTS issue_templates (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    description TEXT NOT NULL DEFAULT '',
+                    issue_type TEXT NOT NULL DEFAULT 'task',
+                    priority TEXT NOT NULL DEFAULT 'medium',
+                    labels_json TEXT NOT NULL DEFAULT '[]',
+                    summary_prefix TEXT NOT NULL DEFAULT '',
+                    body_template TEXT NOT NULL DEFAULT '',
+                    checklist_json TEXT NOT NULL DEFAULT '[]',
+                    file_scopes_json TEXT NOT NULL DEFAULT '[]',
+                    created_by TEXT NOT NULL DEFAULT 'anonymous',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
         )
         issue_cols = {
@@ -965,7 +1099,26 @@ class IssueStore:
             cur.execute("ALTER TABLE issues ADD COLUMN claimed_by TEXT;")
         if "claimed_at" not in issue_cols:
             cur.execute("ALTER TABLE issues ADD COLUMN claimed_at TEXT;")
+        for col_name, col_def in (
+            ("claim_expires_at", "TEXT"),
+            ("claim_heartbeat_at", "TEXT"),
+            ("file_scopes_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("review_state", "TEXT"),
+            ("review_requested_by", "TEXT"),
+            ("review_requested_at", "TEXT"),
+            ("reviewed_by", "TEXT"),
+            ("reviewed_at", "TEXT"),
+            ("review_note", "TEXT"),
+            ("remote_provider", "TEXT"),
+            ("remote_repo", "TEXT"),
+            ("remote_issue_number", "INTEGER"),
+            ("remote_url", "TEXT"),
+            ("remote_synced_at", "TEXT"),
+        ):
+            if col_name not in issue_cols:
+                cur.execute(f"ALTER TABLE issues ADD COLUMN {col_name} {col_def};")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_issues_parent ON issues(parent_number);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_issues_remote ON issues(remote_provider, remote_repo, remote_issue_number);")
 
         comment_cols = {
             r["name"] for r in cur.execute("PRAGMA table_info(comments);").fetchall()
@@ -973,6 +1126,8 @@ class IssueStore:
         for col_name in ("commit_sha", "git_branch", "release_tag", "release_status", "commit_url", "release_url"):
             if col_name not in comment_cols:
                 cur.execute(f"ALTER TABLE comments ADD COLUMN {col_name} TEXT;")
+        if "tags_json" not in comment_cols:
+            cur.execute("ALTER TABLE comments ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]';")
 
         fts_cols = {
             r["name"] for r in cur.execute("PRAGMA table_info(issues_fts);").fetchall()
@@ -1154,7 +1309,7 @@ class IssueStore:
             curr = int(row["parent_number"])
 
     def _is_issue_ready_cur(self, cur: sqlite3.Cursor, row: sqlite3.Row) -> bool:
-        if bool(row["archived"]) or row["status"] != "open":
+        if bool(row["archived"]) or row["status"] != "open" or row["issue_type"] == SINGLETON_REPO_TYPE:
             return False
         num = int(row["number"])
         blocker = cur.execute(
@@ -1466,6 +1621,39 @@ class IssueStore:
         parent_num = row["parent_number"] if "parent_number" in row_cols else None
         claimed_by = row["claimed_by"] if "claimed_by" in row_cols else None
         claimed_at = row["claimed_at"] if "claimed_at" in row_cols else None
+        claim_expires_at = row["claim_expires_at"] if "claim_expires_at" in row_cols else None
+        claim_heartbeat_at = row["claim_heartbeat_at"] if "claim_heartbeat_at" in row_cols else None
+        now_iso = utc_now_iso()
+        claim_is_stale = bool(
+            claimed_by
+            and claim_expires_at
+            and row["status"] == "in_progress"
+            and str(claim_expires_at) <= now_iso
+        )
+        file_scopes: list[str] = []
+        if "file_scopes_json" in row_cols:
+            try:
+                file_scopes = json.loads(row["file_scopes_json"] or "[]")
+            except json.JSONDecodeError:
+                file_scopes = []
+        review_state = row["review_state"] if "review_state" in row_cols else None
+        remote_provider = row["remote_provider"] if "remote_provider" in row_cols else None
+        remote_repo = row["remote_repo"] if "remote_repo" in row_cols else None
+        remote_num = row["remote_issue_number"] if "remote_issue_number" in row_cols else None
+        remote_url = row["remote_url"] if "remote_url" in row_cols else None
+        remote_synced_at = row["remote_synced_at"] if "remote_synced_at" in row_cols else None
+        remote_link = (
+            {
+                "provider": remote_provider,
+                "repo": remote_repo,
+                "number": int(remote_num) if remote_num is not None else None,
+                "remote_issue_number": int(remote_num) if remote_num is not None else None,
+                "url": remote_url,
+                "synced_at": remote_synced_at,
+            }
+            if remote_provider and remote_repo
+            else None
+        )
         return {
             "number": num,
             "display_id": f"#{num}",
@@ -1486,6 +1674,18 @@ class IssueStore:
             "parent_number": int(parent_num) if parent_num is not None else None,
             "claimed_by": claimed_by,
             "claimed_at": claimed_at,
+            "claim_expires_at": claim_expires_at,
+            "claim_heartbeat_at": claim_heartbeat_at,
+            "claim_is_stale": claim_is_stale,
+            "is_claim_stale": claim_is_stale,
+            "file_scopes": file_scopes,
+            "review_state": review_state,
+            "review_requested_by": row["review_requested_by"] if "review_requested_by" in row_cols else None,
+            "review_requested_at": row["review_requested_at"] if "review_requested_at" in row_cols else None,
+            "reviewed_by": row["reviewed_by"] if "reviewed_by" in row_cols else None,
+            "reviewed_at": row["reviewed_at"] if "reviewed_at" in row_cols else None,
+            "review_note": row["review_note"] if "review_note" in row_cols else None,
+            "remote_link": remote_link,
             "is_ready": self._is_issue_ready_cur(cur, row),
             "checklist_progress": self._get_checklist_progress_cur(cur, num),
             "comment_count": int(comment_count),
@@ -1560,6 +1760,13 @@ class IssueStore:
                 att_list = self._list_attachments_cur(cur, issue_num, comment_id=cid)
             else:
                 att_list = []
+        row_cols = set(row.keys())
+        raw_tags: list[str] = []
+        if "tags_json" in row_cols:
+            try:
+                raw_tags = json.loads(row["tags_json"] or "[]")
+            except json.JSONDecodeError:
+                raw_tags = []
         out: dict[str, Any] = {
             "id": cid,
             "display_id": format_comment_display_id(cid),
@@ -1570,6 +1777,7 @@ class IssueStore:
             "body_text": row["body_text"],
             "images": self._enrich_image_list(json.loads(row["images_json"] or "[]")),
             "attachments": att_list,
+            "tags": raw_tags,
             "is_edited": bool(row["is_edited"]),
             "commit_sha": row["commit_sha"],
             "git_branch": row["git_branch"],
@@ -1609,6 +1817,47 @@ class IssueStore:
             for r in rows
         ]
 
+    def _list_reviews_cur(self, cur: sqlite3.Cursor, number: int) -> list[dict[str, Any]]:
+        rows = cur.execute(
+            "SELECT * FROM issue_reviews WHERE issue_number = ? ORDER BY id ASC;",
+            (number,),
+        ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "issue_number": int(r["issue_number"]),
+                "action": r["action"],
+                "actor": r["actor"],
+                "note": r["note"],
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def _list_verifications_cur(self, cur: sqlite3.Cursor, number: int) -> list[dict[str, Any]]:
+        rows = cur.execute(
+            "SELECT * FROM issue_verifications WHERE issue_number = ? ORDER BY id ASC;",
+            (number,),
+        ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "issue_number": int(r["issue_number"]),
+                "command": r["command"],
+                "exit_code": int(r["exit_code"]),
+                "status": r["status"],
+                "passed_count": r["passed_count"],
+                "failed_count": r["failed_count"],
+                "skipped_count": r["skipped_count"],
+                "duration_ms": r["duration_ms"],
+                "commit_sha": r["commit_sha"],
+                "excerpt": r["excerpt"],
+                "actor": r["actor"],
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
     def _build_issue_detail(self, cur: sqlite3.Cursor, row: sqlite3.Row) -> dict[str, Any]:
         num = int(row["number"])
         detail = self._row_to_issue_summary(cur, row)
@@ -1621,6 +1870,14 @@ class IssueStore:
         detail["subissues"] = subissues
         detail["subissue_progress"] = subissue_progress
         detail["commits"] = self._list_commits_cur(cur, num)
+        detail["reviews"] = self._list_reviews_cur(cur, num)
+        verifications = self._list_verifications_cur(cur, num)
+        detail["verifications"] = verifications
+        detail["latest_verification"] = verifications[-1] if verifications else None
+        all_images: list[dict[str, Any]] = list(detail.get("description_images") or [])
+        for c in detail["comments"]:
+            all_images.extend(c.get("images") or [])
+        detail["before_after_pairs"] = detect_before_after_pairs(all_images)
         return detail
 
     # ------------------------------------------------------------------
@@ -1935,14 +2192,80 @@ class IssueStore:
     # ------------------------------------------------------------------
     # Issue CRUD & Lifecycle
     # ------------------------------------------------------------------
+    def _assert_not_protected_repo_cur(self, row: sqlite3.Row, action: str) -> None:
+        if row["issue_type"] == SINGLETON_REPO_TYPE:
+            raise ValidationError(
+                f"Issue #{int(row['number'])} is the ever-open singleton 'repo' ticket and cannot be {action}.",
+                code="repo_issue_protected",
+            )
+
+    def _assert_singleton_repo_available_cur(self, cur: sqlite3.Cursor, *, exclude_number: int | None = None) -> None:
+        if exclude_number is None:
+            existing = cur.execute(
+                "SELECT number, summary FROM issues WHERE issue_type = ? LIMIT 1;",
+                (SINGLETON_REPO_TYPE,),
+            ).fetchone()
+        else:
+            existing = cur.execute(
+                "SELECT number, summary FROM issues WHERE issue_type = ? AND number != ? LIMIT 1;",
+                (SINGLETON_REPO_TYPE, exclude_number),
+            ).fetchone()
+        if existing is not None:
+            raise ConflictError(
+                f"A singleton 'repo' ticket already exists (#{int(existing['number'])}: {existing['summary']}). "
+                f"Only one 'repo' issue is allowed per workspace; update or comment on #{int(existing['number'])} instead.",
+                code="duplicate_repo_issue",
+            )
+
+    def _enforce_close_gates_cur(
+        self,
+        cur: sqlite3.Cursor,
+        row: sqlite3.Row,
+        *,
+        require_checklist_complete: bool = False,
+        require_green_verify: bool = False,
+        require_approved: bool = False,
+    ) -> None:
+        num = int(row["number"])
+        if require_checklist_complete:
+            prog = self._get_checklist_progress_cur(cur, num)
+            if prog["total"] > 0 and prog["done"] < prog["total"]:
+                raise ValidationError(
+                    f"Close gate blocked on #{num}: checklist incomplete ({prog['done']}/{prog['total']} done).",
+                    code="close_gate_checklist_incomplete",
+                )
+        if require_green_verify:
+            latest_v = cur.execute(
+                "SELECT id, command, exit_code, status FROM issue_verifications WHERE issue_number = ? ORDER BY id DESC LIMIT 1;",
+                (num,),
+            ).fetchone()
+            if latest_v is None:
+                raise ValidationError(
+                    f"Close gate blocked on #{num}: no verification record found (record a passing check via `verify record` or `verify run`).",
+                    code="close_gate_verification_missing",
+                )
+            if int(latest_v["exit_code"]) != 0 or latest_v["status"] != "passed":
+                raise ValidationError(
+                    f"Close gate blocked on #{num}: latest verification #{int(latest_v['id'])} did not pass "
+                    f"(exit_code={int(latest_v['exit_code'])}, status={latest_v['status']}).",
+                    code="close_gate_verification_failed",
+                )
+        if require_approved:
+            rstate = row["review_state"] if "review_state" in set(row.keys()) else None
+            if rstate != "approved":
+                raise ValidationError(
+                    f"Close gate blocked on #{num}: review state is '{rstate or 'none'}' (expected 'approved').",
+                    code="close_gate_review_not_approved",
+                )
+
     def create_issue(
         self,
         summary: str,
-        description: str,
+        description: str | None = None,
         *,
         status: str = "open",
-        priority: str = "medium",
-        issue_type: str = "task",
+        priority: str | None = None,
+        issue_type: str | None = None,
         labels: Sequence[str] | None = None,
         assignee: str | None = None,
         reporter: str | None = None,
@@ -1951,16 +2274,53 @@ class IssueStore:
         relationships: Sequence[dict[str, Any]] | None = None,
         parent_number: int | str | None = None,
         checklist: Sequence[str] | None = None,
+        file_scopes: Sequence[str] | str | None = None,
+        template: str | None = None,
         actor: str | None = None,
     ) -> dict[str, Any]:
-        clean_summary = validate_summary(summary)
+        tpl_data: dict[str, Any] | None = None
+        if template is not None and str(template).strip():
+            tpl_data = self.get_template(str(template))
+
+        eff_summary = summary
+        if tpl_data and tpl_data.get("summary_prefix") and isinstance(summary, str):
+            pref = str(tpl_data["summary_prefix"])
+            if pref and not summary.strip().startswith(pref.strip()):
+                eff_summary = f"{pref}{summary.strip()}"
+        clean_summary = validate_summary(eff_summary)
+
+        eff_desc = description
+        if (eff_desc is None or not str(eff_desc).strip()) and tpl_data and tpl_data.get("body_template"):
+            eff_desc = str(tpl_data["body_template"])
         desc_html, desc_text, desc_images = validate_mandatory_rich_text(
-            description, field_label="Description"
+            eff_desc or "", field_label="Description"
         )
         clean_status = validate_enum(DEFAULT_STATUS if status is None else status, VALID_STATUSES, "status")
-        clean_priority = validate_enum(DEFAULT_PRIORITY if priority is None else priority, VALID_PRIORITIES, "priority")
-        clean_type = validate_enum(DEFAULT_ISSUE_TYPE if issue_type is None else issue_type, VALID_ISSUE_TYPES, "issue_type")
-        clean_labels = normalize_label_list(labels)
+        eff_priority = priority if priority is not None else (tpl_data["priority"] if tpl_data else DEFAULT_PRIORITY)
+        clean_priority = validate_enum(eff_priority, VALID_PRIORITIES, "priority")
+        eff_type = issue_type if issue_type is not None else (tpl_data["issue_type"] if tpl_data else DEFAULT_ISSUE_TYPE)
+        clean_type = validate_enum(eff_type, VALID_ISSUE_TYPES, "issue_type")
+
+        if clean_type == SINGLETON_REPO_TYPE and clean_status not in ("open", "in_progress"):
+            raise ValidationError(
+                f"Singleton 'repo' issue must start in 'open' or 'in_progress' status (got '{clean_status}').",
+                code="repo_issue_protected",
+            )
+
+        merged_labels: list[str] = []
+        if tpl_data and tpl_data.get("labels"):
+            merged_labels.extend(tpl_data["labels"])
+        if labels:
+            merged_labels.extend(normalize_label_list(labels))
+        clean_labels = normalize_label_list(merged_labels)
+
+        merged_scopes: list[str] = []
+        if tpl_data and tpl_data.get("file_scopes"):
+            merged_scopes.extend(tpl_data["file_scopes"])
+        if file_scopes:
+            merged_scopes.extend(normalize_file_scopes(file_scopes))
+        clean_scopes = normalize_file_scopes(merged_scopes)
+
         clean_assignee = validate_optional_text(assignee)
         clean_reporter = validate_optional_text(reporter) or validate_optional_text(actor)
         clean_milestone = validate_optional_text(milestone)
@@ -1969,11 +2329,16 @@ class IssueStore:
         actor_clean = _clean_actor(actor, default=clean_reporter or "anonymous")
 
         clean_checklist: list[str] = []
+        if tpl_data and tpl_data.get("checklist"):
+            for item_title in tpl_data["checklist"]:
+                clean_checklist.append(validate_checklist_text(item_title))
         if checklist is not None:
             if not isinstance(checklist, (list, tuple)):
                 raise ValidationError("'checklist' must be a list of strings.")
             for item_title in checklist:
-                clean_checklist.append(validate_checklist_text(item_title))
+                t_clean = validate_checklist_text(item_title)
+                if t_clean not in clean_checklist:
+                    clean_checklist.append(t_clean)
 
         parsed_rels: list[tuple[str, int]] = []
         if relationships is not None:
@@ -2002,6 +2367,8 @@ class IssueStore:
         with self._lock:
             cur = self._begin_immediate()
             try:
+                if clean_type == SINGLETON_REPO_TYPE:
+                    self._assert_singleton_repo_available_cur(cur)
                 if clean_parent is not None:
                     self._ensure_issue_exists(cur, clean_parent)
                 for _, target_num in parsed_rels:
@@ -2019,9 +2386,9 @@ class IssueStore:
                     INSERT INTO issues (
                         number, summary, description, description_text, description_images_json,
                         status, priority, issue_type, assignee, reporter, milestone, due_date,
-                        archived, cloned_from, parent_number, claimed_by, claimed_at,
+                        archived, cloned_from, parent_number, claimed_by, claimed_at, file_scopes_json,
                         created_at, updated_at, closed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, NULL, NULL, ?, ?, ?);
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, NULL, NULL, ?, ?, ?, ?);
                     """,
                     (
                         next_num,
@@ -2037,6 +2404,7 @@ class IssueStore:
                         clean_milestone,
                         clean_due_date,
                         clean_parent,
+                        json.dumps(clean_scopes),
                         now,
                         now,
                         closed_at,
@@ -2126,21 +2494,31 @@ class IssueStore:
             return self._build_issue_detail(cur, row)
 
     def get_issue_context(self, number: int | str) -> dict[str, Any]:
-        """Return full issue payload alongside extracted [SYNC-POINT] handoff metadata."""
+        """Return full issue payload alongside extracted [SYNC-POINT] and tagged decision/caveat/blocker metadata."""
         issue = self.get_issue(number)
         comments = issue["comments"]
         sync_points = [
-            c for c in comments if SYNC_POINT_MARKER.lower() in (c.get("body_text") or "").lower()
+            c for c in comments
+            if SYNC_POINT_MARKER.lower() in (c.get("body_text") or "").lower()
+            or "sync-point" in (c.get("tags") or [])
         ]
+        key_decisions = [c for c in comments if "decision" in (c.get("tags") or [])]
+        active_caveats = [c for c in comments if "caveat" in (c.get("tags") or [])]
+        active_blockers = [c for c in comments if "blocker" in (c.get("tags") or [])]
         return {
             "issue": issue,
             "sync_points": sync_points,
             "latest_sync_point": sync_points[-1] if sync_points else None,
             "latest_comment": comments[-1] if comments else None,
+            "key_decisions": key_decisions,
+            "active_caveats": active_caveats,
+            "active_blockers": active_blockers,
             "sync_point_count": len(sync_points),
             "comment_count": issue["comment_count"],
             "attachment_count": issue["attachment_count"],
             "relationship_count": len(issue["relationships"]),
+            "verification_count": len(issue.get("verifications") or []),
+            "latest_verification": issue.get("latest_verification"),
         }
 
     def get_resume_briefing(
@@ -2265,6 +2643,42 @@ class IssueStore:
         )
         total = len(candidates)
         limited = candidates[:limit]
+        repo_issue = self.get_repo_issue()
+        stale_claims = self.list_stale_claims()
+        pending_reviews = self.list_reviews(state="pending")
+        key_decisions: list[dict[str, Any]] = []
+        active_caveats: list[dict[str, Any]] = []
+        active_blockers: list[dict[str, Any]] = []
+        with self._lock:
+            cur2 = self._conn.cursor()
+            tag_rows = cur2.execute(
+                """
+                SELECT c.*, i.summary AS issue_summary, i.status AS issue_status
+                FROM comments c
+                JOIN issues i ON i.number = c.issue_number
+                WHERE i.archived = 0 AND c.tags_json != '[]'
+                ORDER BY c.id DESC LIMIT 50;
+                """
+            ).fetchall()
+            for tr in tag_rows:
+                tags_v = json.loads(tr["tags_json"] or "[]")
+                entry = {
+                    "id": int(tr["id"]),
+                    "display_id": format_comment_display_id(int(tr["id"])),
+                    "issue_number": int(tr["issue_number"]),
+                    "issue_summary": tr["issue_summary"],
+                    "issue_status": tr["issue_status"],
+                    "author": tr["author"],
+                    "tags": tags_v,
+                    "body_text": tr["body_text"],
+                    "created_at": tr["created_at"],
+                }
+                if "decision" in tags_v and len(key_decisions) < 10:
+                    key_decisions.append(entry)
+                if "caveat" in tags_v and len(active_caveats) < 10:
+                    active_caveats.append(entry)
+                if "blocker" in tags_v and len(active_blockers) < 10:
+                    active_blockers.append(entry)
         return {
             "ok": True,
             "generated_at": utc_now_iso(),
@@ -2273,6 +2687,14 @@ class IssueStore:
             "with_sync_point": with_sync_point,
             "active_without_sync_point": active_without_sync_point,
             "counts_by_status": counts_by_status,
+            "repo_issue": repo_issue,
+            "stale_claims": stale_claims,
+            "stale_claim_count": len(stale_claims),
+            "pending_reviews": pending_reviews,
+            "pending_review_count": len(pending_reviews),
+            "key_decisions": key_decisions,
+            "active_caveats": active_caveats,
+            "active_blockers": active_blockers,
             "items": limited,
         }
 
@@ -2332,7 +2754,7 @@ class IssueStore:
 
         if ready_only:
             where_clauses.append(
-                "i.archived = 0 AND i.status = 'open' AND NOT EXISTS ("
+                f"i.archived = 0 AND i.status = 'open' AND i.issue_type != '{SINGLETON_REPO_TYPE}' AND NOT EXISTS ("
                 "SELECT 1 FROM issue_relationships r "
                 "JOIN issues b ON b.number = (CASE WHEN r.relation_type = 'blocked_by' THEN r.target_number ELSE r.source_number END) "
                 "WHERE ((r.source_number = i.number AND r.relation_type = 'blocked_by') "
@@ -2517,6 +2939,10 @@ class IssueStore:
         set_labels: Sequence[str] | None = None,
         add_labels: Sequence[str] | None = None,
         remove_labels: Sequence[str] | None = None,
+        file_scopes: Any = ...,
+        require_checklist_complete: bool = False,
+        require_green_verify: bool = False,
+        require_approved: bool = False,
         actor: str | None = None,
     ) -> dict[str, Any]:
         num = parse_issue_number(number)
@@ -2559,6 +2985,24 @@ class IssueStore:
 
                 if status is not None:
                     new_status = validate_enum(status, VALID_STATUSES, "status")
+                    eff_type_for_status = (
+                        validate_enum(issue_type, VALID_ISSUE_TYPES, "issue_type")
+                        if issue_type is not None
+                        else existing["issue_type"]
+                    )
+                    if eff_type_for_status == SINGLETON_REPO_TYPE and new_status not in ("open", "in_progress"):
+                        raise ValidationError(
+                            f"Issue #{num} is the ever-open singleton 'repo' ticket and cannot transition to '{new_status}'.",
+                            code="repo_issue_protected",
+                        )
+                    if new_status == "closed":
+                        self._enforce_close_gates_cur(
+                            cur,
+                            existing,
+                            require_checklist_complete=bool(require_checklist_complete),
+                            require_green_verify=bool(require_green_verify),
+                            require_approved=bool(require_approved),
+                        )
                     if new_status != existing["status"]:
                         changes.append({"field": "status", "old": existing["status"], "new": new_status})
                         updates["status"] = new_status
@@ -2583,9 +3027,29 @@ class IssueStore:
 
                 if issue_type is not None:
                     new_type = validate_enum(issue_type, VALID_ISSUE_TYPES, "issue_type")
+                    if new_type == SINGLETON_REPO_TYPE and existing["issue_type"] != SINGLETON_REPO_TYPE:
+                        self._assert_singleton_repo_available_cur(cur, exclude_number=num)
+                        eff_st = updates.get("status", existing["status"])
+                        if eff_st not in ("open", "in_progress"):
+                            raise ValidationError(
+                                f"Cannot convert #{num} to singleton 'repo' while status is '{eff_st}' (must be open/in_progress).",
+                                code="repo_issue_protected",
+                            )
+                        if bool(existing["archived"]):
+                            raise ValidationError(
+                                f"Cannot convert archived issue #{num} to singleton 'repo'.",
+                                code="repo_issue_protected",
+                            )
                     if new_type != existing["issue_type"]:
                         changes.append({"field": "issue_type", "old": existing["issue_type"], "new": new_type})
                         updates["issue_type"] = new_type
+
+                if file_scopes not in (..., _UNSET):
+                    new_scopes = normalize_file_scopes(file_scopes)
+                    old_scopes = json.loads(existing["file_scopes_json"] or "[]") if "file_scopes_json" in set(existing.keys()) else []
+                    if new_scopes != old_scopes:
+                        changes.append({"field": "file_scopes", "old": old_scopes, "new": new_scopes})
+                        updates["file_scopes_json"] = json.dumps(new_scopes)
 
                 if assignee is not ...:
                     new_assignee = validate_optional_text(assignee)
@@ -2682,13 +3146,29 @@ class IssueStore:
         self._unlink_paths(paths_to_unlink)
         return result
 
-    def close_issue(self, number: int | str, *, actor: str | None = None) -> dict[str, Any]:
+    def close_issue(
+        self,
+        number: int | str,
+        *,
+        require_checklist_complete: bool = False,
+        require_green_verify: bool = False,
+        require_approved: bool = False,
+        actor: str | None = None,
+    ) -> dict[str, Any]:
         num = parse_issue_number(number)
         actor_clean = _clean_actor(actor)
         with self._lock:
             cur = self._begin_immediate()
             try:
                 existing = self._ensure_issue_exists(cur, num)
+                self._assert_not_protected_repo_cur(existing, "closed")
+                self._enforce_close_gates_cur(
+                    cur,
+                    existing,
+                    require_checklist_complete=bool(require_checklist_complete),
+                    require_green_verify=bool(require_green_verify),
+                    require_approved=bool(require_approved),
+                )
                 now = utc_now_iso()
                 prev_status = existing["status"]
                 if prev_status != "closed" or existing["closed_at"] is None:
@@ -2874,6 +3354,7 @@ class IssueStore:
             cur = self._begin_immediate()
             try:
                 existing = self._ensure_issue_exists(cur, num)
+                self._assert_not_protected_repo_cur(existing, "archived")
                 now = utc_now_iso()
                 if not existing["archived"]:
                     cur.execute(
@@ -2950,7 +3431,8 @@ class IssueStore:
         with self._lock:
             cur = self._begin_immediate()
             try:
-                self._ensure_issue_exists(cur, num)
+                existing = self._ensure_issue_exists(cur, num)
+                self._assert_not_protected_repo_cur(existing, "deleted")
                 candidate_assets = self._collect_issue_asset_ids(cur, num)
                 cur.execute("UPDATE issues SET parent_number = NULL WHERE parent_number = ?;", (num,))
                 cur.execute("DELETE FROM issues_fts WHERE issue_number = ?;", (num,))
@@ -3399,6 +3881,12 @@ class IssueStore:
                 now = utc_now_iso()
                 for num in nums:
                     existing = self._ensure_issue_exists(cur, num)
+                    self._assert_not_protected_repo_cur(existing, "bulk-updated")
+                    if clean_type == SINGLETON_REPO_TYPE:
+                        if len(nums) > 1:
+                            raise ConflictError("Cannot bulk-assign multiple issues to singleton 'repo' type.", code="duplicate_repo_issue")
+                        if existing["issue_type"] != SINGLETON_REPO_TYPE:
+                            self._assert_singleton_repo_available_cur(cur, exclude_number=num)
                     changes: list[dict[str, Any]] = []
                     updates: dict[str, Any] = {}
 
@@ -3497,7 +3985,8 @@ class IssueStore:
             try:
                 candidate_assets: set[str] = set()
                 for num in nums:
-                    self._ensure_issue_exists(cur, num)
+                    existing_del = self._ensure_issue_exists(cur, num)
+                    self._assert_not_protected_repo_cur(existing_del, "bulk-deleted")
                     candidate_assets |= self._collect_issue_asset_ids(cur, num)
                 ph = ", ".join("?" for _ in nums)
                 cur.execute(f"UPDATE issues SET parent_number = NULL WHERE parent_number IN ({ph});", nums)
@@ -3523,12 +4012,28 @@ class IssueStore:
     # ------------------------------------------------------------------
     # Rich-Text Comments
     # ------------------------------------------------------------------
+    def _merge_auto_comment_tags(
+        self,
+        explicit_tags: Any,
+        *,
+        body_text: str,
+        release_status: str | None = None,
+        as_sync_point: bool = False,
+    ) -> list[str]:
+        tags = normalize_comment_tags(None if explicit_tags in (_UNSET, ...) else explicit_tags)
+        if (as_sync_point or SYNC_POINT_MARKER.lower() in (body_text or "").lower()) and "sync-point" not in tags:
+            tags.append("sync-point")
+        if release_status == "released" and "release" not in tags:
+            tags.append("release")
+        return tags
+
     def add_comment(
         self,
         issue_number: int | str,
         body: str,
         *,
         author: str | None = None,
+        tags: Sequence[str] | str | None = None,
         commit_sha: str | None = None,
         git_branch: str | None = None,
         release_tag: str | None = None,
@@ -3547,6 +4052,11 @@ class IssueStore:
             commit_url=commit_url,
             release_url=release_url,
         )
+        clean_tags = self._merge_auto_comment_tags(
+            tags,
+            body_text=body_text,
+            release_status=trace["release_status"],
+        )
         now = utc_now_iso()
         with self._lock:
             cur = self._begin_immediate()
@@ -3555,11 +4065,11 @@ class IssueStore:
                 cur.execute(
                     """
                     INSERT INTO comments (
-                        issue_number, author, body, body_text, images_json, is_edited,
+                        issue_number, author, body, body_text, images_json, tags_json, is_edited,
                         commit_sha, git_branch, release_tag, release_status, commit_url, release_url,
                         created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?);
+                    VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         num,
@@ -3567,6 +4077,7 @@ class IssueStore:
                         body_html,
                         body_text,
                         json.dumps(images),
+                        json.dumps(clean_tags),
                         trace["commit_sha"],
                         trace["git_branch"],
                         trace["release_tag"],
@@ -3621,6 +4132,7 @@ class IssueStore:
         per_page: int | str = 10,
         author: str | None = None,
         search: str | None = None,
+        tags: Sequence[str] | str | None = None,
         sort_order: str | None = None,
         include_archived: bool = False,
     ) -> dict[str, Any]:
@@ -3634,6 +4146,7 @@ class IssueStore:
         order_clean = validate_sort_order(sort_order if sort_order is not None else default_order)
         author_clean = validate_optional_text(author)
         search_clean = validate_optional_text(search)
+        filter_tags = normalize_comment_tags(tags) if tags is not None else []
 
         with self._lock:
             cur = self._conn.cursor()
@@ -3651,6 +4164,11 @@ class IssueStore:
             if author_clean is not None:
                 where.append("LOWER(c.author) = LOWER(?)")
                 params.append(author_clean)
+
+            if filter_tags:
+                tag_conds = ["instr(c.tags_json, ?) > 0" for _ in filter_tags]
+                where.append("(" + " OR ".join(tag_conds) + ")")
+                params.extend(f'"{t}"' for t in filter_tags)
 
             if search_clean is not None:
                 like_pat = f"%{search_clean.lower()}%"
@@ -3814,6 +4332,7 @@ class IssueStore:
         now: str,
         mark_edited: bool = True,
         trace_updates: dict[str, Any] | None = None,
+        tags_update: Any = _UNSET,
     ) -> tuple[dict[str, Any], set[str]]:
         """Update comment row, issue timestamp, activity log, FTS index, and collect candidate orphan assets."""
         candidate_assets: set[str] = set()
@@ -3831,10 +4350,16 @@ class IssueStore:
                 if v is not _UNSET:
                     merged_trace[k] = v
         validated_trace = _validate_comment_traceability(**merged_trace)
+        existing_tags = json.loads(existing["tags_json"] or "[]") if "tags_json" in set(existing.keys()) else []
+        merged_tags = self._merge_auto_comment_tags(
+            existing_tags if tags_update in (_UNSET, ...) else tags_update,
+            body_text=body_text,
+            release_status=validated_trace["release_status"],
+        )
         cur.execute(
             """
             UPDATE comments
-            SET body = ?, body_text = ?, images_json = ?, is_edited = ?,
+            SET body = ?, body_text = ?, images_json = ?, tags_json = ?, is_edited = ?,
                 commit_sha = ?, git_branch = ?, release_tag = ?, release_status = ?, commit_url = ?, release_url = ?,
                 updated_at = ?
             WHERE id = ? AND issue_number = ?;
@@ -3843,6 +4368,7 @@ class IssueStore:
                 body_html,
                 body_text,
                 json.dumps(images),
+                json.dumps(merged_tags),
                 edited_flag,
                 validated_trace["commit_sha"],
                 validated_trace["git_branch"],
@@ -3886,6 +4412,7 @@ class IssueStore:
         *,
         actor: str | None = None,
         mark_edited: bool = True,
+        tags: Any = _UNSET,
         commit_sha: Any = _UNSET,
         git_branch: Any = _UNSET,
         release_tag: Any = _UNSET,
@@ -3903,9 +4430,9 @@ class IssueStore:
             "commit_url": commit_url,
             "release_url": release_url,
         }
-        has_trace_update = any(v is not _UNSET for v in trace_updates.values())
+        has_trace_update = any(v is not _UNSET for v in trace_updates.values()) or tags not in (_UNSET, ...)
         if body is None and not has_trace_update:
-            raise ValidationError("Comment body or traceability update is required.")
+            raise ValidationError("Comment body, tags, or traceability update is required.")
         precomputed = validate_mandatory_rich_text(body, field_label="Comment") if body is not None else None
         actor_clean = _clean_actor(actor)
         now = utc_now_iso()
@@ -3938,6 +4465,7 @@ class IssueStore:
                     now=now,
                     mark_edited=mark_edited,
                     trace_updates=trace_updates,
+                    tags_update=tags,
                 )
                 if candidate_assets:
                     paths_to_unlink = self._cleanup_candidate_assets(cur, candidate_assets)
@@ -3957,6 +4485,7 @@ class IssueStore:
         actor: str | None = None,
         mark_edited: bool = True,
         as_sync_point: bool = False,
+        tags: Any = _UNSET,
         commit_sha: Any = _UNSET,
         git_branch: Any = _UNSET,
         release_tag: Any = _UNSET,
@@ -4010,6 +4539,7 @@ class IssueStore:
                     now=now,
                     mark_edited=mark_edited,
                     trace_updates=trace_updates,
+                    tags_update=tags,
                 )
                 if candidate_assets:
                     paths_to_unlink = self._cleanup_candidate_assets(cur, candidate_assets)
@@ -4028,6 +4558,7 @@ class IssueStore:
         comment_id: int | str | None = None,
         replace_latest: bool = False,
         author: str | None = None,
+        tags: Any = _UNSET,
         commit_sha: Any = _UNSET,
         git_branch: Any = _UNSET,
         release_tag: Any = _UNSET,
@@ -4086,7 +4617,17 @@ class IssueStore:
                         target_row["body"], allow_markdown=False
                     )
 
+                has_explicit_tags = tags not in (_UNSET, ..., None)
                 if target_row is not None:
+                    merged_sync_tags = (
+                        self._merge_auto_comment_tags(
+                            [*json.loads(target_row["tags_json"] or "[]"), *normalize_comment_tags(tags)],
+                            body_text=body_text,
+                            as_sync_point=True,
+                        )
+                        if has_explicit_tags
+                        else _UNSET
+                    )
                     result, candidate_assets = self._update_comment_in_tx(
                         cur,
                         num,
@@ -4099,6 +4640,7 @@ class IssueStore:
                         now=now,
                         mark_edited=True,
                         trace_updates=trace_updates,
+                        tags_update=merged_sync_tags,
                     )
                     if candidate_assets:
                         paths_to_unlink = self._cleanup_candidate_assets(cur, candidate_assets)
@@ -4111,14 +4653,20 @@ class IssueStore:
                         commit_url=None if commit_url is _UNSET else commit_url,
                         release_url=None if release_url is _UNSET else release_url,
                     )
+                    sync_tags = self._merge_auto_comment_tags(
+                        tags if has_explicit_tags else None,
+                        body_text=body_text,
+                        release_status=new_trace["release_status"],
+                        as_sync_point=True,
+                    )
                     cur.execute(
                         """
                         INSERT INTO comments (
-                            issue_number, author, body, body_text, images_json, is_edited,
+                            issue_number, author, body, body_text, images_json, tags_json, is_edited,
                             commit_sha, git_branch, release_tag, release_status, commit_url, release_url,
                             created_at, updated_at
                         )
-                        VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?);
+                        VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?);
                         """,
                         (
                             num,
@@ -4126,6 +4674,7 @@ class IssueStore:
                             body_html,
                             body_text,
                             json.dumps(images),
+                            json.dumps(sync_tags),
                             new_trace["commit_sha"],
                             new_trace["git_branch"],
                             new_trace["release_tag"],
@@ -4288,6 +4837,9 @@ class IssueStore:
             "priorities": list(VALID_PRIORITIES),
             "issue_types": list(VALID_ISSUE_TYPES),
             "relationship_types": list(VALID_RELATIONSHIP_TYPES),
+            "comment_tags": list(VALID_COMMENT_TAGS),
+            "review_states": list(VALID_REVIEW_STATES),
+            "remote_providers": list(VALID_REMOTE_PROVIDERS),
             "labels": labels,
             "milestones": milestones,
             "assignees": assignees,
@@ -4320,6 +4872,7 @@ class IssueStore:
         where_clauses: list[str] = [
             "i.archived = 0",
             "i.status = 'open'",
+            f"i.issue_type != '{SINGLETON_REPO_TYPE}'",
             (
                 "NOT EXISTS ("
                 "SELECT 1 FROM issue_relationships r "
@@ -4370,6 +4923,38 @@ class IssueStore:
         i.number ASC
     """
 
+    def _active_scope_conflicts_cur(
+        self,
+        cur: sqlite3.Cursor,
+        candidate_scopes: Sequence[str],
+        *,
+        exclude_number: int | None = None,
+    ) -> list[dict[str, Any]]:
+        if not candidate_scopes:
+            return []
+        active_rows = cur.execute(
+            "SELECT number, summary, status, claimed_by, assignee, file_scopes_json "
+            "FROM issues WHERE archived = 0 AND status = 'in_progress' AND file_scopes_json != '[]';"
+        ).fetchall()
+        conflicts: list[dict[str, Any]] = []
+        for r in active_rows:
+            r_num = int(r["number"])
+            if exclude_number is not None and r_num == exclude_number:
+                continue
+            other_scopes = json.loads(r["file_scopes_json"] or "[]")
+            overlaps = file_scopes_overlap(list(candidate_scopes), other_scopes)
+            if overlaps:
+                conflicts.append(
+                    {
+                        "issue_number": r_num,
+                        "display_id": f"#{r_num}",
+                        "summary": r["summary"],
+                        "claimed_by": r["claimed_by"] or r["assignee"],
+                        "overlaps": overlaps,
+                    }
+                )
+        return conflicts
+
     def list_ready_issues(
         self,
         *,
@@ -4382,6 +4967,7 @@ class IssueStore:
         reporter: str | None = None,
         milestone: str | None = None,
         search: str | None = None,
+        avoid_scope_conflicts: bool = False,
     ) -> dict[str, Any]:
         if isinstance(page, bool) or not isinstance(page, int) or page < 1:
             raise ValidationError("page must be an integer >= 1.")
@@ -4399,20 +4985,44 @@ class IssueStore:
         )
         with self._lock:
             cur = self._conn.cursor()
-            total = int(
-                cur.execute(
-                    f"SELECT COUNT(*) AS cnt FROM issues i {where_sql};",
+            if avoid_scope_conflicts:
+                all_rows = cur.execute(
+                    f"SELECT i.* FROM issues i {where_sql} ORDER BY {self._READY_ORDER_SQL};",
                     params,
-                ).fetchone()["cnt"]
-            )
-            total_pages = max(1, (total + per_page - 1) // per_page)
-            page = min(page, total_pages)
-            offset = (page - 1) * per_page
-            rows = cur.execute(
-                f"SELECT i.* FROM issues i {where_sql} ORDER BY {self._READY_ORDER_SQL} LIMIT ? OFFSET ?;",
-                [*params, per_page, offset],
-            ).fetchall()
-            items = [self._row_to_issue_summary(cur, r) for r in rows]
+                ).fetchall()
+                filtered_items: list[dict[str, Any]] = []
+                for r in all_rows:
+                    item = self._row_to_issue_summary(cur, r)
+                    conflicts = self._active_scope_conflicts_cur(cur, item["file_scopes"], exclude_number=item["number"])
+                    item["scope_conflicts"] = conflicts
+                    if not conflicts:
+                        filtered_items.append(item)
+                total = len(filtered_items)
+                total_pages = max(1, (total + per_page - 1) // per_page)
+                page = min(page, total_pages)
+                offset = (page - 1) * per_page
+                items = filtered_items[offset : offset + per_page]
+            else:
+                total = int(
+                    cur.execute(
+                        f"SELECT COUNT(*) AS cnt FROM issues i {where_sql};",
+                        params,
+                    ).fetchone()["cnt"]
+                )
+                total_pages = max(1, (total + per_page - 1) // per_page)
+                page = min(page, total_pages)
+                offset = (page - 1) * per_page
+                rows = cur.execute(
+                    f"SELECT i.* FROM issues i {where_sql} ORDER BY {self._READY_ORDER_SQL} LIMIT ? OFFSET ?;",
+                    [*params, per_page, offset],
+                ).fetchall()
+                items = []
+                for r in rows:
+                    item = self._row_to_issue_summary(cur, r)
+                    item["scope_conflicts"] = self._active_scope_conflicts_cur(
+                        cur, item["file_scopes"], exclude_number=item["number"]
+                    )
+                    items.append(item)
 
         has_prev = page > 1
         has_next = page < total_pages
@@ -4438,8 +5048,11 @@ class IssueStore:
         *,
         actor_clean: str,
         force: bool,
+        ttl_seconds: int | None = None,
+        strict_scopes: bool = False,
     ) -> dict[str, Any]:
         num = int(existing["number"])
+        self._assert_not_protected_repo_cur(existing, "claimed")
         if bool(existing["archived"]):
             raise ConflictError(
                 f"Issue #{num} is archived and cannot be claimed.",
@@ -4455,14 +5068,27 @@ class IssueStore:
                 f"Issue #{num} has unresolved blocking dependencies. Resolve blockers or pass force=True.",
                 code="issue_blocked",
             )
+        cand_scopes = json.loads(existing["file_scopes_json"] or "[]") if "file_scopes_json" in set(existing.keys()) else []
+        scope_conflicts = self._active_scope_conflicts_cur(cur, cand_scopes, exclude_number=num)
+        if strict_scopes and not force and scope_conflicts:
+            conflict_ids = ", ".join(c["display_id"] for c in scope_conflicts)
+            raise ConflictError(
+                f"Issue #{num} file scopes overlap active in_progress issue(s): {conflict_ids}. Pass force=True to override.",
+                code="scope_conflict",
+            )
         now = utc_now_iso()
+        expires_at: str | None = None
+        if ttl_seconds is not None:
+            exp_dt = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=ttl_seconds)
+            expires_at = exp_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         cur.execute(
             """
             UPDATE issues
-            SET status = 'in_progress', assignee = ?, claimed_by = ?, claimed_at = ?, updated_at = ?, closed_at = NULL
+            SET status = 'in_progress', assignee = ?, claimed_by = ?, claimed_at = ?,
+                claim_expires_at = ?, claim_heartbeat_at = ?, updated_at = ?, closed_at = NULL
             WHERE number = ?;
             """,
-            (actor_clean, actor_clean, now, now, num),
+            (actor_clean, actor_clean, now, expires_at, now, now, num),
         )
         changes: list[dict[str, Any]] = [
             {"field": "status", "old": existing["status"], "new": "in_progress"},
@@ -4470,12 +5096,14 @@ class IssueStore:
         ]
         if existing["assignee"] != actor_clean:
             changes.append({"field": "assignee", "old": existing["assignee"], "new": actor_clean})
+        if expires_at is not None:
+            changes.append({"field": "claim_expires_at", "old": existing["claim_expires_at"], "new": expires_at})
         self._log_activity(
             cur,
             num,
             "issue_claimed",
             actor_clean,
-            f"Issue #{num} claimed by {actor_clean}",
+            f"Issue #{num} claimed by {actor_clean}" + (f" (lease ttl={ttl_seconds}s)" if ttl_seconds else ""),
             changes,
             created_at=now,
         )
@@ -4485,11 +5113,13 @@ class IssueStore:
             num,
             actor_clean,
             f"Issue #{num} claimed by {actor_clean}",
-            {"claimed_by": actor_clean, "claimed_at": now},
+            {"claimed_by": actor_clean, "claimed_at": now, "claim_expires_at": expires_at},
             created_at=now,
         )
         row = self._ensure_issue_exists(cur, num)
-        return self._build_issue_detail(cur, row)
+        detail = self._build_issue_detail(cur, row)
+        detail["scope_conflicts"] = scope_conflicts
+        return detail
 
     def claim_issue(
         self,
@@ -4497,14 +5127,24 @@ class IssueStore:
         *,
         actor: str | None = None,
         force: bool = False,
+        ttl: int | float | str | None = None,
+        strict_scopes: bool = False,
     ) -> dict[str, Any]:
         num = parse_issue_number(number)
         actor_clean = _clean_actor(actor)
+        ttl_sec = parse_duration_seconds(ttl, field_name="ttl")
         with self._lock:
             cur = self._begin_immediate()
             try:
                 existing = self._ensure_issue_exists(cur, num)
-                result = self._claim_issue_in_tx(cur, existing, actor_clean=actor_clean, force=bool(force))
+                result = self._claim_issue_in_tx(
+                    cur,
+                    existing,
+                    actor_clean=actor_clean,
+                    force=bool(force),
+                    ttl_seconds=ttl_sec,
+                    strict_scopes=bool(strict_scopes),
+                )
                 cur.execute("COMMIT;")
                 return result
             except Exception:
@@ -4519,8 +5159,11 @@ class IssueStore:
         priority: Sequence[str] | str | None = None,
         labels: Sequence[str] | str | None = None,
         milestone: str | None = None,
+        ttl: int | float | str | None = None,
+        avoid_scope_conflicts: bool = False,
     ) -> dict[str, Any]:
         actor_clean = _clean_actor(actor)
+        ttl_sec = parse_duration_seconds(ttl, field_name="ttl")
         where_sql, params = self._ready_where_and_params(
             issue_type=issue_type,
             priority=priority,
@@ -4530,16 +5173,31 @@ class IssueStore:
         with self._lock:
             cur = self._begin_immediate()
             try:
-                candidate = cur.execute(
-                    f"SELECT i.* FROM issues i {where_sql} ORDER BY {self._READY_ORDER_SQL} LIMIT 1;",
+                rows = cur.execute(
+                    f"SELECT i.* FROM issues i {where_sql} ORDER BY {self._READY_ORDER_SQL};",
                     params,
-                ).fetchone()
+                ).fetchall()
+                candidate: sqlite3.Row | None = None
+                for row in rows:
+                    if avoid_scope_conflicts:
+                        cand_scopes = json.loads(row["file_scopes_json"] or "[]")
+                        if self._active_scope_conflicts_cur(cur, cand_scopes, exclude_number=int(row["number"])):
+                            continue
+                    candidate = row
+                    break
                 if candidate is None:
                     raise NotFoundError(
                         "No ready unblocked issues available to claim.",
                         code="no_ready_issues",
                     )
-                result = self._claim_issue_in_tx(cur, candidate, actor_clean=actor_clean, force=False)
+                result = self._claim_issue_in_tx(
+                    cur,
+                    candidate,
+                    actor_clean=actor_clean,
+                    force=False,
+                    ttl_seconds=ttl_sec,
+                    strict_scopes=bool(avoid_scope_conflicts),
+                )
                 cur.execute("COMMIT;")
                 return result
             except Exception:
@@ -4852,6 +5510,9 @@ class IssueStore:
                 break
             page += 1
 
+        explicit_types = _normalize_multi_filter(issue_type, VALID_ISSUE_TYPES, "issue_type")
+        if SINGLETON_REPO_TYPE not in explicit_types:
+            all_items = [it for it in all_items if it.get("issue_type") != SINGLETON_REPO_TYPE]
         columns: dict[str, list[dict[str, Any]]] = {st: [] for st in VALID_STATUSES}
         for item in all_items:
             st = item["status"]
@@ -6377,3 +7038,807 @@ class IssueStore:
                 cur.execute("ROLLBACK;")
                 self._unlink_paths(written_asset_paths)
                 raise
+
+    # ------------------------------------------------------------------
+    # Ever-Open Singleton 'repo' Issue (Repo Captain's Log — #28)
+    # ------------------------------------------------------------------
+    def get_repo_issue(self) -> dict[str, Any] | None:
+        """Return the singleton ever-open 'repo' issue detail if present, else None."""
+        with self._lock:
+            cur = self._conn.cursor()
+            row = cur.execute(
+                "SELECT * FROM issues WHERE issue_type = ? ORDER BY number ASC LIMIT 1;",
+                (SINGLETON_REPO_TYPE,),
+            ).fetchone()
+            if row is None:
+                return None
+            return self._build_issue_detail(cur, row)
+
+    def ensure_repo_issue(
+        self,
+        *,
+        summary: str | None = None,
+        description: str | None = None,
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        """Return the singleton 'repo' issue, creating it idempotently if it does not yet exist."""
+        existing = self.get_repo_issue()
+        if existing is not None:
+            return {"created": False, "issue": existing}
+        eff_summary = (summary or "").strip() or "Repository Captain's Log (Ever-Open Repo Status & Releases)"
+        eff_desc = (description or "").strip() or (
+            "<p>Permanent ever-open repository status log. Agents record major releases (version, tag, release URL, "
+            "commit SHA), Bootstrap migration summaries, cross-cutting architectural decisions, and repo-wide caveats here.</p>"
+        )
+        created = self.create_issue(
+            eff_summary,
+            eff_desc,
+            status="open",
+            priority="medium",
+            issue_type=SINGLETON_REPO_TYPE,
+            labels=["repo"],
+            actor=actor,
+        )
+        return {"created": True, "issue": created}
+
+    # ------------------------------------------------------------------
+    # Timed Claim Leases, Heartbeats & Stale-Claim Recovery (#4)
+    # ------------------------------------------------------------------
+    def heartbeat_issue(
+        self,
+        number: int | str,
+        *,
+        actor: str | None = None,
+        ttl: int | float | str | None = "30m",
+    ) -> dict[str, Any]:
+        """Extend an active claim lease and update claim_heartbeat_at."""
+        num = parse_issue_number(number)
+        actor_clean = _clean_actor(actor)
+        ttl_sec = parse_duration_seconds(ttl, field_name="ttl")
+        now = utc_now_iso()
+        expires_at = (
+            (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=ttl_sec)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            if ttl_sec is not None
+            else None
+        )
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                existing = self._ensure_issue_exists(cur, num)
+                if existing["status"] != "in_progress":
+                    raise ConflictError(
+                        f"Issue #{num} is '{existing['status']}' (expected 'in_progress' to heartbeat).",
+                        code="not_in_progress",
+                    )
+                eff_claimed = existing["claimed_by"] or actor_clean
+                cur.execute(
+                    """
+                    UPDATE issues
+                    SET claimed_by = ?, claim_heartbeat_at = ?, claim_expires_at = ?, updated_at = ?
+                    WHERE number = ?;
+                    """,
+                    (eff_claimed, now, expires_at, now, num),
+                )
+                self._log_activity(
+                    cur,
+                    num,
+                    "issue_heartbeat",
+                    actor_clean,
+                    f"Claim lease renewed by {actor_clean}" + (f" (expires {expires_at})" if expires_at else ""),
+                    [{"field": "claim_expires_at", "old": existing["claim_expires_at"], "new": expires_at}],
+                    created_at=now,
+                )
+                self._record_workspace_event(
+                    cur,
+                    "issue_heartbeat",
+                    num,
+                    actor_clean,
+                    f"Issue #{num} lease heartbeat by {actor_clean}",
+                    {"claim_expires_at": expires_at},
+                    created_at=now,
+                )
+                row = self._ensure_issue_exists(cur, num)
+                detail = self._build_issue_detail(cur, row)
+                cur.execute("COMMIT;")
+                return detail
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+
+    def list_stale_claims(self) -> list[dict[str, Any]]:
+        """Return all in_progress issues whose timed claim lease has expired."""
+        now_iso = utc_now_iso()
+        with self._lock:
+            cur = self._conn.cursor()
+            rows = cur.execute(
+                """
+                SELECT * FROM issues
+                WHERE archived = 0 AND status = 'in_progress'
+                  AND claim_expires_at IS NOT NULL AND claim_expires_at <= ?
+                ORDER BY claim_expires_at ASC, number ASC;
+                """,
+                (now_iso,),
+            ).fetchall()
+            return [self._row_to_issue_summary(cur, r) for r in rows]
+
+    def reap_stale_claims(
+        self,
+        *,
+        reset_status: str = "open",
+        dry_run: bool = False,
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        """Release expired claim leases and optionally reset stale in_progress issues back to open."""
+        target_status = validate_enum(reset_status, ("open", "on_hold", "blocked"), "reset_status")
+        actor_clean = _clean_actor(actor, default="lease-reaper")
+        now = utc_now_iso()
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                rows = cur.execute(
+                    """
+                    SELECT * FROM issues
+                    WHERE archived = 0 AND status = 'in_progress'
+                      AND claim_expires_at IS NOT NULL AND claim_expires_at <= ?
+                    ORDER BY claim_expires_at ASC, number ASC;
+                    """,
+                    (now,),
+                ).fetchall()
+                reaped: list[dict[str, Any]] = []
+                for r in rows:
+                    num = int(r["number"])
+                    reaped.append(
+                        {
+                            "number": num,
+                            "display_id": f"#{num}",
+                            "summary": r["summary"],
+                            "previous_claimed_by": r["claimed_by"],
+                            "expired_at": r["claim_expires_at"],
+                            "new_status": target_status,
+                        }
+                    )
+                    if not dry_run:
+                        cur.execute(
+                            """
+                            UPDATE issues
+                            SET status = ?, claimed_by = NULL, claimed_at = NULL,
+                                claim_expires_at = NULL, claim_heartbeat_at = NULL, updated_at = ?
+                            WHERE number = ?;
+                            """,
+                            (target_status, now, num),
+                        )
+                        self._log_activity(
+                            cur,
+                            num,
+                            "stale_claims_reaped",
+                            actor_clean,
+                            f"Reaped expired claim lease (was {r['claimed_by'] or 'unknown'}); reset to {target_status}",
+                            [
+                                {"field": "status", "old": r["status"], "new": target_status},
+                                {"field": "claimed_by", "old": r["claimed_by"], "new": None},
+                            ],
+                            created_at=now,
+                        )
+                if not dry_run and reaped:
+                    self._record_workspace_event(
+                        cur,
+                        "stale_claims_reaped",
+                        None,
+                        actor_clean,
+                        f"Reaped {len(reaped)} stale claim(s)",
+                        {"issue_numbers": [x["number"] for x in reaped]},
+                        created_at=now,
+                    )
+                cur.execute("COMMIT;")
+                return {
+                    "ok": True,
+                    "dry_run": bool(dry_run),
+                    "stale_count": len(reaped),
+                    "reaped_count": 0 if dry_run else len(reaped),
+                    "reset_status": target_status,
+                    "items": reaped,
+                    "reaped": reaped,
+                }
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+
+    # ------------------------------------------------------------------
+    # Declared File / Path Ownership Scopes & Overlap Detection (#5)
+    # ------------------------------------------------------------------
+    def set_issue_scopes(
+        self,
+        number: int | str,
+        scopes: Sequence[str] | str | None,
+        *,
+        mode: str = "set",
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        """Set, add, or remove declared file ownership globs on an issue."""
+        num = parse_issue_number(number)
+        clean_mode = validate_enum(mode, ("set", "add", "remove"), "mode")
+        incoming = normalize_file_scopes(scopes)
+        actor_clean = _clean_actor(actor)
+        now = utc_now_iso()
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                existing = self._ensure_issue_exists(cur, num)
+                current = json.loads(existing["file_scopes_json"] or "[]")
+                if clean_mode == "set":
+                    updated_scopes = incoming
+                elif clean_mode == "add":
+                    updated_scopes = normalize_file_scopes([*current, *incoming])
+                else:
+                    rem = set(incoming)
+                    updated_scopes = [s for s in current if s not in rem]
+                cur.execute(
+                    "UPDATE issues SET file_scopes_json = ?, updated_at = ? WHERE number = ?;",
+                    (json.dumps(updated_scopes), now, num),
+                )
+                self._log_activity(
+                    cur,
+                    num,
+                    "scopes_updated",
+                    actor_clean,
+                    f"Updated file scopes ({clean_mode}): {', '.join(updated_scopes) or 'none'}",
+                    [{"field": "file_scopes", "old": current, "new": updated_scopes}],
+                    created_at=now,
+                )
+                self._record_workspace_event(
+                    cur,
+                    "scopes_updated",
+                    num,
+                    actor_clean,
+                    f"Updated file scopes on #{num}",
+                    {"file_scopes": updated_scopes},
+                    created_at=now,
+                )
+                row = self._ensure_issue_exists(cur, num)
+                detail = self._build_issue_detail(cur, row)
+                detail["scope_conflicts"] = self._active_scope_conflicts_cur(cur, updated_scopes, exclude_number=num)
+                cur.execute("COMMIT;")
+                return detail
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+
+    def check_scope_conflicts(
+        self,
+        issue_number: int | str | None = None,
+        *,
+        scopes: Sequence[str] | str | None = None,
+    ) -> dict[str, Any]:
+        """Check whether an issue or candidate glob list overlaps any active in_progress issue scopes."""
+        exclude_num: int | None = None
+        with self._lock:
+            cur = self._conn.cursor()
+            if issue_number is not None:
+                exclude_num = parse_issue_number(issue_number)
+                row = self._ensure_issue_exists(cur, exclude_num)
+                target_scopes = json.loads(row["file_scopes_json"] or "[]")
+            else:
+                target_scopes = normalize_file_scopes(scopes)
+            conflicts = self._active_scope_conflicts_cur(cur, target_scopes, exclude_number=exclude_num)
+        return {
+            "ok": True,
+            "issue_number": exclude_num,
+            "file_scopes": target_scopes,
+            "has_conflicts": bool(conflicts),
+            "conflict_count": len(conflicts),
+            "conflicts": conflicts,
+        }
+
+    # ------------------------------------------------------------------
+    # Lightweight Human Approval / Review Gates (#6)
+    # ------------------------------------------------------------------
+    def _record_review_action(
+        self,
+        number: int | str,
+        *,
+        action: str,
+        actor: str | None = None,
+        note: str = "",
+        keep_status: bool = False,
+        move_to_in_progress: bool = False,
+    ) -> dict[str, Any]:
+        num = parse_issue_number(number)
+        actor_clean = _clean_actor(actor)
+        clean_note = validate_optional_text(note) or ""
+        now = utc_now_iso()
+        state_map = {"request": "pending", "approve": "approved", "changes_requested": "changes_requested"}
+        event_map = {
+            "request": "review_requested",
+            "approve": "review_approved",
+            "changes_requested": "review_changes_requested",
+        }
+        new_review_state = state_map[action]
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                existing = self._ensure_issue_exists(cur, num)
+                self._assert_not_protected_repo_cur(existing, "placed into review gate")
+                cur.execute(
+                    "INSERT INTO issue_reviews (issue_number, action, actor, note, created_at) VALUES (?, ?, ?, ?, ?);",
+                    (num, action, actor_clean, clean_note, now),
+                )
+                updates: dict[str, Any] = {"review_state": new_review_state, "updated_at": now}
+                changes: list[dict[str, Any]] = [
+                    {"field": "review_state", "old": existing["review_state"], "new": new_review_state}
+                ]
+                if action == "request":
+                    updates["review_requested_by"] = actor_clean
+                    updates["review_requested_at"] = now
+                    updates["review_note"] = clean_note
+                    if not keep_status and existing["status"] != "in_review":
+                        updates["status"] = "in_review"
+                        updates["closed_at"] = None
+                        changes.append({"field": "status", "old": existing["status"], "new": "in_review"})
+                else:
+                    updates["reviewed_by"] = actor_clean
+                    updates["reviewed_at"] = now
+                    updates["review_note"] = clean_note
+                    if action == "changes_requested" and move_to_in_progress and existing["status"] != "in_progress":
+                        updates["status"] = "in_progress"
+                        updates["closed_at"] = None
+                        changes.append({"field": "status", "old": existing["status"], "new": "in_progress"})
+                set_clause = ", ".join(f"{k} = ?" for k in updates)
+                cur.execute(f"UPDATE issues SET {set_clause} WHERE number = ?;", [*updates.values(), num])
+                summary_txt = f"Review {new_review_state} by {actor_clean}" + (f": {clean_note}" if clean_note else "")
+                self._log_activity(cur, num, event_map[action], actor_clean, summary_txt, changes, created_at=now)
+                self._record_workspace_event(
+                    cur,
+                    event_map[action],
+                    num,
+                    actor_clean,
+                    f"Issue #{num} {summary_txt}",
+                    {"review_state": new_review_state, "note": clean_note},
+                    created_at=now,
+                )
+                row = self._ensure_issue_exists(cur, num)
+                detail = self._build_issue_detail(cur, row)
+                cur.execute("COMMIT;")
+                return detail
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+
+    def request_review(
+        self,
+        number: int | str,
+        *,
+        actor: str | None = None,
+        note: str = "",
+        keep_status: bool = False,
+    ) -> dict[str, Any]:
+        return self._record_review_action(number, action="request", actor=actor, note=note, keep_status=keep_status)
+
+    def approve_review(self, number: int | str, *, actor: str | None = None, note: str = "") -> dict[str, Any]:
+        return self._record_review_action(number, action="approve", actor=actor, note=note)
+
+    def request_changes(
+        self,
+        number: int | str,
+        *,
+        actor: str | None = None,
+        note: str = "",
+        move_to_in_progress: bool = False,
+    ) -> dict[str, Any]:
+        return self._record_review_action(
+            number, action="changes_requested", actor=actor, note=note, move_to_in_progress=move_to_in_progress
+        )
+
+    def list_reviews(
+        self,
+        issue_number: int | str | None = None,
+        *,
+        state: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clean_state = validate_enum(state, VALID_REVIEW_STATES, "review_state") if state is not None else None
+        with self._lock:
+            cur = self._conn.cursor()
+            if issue_number is not None:
+                num = parse_issue_number(issue_number)
+                self._ensure_issue_exists(cur, num)
+                return self._list_reviews_cur(cur, num)
+            where = ["archived = 0", "review_state IS NOT NULL"]
+            params: list[Any] = []
+            if clean_state is not None:
+                where.append("review_state = ?")
+                params.append(clean_state)
+            rows = cur.execute(
+                f"SELECT * FROM issues WHERE {' AND '.join(where)} ORDER BY updated_at DESC, number DESC;",
+                params,
+            ).fetchall()
+            return [self._row_to_issue_summary(cur, r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Structured Verification Ledger (#7)
+    # ------------------------------------------------------------------
+    def record_verification(
+        self,
+        number: int | str,
+        *,
+        command: str,
+        exit_code: int,
+        status: str | None = None,
+        passed_count: int | None = None,
+        failed_count: int | None = None,
+        skipped_count: int | None = None,
+        duration_ms: int | None = None,
+        commit_sha: str | None = None,
+        excerpt: str = "",
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        num = parse_issue_number(number)
+        cmd_clean = validate_summary(command)
+        if isinstance(exit_code, bool) or not isinstance(exit_code, int):
+            raise ValidationError("exit_code must be an integer.")
+        eff_status = (
+            validate_enum(status, VALID_VERIFICATION_STATUSES, "status")
+            if status is not None
+            else ("passed" if exit_code == 0 else "failed")
+        )
+        for label, val in (
+            ("passed_count", passed_count),
+            ("failed_count", failed_count),
+            ("skipped_count", skipped_count),
+            ("duration_ms", duration_ms),
+        ):
+            if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val < 0):
+                raise ValidationError(f"{label} must be a non-negative integer.")
+        sha_clean = validate_git_sha(commit_sha) if commit_sha and str(commit_sha).strip() else None
+        excerpt_clean = (excerpt or "").strip()[:4000]
+        actor_clean = _clean_actor(actor)
+        now = utc_now_iso()
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                self._ensure_issue_exists(cur, num)
+                cur.execute(
+                    """
+                    INSERT INTO issue_verifications (
+                        issue_number, command, exit_code, status,
+                        passed_count, failed_count, skipped_count, duration_ms,
+                        commit_sha, excerpt, actor, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        num,
+                        cmd_clean,
+                        exit_code,
+                        eff_status,
+                        passed_count,
+                        failed_count,
+                        skipped_count,
+                        duration_ms,
+                        sha_clean,
+                        excerpt_clean,
+                        actor_clean,
+                        now,
+                    ),
+                )
+                vid = int(cur.lastrowid or 0)
+                cur.execute("UPDATE issues SET updated_at = ? WHERE number = ?;", (now, num))
+                self._log_activity(
+                    cur,
+                    num,
+                    "verification_recorded",
+                    actor_clean,
+                    f"Verification #{vid} ({eff_status}, exit={exit_code}): {cmd_clean}",
+                    [{"field": "verification", "old": None, "new": f"{eff_status} (exit {exit_code})"}],
+                    created_at=now,
+                )
+                self._record_workspace_event(
+                    cur,
+                    "verification_recorded",
+                    num,
+                    actor_clean,
+                    f"Verification #{vid} on #{num}: {eff_status} (exit={exit_code})",
+                    {"verification_id": vid, "status": eff_status, "exit_code": exit_code},
+                    created_at=now,
+                )
+                vrow = cur.execute("SELECT * FROM issue_verifications WHERE id = ?;", (vid,)).fetchone()
+                cur.execute("COMMIT;")
+                return {
+                    "id": int(vrow["id"]),
+                    "issue_number": int(vrow["issue_number"]),
+                    "command": vrow["command"],
+                    "exit_code": int(vrow["exit_code"]),
+                    "status": vrow["status"],
+                    "passed_count": vrow["passed_count"],
+                    "failed_count": vrow["failed_count"],
+                    "skipped_count": vrow["skipped_count"],
+                    "duration_ms": vrow["duration_ms"],
+                    "commit_sha": vrow["commit_sha"],
+                    "excerpt": vrow["excerpt"],
+                    "actor": vrow["actor"],
+                    "created_at": vrow["created_at"],
+                }
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+
+    def list_verifications(self, number: int | str) -> list[dict[str, Any]]:
+        num = parse_issue_number(number)
+        with self._lock:
+            cur = self._conn.cursor()
+            self._ensure_issue_exists(cur, num)
+            return self._list_verifications_cur(cur, num)
+
+    # ------------------------------------------------------------------
+    # Reusable Issue Templates / Blueprints (#15)
+    # ------------------------------------------------------------------
+    def _row_to_template(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": int(row["id"]),
+            "name": row["name"],
+            "description": row["description"],
+            "issue_type": row["issue_type"],
+            "priority": row["priority"],
+            "labels": json.loads(row["labels_json"] or "[]"),
+            "summary_prefix": row["summary_prefix"],
+            "body_template": row["body_template"],
+            "checklist": json.loads(row["checklist_json"] or "[]"),
+            "file_scopes": json.loads(row["file_scopes_json"] or "[]"),
+            "created_by": row["created_by"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def list_templates(self) -> list[dict[str, Any]]:
+        with self._lock:
+            cur = self._conn.cursor()
+            rows = cur.execute("SELECT * FROM issue_templates ORDER BY name ASC;").fetchall()
+            return [self._row_to_template(r) for r in rows]
+
+    def get_template(self, name: str) -> dict[str, Any]:
+        clean = validate_template_name(name)
+        with self._lock:
+            cur = self._conn.cursor()
+            row = cur.execute("SELECT * FROM issue_templates WHERE name = ?;", (clean,)).fetchone()
+            if row is not None:
+                return self._row_to_template(row)
+        # Allow applying built-in templates by name even before explicit seeding
+        for builtin in BUILTIN_ISSUE_TEMPLATES:
+            if builtin["name"] == clean:
+                return {
+                    "id": 0,
+                    "name": builtin["name"],
+                    "description": builtin["description"],
+                    "issue_type": builtin["issue_type"],
+                    "priority": builtin["priority"],
+                    "labels": list(builtin["labels"]),
+                    "summary_prefix": builtin["summary_prefix"],
+                    "body_template": builtin["body_template"],
+                    "checklist": list(builtin["checklist"]),
+                    "file_scopes": list(builtin["file_scopes"]),
+                    "created_by": "builtin",
+                    "created_at": "",
+                    "updated_at": "",
+                    "builtin": True,
+                }
+        raise NotFoundError(f"Issue template '{clean}' not found.")
+
+    def create_template(
+        self,
+        name: str,
+        *,
+        description: str = "",
+        issue_type: str = DEFAULT_ISSUE_TYPE,
+        priority: str = DEFAULT_PRIORITY,
+        labels: Sequence[str] | str | None = None,
+        summary_prefix: str = "",
+        body_template: str = "",
+        checklist: Sequence[str] | None = None,
+        file_scopes: Sequence[str] | str | None = None,
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        clean_name = validate_template_name(name)
+        clean_type = validate_enum(issue_type, VALID_ISSUE_TYPES, "issue_type")
+        if clean_type == SINGLETON_REPO_TYPE:
+            raise ValidationError("Templates cannot target singleton 'repo' issue type.")
+        clean_prio = validate_enum(priority, VALID_PRIORITIES, "priority")
+        clean_labels = normalize_label_list(labels)
+        clean_scopes = normalize_file_scopes(file_scopes)
+        clean_cl = [validate_checklist_text(c) for c in (checklist or [])]
+        clean_desc = validate_optional_text(description) or ""
+        clean_prefix = (summary_prefix or "").replace("\n", " ").replace("\r", " ")
+        body_html = ""
+        if body_template and str(body_template).strip():
+            body_html, _, _ = validate_mandatory_rich_text(body_template, field_label="Template body")
+        actor_clean = _clean_actor(actor)
+        now = utc_now_iso()
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                if cur.execute("SELECT 1 FROM issue_templates WHERE name = ?;", (clean_name,)).fetchone():
+                    raise ConflictError(f"Issue template '{clean_name}' already exists.")
+                cur.execute(
+                    """
+                    INSERT INTO issue_templates (
+                        name, description, issue_type, priority, labels_json, summary_prefix,
+                        body_template, checklist_json, file_scopes_json, created_by, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        clean_name,
+                        clean_desc,
+                        clean_type,
+                        clean_prio,
+                        json.dumps(clean_labels),
+                        clean_prefix,
+                        body_html,
+                        json.dumps(clean_cl),
+                        json.dumps(clean_scopes),
+                        actor_clean,
+                        now,
+                        now,
+                    ),
+                )
+                self._record_workspace_event(
+                    cur,
+                    "template_created",
+                    None,
+                    actor_clean,
+                    f"Issue template '{clean_name}' created",
+                    {"name": clean_name},
+                    created_at=now,
+                )
+                row = cur.execute("SELECT * FROM issue_templates WHERE name = ?;", (clean_name,)).fetchone()
+                cur.execute("COMMIT;")
+                return self._row_to_template(row)
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+
+    def delete_template(self, name: str, *, actor: str | None = None) -> dict[str, Any]:
+        clean = validate_template_name(name)
+        actor_clean = _clean_actor(actor)
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                row = cur.execute("SELECT id, name FROM issue_templates WHERE name = ?;", (clean,)).fetchone()
+                if row is None:
+                    raise NotFoundError(f"Issue template '{clean}' not found.")
+                cur.execute("DELETE FROM issue_templates WHERE name = ?;", (clean,))
+                self._record_workspace_event(
+                    cur,
+                    "template_deleted",
+                    None,
+                    actor_clean,
+                    f"Issue template '{clean}' deleted",
+                    {"name": clean},
+                )
+                cur.execute("COMMIT;")
+                return {"deleted": True, "name": clean}
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+
+    def seed_builtin_templates(self, *, actor: str | None = None) -> dict[str, Any]:
+        """Idempotently install the 4 built-in project issue templates into SQLite."""
+        created: list[str] = []
+        skipped: list[str] = []
+        for tpl in BUILTIN_ISSUE_TEMPLATES:
+            try:
+                self.create_template(
+                    tpl["name"],
+                    description=tpl["description"],
+                    issue_type=tpl["issue_type"],
+                    priority=tpl["priority"],
+                    labels=tpl["labels"],
+                    summary_prefix=tpl["summary_prefix"],
+                    body_template=tpl["body_template"],
+                    checklist=tpl["checklist"],
+                    file_scopes=tpl["file_scopes"],
+                    actor=actor or "itrack",
+                )
+                created.append(tpl["name"])
+            except ConflictError:
+                skipped.append(tpl["name"])
+        return {"ok": True, "created": created, "skipped": skipped, "templates": self.list_templates()}
+
+    # ------------------------------------------------------------------
+    # Optional Remote Issue Bridge Metadata (#16)
+    # ------------------------------------------------------------------
+    def set_remote_link(
+        self,
+        number: int | str,
+        *,
+        provider: str,
+        repo: str,
+        remote_issue_number: int | str,
+        remote_url: str | None = None,
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        num = parse_issue_number(number)
+        clean_prov = validate_enum(provider, VALID_REMOTE_PROVIDERS, "provider")
+        clean_repo = validate_remote_repo(repo)
+        r_num = parse_positive_int(remote_issue_number, "remote_issue_number")
+        clean_url = validate_optional_url(remote_url, "remote_url")
+        if clean_url is None:
+            clean_url = (
+                f"https://github.com/{clean_repo}/issues/{r_num}"
+                if clean_prov == "github"
+                else f"https://gitlab.com/{clean_repo}/-/issues/{r_num}"
+            )
+        actor_clean = _clean_actor(actor)
+        now = utc_now_iso()
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                self._ensure_issue_exists(cur, num)
+                cur.execute(
+                    """
+                    UPDATE issues
+                    SET remote_provider = ?, remote_repo = ?, remote_issue_number = ?,
+                        remote_url = ?, remote_synced_at = ?, updated_at = ?
+                    WHERE number = ?;
+                    """,
+                    (clean_prov, clean_repo, r_num, clean_url, now, now, num),
+                )
+                self._log_activity(
+                    cur,
+                    num,
+                    "remote_synced",
+                    actor_clean,
+                    f"Linked remote {clean_prov} {clean_repo}#{r_num}",
+                    [{"field": "remote_link", "old": None, "new": clean_url}],
+                    created_at=now,
+                )
+                self._record_workspace_event(
+                    cur,
+                    "remote_synced",
+                    num,
+                    actor_clean,
+                    f"Linked #{num} <-> {clean_prov}:{clean_repo}#{r_num}",
+                    {"provider": clean_prov, "repo": clean_repo, "remote_issue_number": r_num},
+                    created_at=now,
+                )
+                row = self._ensure_issue_exists(cur, num)
+                detail = self._build_issue_detail(cur, row)
+                cur.execute("COMMIT;")
+                return detail
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+
+    def find_issue_by_remote(self, provider: str, repo: str, remote_issue_number: int) -> dict[str, Any] | None:
+        clean_prov = validate_enum(provider, VALID_REMOTE_PROVIDERS, "provider")
+        clean_repo = validate_remote_repo(repo)
+        with self._lock:
+            cur = self._conn.cursor()
+            row = cur.execute(
+                """
+                SELECT * FROM issues
+                WHERE remote_provider = ? AND remote_repo = ? AND remote_issue_number = ?
+                LIMIT 1;
+                """,
+                (clean_prov, clean_repo, int(remote_issue_number)),
+            ).fetchone()
+            return self._build_issue_detail(cur, row) if row is not None else None
+
+    def list_remote_links(
+        self,
+        *,
+        provider: str | None = None,
+        repo: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clean_prov = validate_enum(provider, VALID_REMOTE_PROVIDERS, "provider") if provider else None
+        clean_repo = validate_remote_repo(repo) if repo else None
+        where = ["remote_provider IS NOT NULL", "remote_repo IS NOT NULL"]
+        params: list[Any] = []
+        if clean_prov:
+            where.append("remote_provider = ?")
+            params.append(clean_prov)
+        if clean_repo:
+            where.append("remote_repo = ?")
+            params.append(clean_repo)
+        with self._lock:
+            cur = self._conn.cursor()
+            rows = cur.execute(
+                f"SELECT * FROM issues WHERE {' AND '.join(where)} ORDER BY number ASC;",
+                params,
+            ).fetchall()
+            return [self._row_to_issue_summary(cur, r) for r in rows]

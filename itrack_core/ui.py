@@ -580,6 +580,25 @@ _SPA_HTML = r"""<!DOCTYPE html>
   .resume-card { border: 1px solid var(--border); border-radius: 8px; padding: 12px; margin-bottom: 12px; background: var(--surface); }
   .resume-card-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
   .onboard-snippet { margin: 8px 0 0; padding: 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface-muted); font-family: var(--mono); font-size: 12px; overflow-x: auto; white-space: pre-wrap; max-height: 220px; }
+  .ops-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; }
+  .ops-card { border: 1px solid var(--border); border-radius: 8px; padding: 14px; background: var(--surface); display: flex; flex-direction: column; gap: 8px; }
+  .ops-card h3 { margin: 0; font-size: 15px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .tag-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; background: var(--surface-muted); border: 1px solid var(--border); color: var(--text); }
+  .tag-chip-decision { background: #1d4ed8; color: #fff; border-color: #1d4ed8; }
+  .tag-chip-caveat { background: #b45309; color: #fff; border-color: #b45309; }
+  .tag-chip-blocker { background: #b91c1c; color: #fff; border-color: #b91c1c; }
+  .tag-chip-release { background: #0f766e; color: #fff; border-color: #0f766e; }
+  .tag-chip-verification { background: #15803d; color: #fff; border-color: #15803d; }
+  .tag-chip-review { background: #6d28d9; color: #fff; border-color: #6d28d9; }
+  .scope-pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 4px; font-family: var(--mono); font-size: 12px; background: var(--surface-muted); border: 1px solid var(--border); margin: 2px 4px 2px 0; }
+  .compare-stage { position: relative; display: inline-block; max-width: 84vw; max-height: 62vh; overflow: hidden; border: 1px solid var(--border); border-radius: 6px; user-select: none; }
+  .compare-stage img { display: block; max-width: 84vw; max-height: 62vh; object-fit: contain; }
+  .compare-after-layer { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+  .compare-divider { position: absolute; top: 0; bottom: 0; width: 2px; background: #2563eb; box-shadow: 0 0 0 1px #fff; pointer-events: none; }
+  .compare-side-by-side { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; width: 100%; }
+  .compare-side-by-side figure { margin: 0; text-align: center; }
+  .compare-side-by-side img { max-width: 100%; max-height: 58vh; object-fit: contain; border: 1px solid var(--border); border-radius: 4px; }
+  .badge-type-repo, .type-repo { background: #0f766e; color: #fff; }
 </style>
 </head>
 <body>
@@ -592,6 +611,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         <button class="btn btn-nav" data-testid="nav-comments">Comments</button>
         <button class="btn btn-nav" data-testid="nav-resume">Resume</button>
         <button class="btn btn-nav" data-testid="nav-stats">Stats</button>
+        <button class="btn btn-nav" data-testid="nav-ops">Ops</button>
         <button class="btn btn-nav" data-testid="nav-labels">Labels</button>
         <button class="btn btn-nav" data-testid="nav-export-import">Export / Import</button>
         <button class="btn btn-nav" data-testid="nav-features">Features / Help</button>
@@ -669,6 +689,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
               <option value="epic">epic</option>
               <option value="story">story</option>
               <option value="subtask">subtask</option>
+              <option value="repo">repo</option>
             </select>
           </div>
           <div class="field-group">
@@ -915,6 +936,19 @@ _SPA_HTML = r"""<!DOCTYPE html>
             <input type="text" data-testid="comments-all-author-filter" placeholder="Author name" />
           </div>
           <div class="field-group">
+            <label>Tag</label>
+            <select data-testid="comments-all-tag-filter">
+              <option value="">All tags</option>
+              <option value="decision">decision</option>
+              <option value="caveat">caveat</option>
+              <option value="blocker">blocker</option>
+              <option value="release">release</option>
+              <option value="sync-point">sync-point</option>
+              <option value="verification">verification</option>
+              <option value="review">review</option>
+            </select>
+          </div>
+          <div class="field-group">
             <label>Sort Order</label>
             <select data-testid="comments-all-sort-select">
               <option value="desc">Newest first</option>
@@ -974,7 +1008,130 @@ _SPA_HTML = r"""<!DOCTYPE html>
           </div>
         </div>
         <div class="resume-summary-grid" data-testid="resume-summary"></div>
+        <div data-testid="resume-pinned-repo" style="margin-bottom:12px;"></div>
+        <div data-testid="resume-alerts-bar" style="margin-bottom:12px;"></div>
         <div data-testid="resume-list"></div>
+      </div>
+    </section>
+
+    <!-- WORKSPACE OPS VIEW (#1-#3, #13-#16, #28) -->
+    <section id="ops-view" class="hidden" data-testid="ops-view">
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px;">
+          <div>
+            <h2 style="margin:0;">Workspace Ops &amp; Agentic Superpowers</h2>
+            <div style="font-size:12px; color:var(--muted); margin-top:2px;">
+              Singleton Repo Captain&apos;s Log, Health Doctor, JSONL Ledger &amp; 3-Way Git Merge Driver, Asset Dedup &amp; GC, Changelog Generator, Templates, Upgrader &amp; Remote Bridge.
+            </div>
+          </div>
+          <button type="button" class="btn btn-sm btn-primary" data-testid="btn-ops-refresh">Refresh Ops</button>
+        </div>
+        <div class="ops-grid">
+          <!-- Singleton Repo Captain's Log (#28) -->
+          <div class="ops-card" data-testid="ops-repo-card">
+            <h3><span>Repo Captain&apos;s Log (Singleton <code class="mono">repo</code>)</span><span class="badge type-repo">ever-open</span></h3>
+            <div data-testid="ops-repo-status" style="font-size:13px; color:var(--muted);">Loading...</div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button type="button" class="btn btn-sm btn-primary" data-testid="btn-ops-repo-ensure">Open / Ensure Repo Log</button>
+            </div>
+          </div>
+
+          <!-- Workspace Health Doctor (#13) -->
+          <div class="ops-card" data-testid="ops-doctor-card">
+            <h3><span>Workspace Health Doctor</span><span class="badge" data-testid="ops-doctor-badge">checking...</span></h3>
+            <div data-testid="ops-doctor-checks" style="font-size:12px; max-height:190px; overflow:auto;"></div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button type="button" class="btn btn-sm" data-testid="btn-ops-doctor-run">Run Audit</button>
+              <button type="button" class="btn btn-sm btn-primary" data-testid="btn-ops-doctor-fix">Auto-Fix Safe Issues</button>
+            </div>
+          </div>
+
+          <!-- JSONL Ledger & 3-Way Git Merge Driver (#1) -->
+          <div class="ops-card" data-testid="ops-ledger-card">
+            <h3><span>JSONL Ledger &amp; Git Merge Driver</span><span class="badge" data-testid="ops-ledger-badge">checking...</span></h3>
+            <div data-testid="ops-ledger-status" style="font-size:12px; color:var(--muted);">Loading...</div>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button type="button" class="btn btn-sm btn-primary" data-testid="btn-ops-ledger-sync">Sync ledger.jsonl</button>
+              <button type="button" class="btn btn-sm" data-testid="btn-ops-ledger-rebuild">Rebuild DB</button>
+              <button type="button" class="btn btn-sm" data-testid="btn-ops-merge-driver-install">Install Merge Driver</button>
+              <button type="button" class="btn btn-sm" data-testid="btn-ops-merge-driver-remove">Remove Driver</button>
+            </div>
+          </div>
+
+          <!-- Content-Addressed Asset Dedup & GC (#2) -->
+          <div class="ops-card" data-testid="ops-gc-card">
+            <h3><span>Asset Dedup &amp; Disk-Budget GC</span><span class="badge" data-testid="ops-gc-badge">-</span></h3>
+            <div data-testid="ops-gc-status" style="font-size:12px; color:var(--muted);">Loading...</div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+              <input type="number" step="1" min="1" data-testid="ops-gc-budget-input" placeholder="Budget MB (opt)" style="width:130px;" />
+              <button type="button" class="btn btn-sm" data-testid="btn-ops-gc-dry">Dry-Run</button>
+              <button type="button" class="btn btn-sm btn-primary" data-testid="btn-ops-gc-run">Run GC &amp; Vacuum</button>
+            </div>
+          </div>
+
+          <!-- Reusable Issue Templates (#15) -->
+          <div class="ops-card" data-testid="ops-templates-card">
+            <h3><span>Reusable Issue Templates</span><span class="badge" data-testid="ops-templates-count">0</span></h3>
+            <div data-testid="ops-templates-list" style="font-size:12px; max-height:150px; overflow:auto;"></div>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <input type="text" data-testid="ops-template-name-input" placeholder="slug-name" style="width:120px;" />
+              <select data-testid="ops-template-type-select" style="width:auto;">
+                <option value="task">task</option>
+                <option value="bug">bug</option>
+                <option value="feature">feature</option>
+                <option value="improvement">improvement</option>
+                <option value="story">story</option>
+              </select>
+              <input type="text" data-testid="ops-template-desc-input" placeholder="Description" style="flex:1; min-width:120px;" />
+            </div>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button type="button" class="btn btn-sm btn-primary" data-testid="btn-ops-template-create">Create Template</button>
+              <button type="button" class="btn btn-sm" data-testid="btn-ops-template-seed">Seed 4 Built-Ins</button>
+            </div>
+          </div>
+
+          <!-- Release Changelog Generator (#14) -->
+          <div class="ops-card" data-testid="ops-changelog-card">
+            <h3><span>Release Changelog Generator</span></h3>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <input type="text" data-testid="ops-changelog-since" placeholder="Since tag/date (opt)" style="width:140px;" />
+              <input type="text" data-testid="ops-changelog-milestone" placeholder="Milestone (opt)" style="width:120px;" />
+              <label style="font-size:12px; display:inline-flex; align-items:center; gap:4px;">
+                <input type="checkbox" data-testid="ops-changelog-include-open" /> Open
+              </label>
+            </div>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button type="button" class="btn btn-sm btn-primary" data-testid="btn-ops-changelog-gen">Generate Changelog</button>
+              <button type="button" class="btn btn-sm" data-testid="btn-ops-changelog-copy">Copy Markdown</button>
+            </div>
+            <pre class="onboard-snippet hidden" data-testid="ops-changelog-output"></pre>
+          </div>
+
+          <!-- Remote Issue Bridge (#16) -->
+          <div class="ops-card" data-testid="ops-remote-card">
+            <h3><span>GitHub / GitLab Remote Bridge</span><span class="badge" data-testid="ops-remote-count">0 linked</span></h3>
+            <div data-testid="ops-remote-list" style="font-size:12px; max-height:130px; overflow:auto;"></div>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <input type="text" data-testid="ops-remote-issue-input" placeholder="#N" style="width:65px;" />
+              <select data-testid="ops-remote-provider-select" style="width:auto;">
+                <option value="github">github</option>
+                <option value="gitlab">gitlab</option>
+              </select>
+              <input type="text" data-testid="ops-remote-repo-input" placeholder="owner/repo" style="flex:1; min-width:110px;" />
+              <input type="text" data-testid="ops-remote-num-input" placeholder="Remote #" style="width:85px;" />
+              <button type="button" class="btn btn-sm btn-primary" data-testid="btn-ops-remote-link">Link</button>
+            </div>
+          </div>
+
+          <!-- Self-Upgrader (#3) -->
+          <div class="ops-card" data-testid="ops-upgrade-card">
+            <h3><span>Drop-In Self-Upgrader</span><span class="badge" data-testid="ops-upgrade-version">v-</span></h3>
+            <div data-testid="ops-upgrade-status" style="font-size:12px; color:var(--muted);">Click Check Latest Release to compare against GitHub releases, or upgrade offline with <code class="mono">itrack.py upgrade --zip ...</code>.</div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button type="button" class="btn btn-sm btn-primary" data-testid="btn-ops-upgrade-check">Check Latest Release</button>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -1012,7 +1169,10 @@ _SPA_HTML = r"""<!DOCTYPE html>
               <option value="epic">epic</option>
               <option value="story">story</option>
               <option value="subtask">subtask</option>
+              <option value="repo">repo</option>
             </select>
+            <button class="btn btn-sm" data-testid="btn-heartbeat-issue" title="Renew timed claim lease (+30m)">Heartbeat</button>
+            <button class="btn btn-sm" data-testid="btn-compact-context" title="Token-budgeted LLM context digest">Compact Context</button>
             <button class="btn btn-sm" data-testid="btn-close-issue">Close</button>
             <button class="btn btn-sm" data-testid="btn-reopen-issue">Reopen</button>
             <button class="btn btn-sm" data-testid="btn-edit-issue">Edit</button>
@@ -1036,7 +1196,23 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <div><strong>Closed:</strong> <span class="mono" data-testid="detail-closed-at"></span></div>
           <div><strong>Claimed By:</strong> <span data-testid="detail-claimed-by">-</span></div>
           <div><strong>Claimed At:</strong> <span class="mono" data-testid="detail-claimed-at">-</span></div>
+          <div><strong>Lease Expires:</strong> <span class="mono" data-testid="detail-claim-expires">-</span></div>
+          <div><strong>Review State:</strong> <span class="badge" data-testid="detail-review-state">none</span></div>
+          <div><strong>Remote Link:</strong> <span data-testid="detail-remote-link">-</span></div>
           <div><strong>Parent:</strong> <span data-testid="detail-parent"><a class="clickable-link hidden" data-testid="detail-parent-link"></a><span id="detail-parent-none">none</span></span></div>
+        </div>
+
+        <div style="margin:8px 0; display:flex; align-items:center; gap:8px; flex-wrap:wrap;" data-testid="detail-scopes-bar">
+          <strong>File Scopes:</strong>
+          <span data-testid="detail-scopes-list"><span style="color:var(--muted); font-size:12px;">none</span></span>
+          <span class="badge hidden" style="background:#b91c1c; color:#fff;" data-testid="detail-scopes-conflict-badge">OVERLAP</span>
+          <input type="text" data-testid="detail-scopes-input" placeholder="src/auth/**, tests/**" style="width:190px;" />
+          <button type="button" class="btn btn-sm" data-testid="btn-save-scopes">Save Scopes</button>
+        </div>
+
+        <div class="hidden" data-testid="detail-before-after-bar" style="margin:8px 0; padding:8px 10px; border:1px solid var(--border); border-radius:6px; background:var(--surface-muted); display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+          <strong>Before/After Visual Pairs:</strong>
+          <span data-testid="detail-before-after-buttons"></span>
         </div>
 
         <div style="margin:10px 0;">
@@ -1089,6 +1265,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
                 <option value="epic">epic</option>
                 <option value="story">story</option>
                 <option value="subtask">subtask</option>
+                <option value="repo">repo</option>
               </select>
             </div>
             <div class="field-group">
@@ -1229,9 +1406,57 @@ _SPA_HTML = r"""<!DOCTYPE html>
           </div>
         </section>
 
+        <section data-testid="issue-review-section" style="margin-top:20px; padding:12px; border:1px solid var(--border); border-radius:8px; background:var(--surface-muted);">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+            <h3 style="margin:0;">Human Approval / Review Gate</h3>
+            <span class="badge" data-testid="review-gate-badge">none</span>
+          </div>
+          <div style="display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; align-items:center;">
+            <input type="text" data-testid="review-note-input" placeholder="Review note / feedback (optional)" style="flex:1; min-width:200px;" />
+            <button type="button" class="btn btn-sm" data-testid="btn-review-request">Request Review</button>
+            <button type="button" class="btn btn-sm btn-primary" data-testid="btn-review-approve">Approve</button>
+            <button type="button" class="btn btn-sm btn-danger" data-testid="btn-review-changes">Request Changes</button>
+          </div>
+          <div data-testid="review-history-list" style="margin-top:8px; font-size:12px;"></div>
+        </section>
+
+        <section data-testid="issue-verifications-section" style="margin-top:20px; padding:12px; border:1px solid var(--border); border-radius:8px; background:var(--surface-muted);">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+            <h3 style="margin:0;">Verification Ledger (Proof of Work)</h3>
+            <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap; font-size:12px;">
+              <label style="display:inline-flex; align-items:center; gap:4px; cursor:pointer;">
+                <input type="checkbox" data-testid="close-gate-checklist" /> Close gate: checklist
+              </label>
+              <label style="display:inline-flex; align-items:center; gap:4px; cursor:pointer;">
+                <input type="checkbox" data-testid="close-gate-verify" /> Close gate: green verify
+              </label>
+              <label style="display:inline-flex; align-items:center; gap:4px; cursor:pointer;">
+                <input type="checkbox" data-testid="close-gate-approved" /> Close gate: approved
+              </label>
+            </div>
+          </div>
+          <div data-testid="verifications-list" style="margin-top:8px;"></div>
+          <div style="display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; align-items:center;">
+            <input type="text" data-testid="verify-cmd-input" placeholder="Command (e.g. pytest -q)" style="flex:1; min-width:180px;" />
+            <input type="number" data-testid="verify-exit-input" value="0" style="width:76px;" aria-label="Verification exit code" />
+            <input type="text" data-testid="verify-excerpt-input" placeholder="Output excerpt (optional)" style="flex:1; min-width:160px;" />
+            <button type="button" class="btn btn-sm btn-primary" data-testid="btn-record-verification">Record Run</button>
+          </div>
+        </section>
+
         <div style="margin-top:22px; display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;" data-testid="issue-comments-controls">
           <h3 style="margin:0;" data-testid="issue-comments-heading">Comments</h3>
           <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+            <select data-testid="issue-comments-tag-filter" aria-label="Filter issue comments by tag" style="width:auto;">
+              <option value="">All tags</option>
+              <option value="decision">decision</option>
+              <option value="caveat">caveat</option>
+              <option value="blocker">blocker</option>
+              <option value="release">release</option>
+              <option value="sync-point">sync-point</option>
+              <option value="verification">verification</option>
+              <option value="review">review</option>
+            </select>
             <span class="mono" style="font-size:12px; color:var(--muted);" data-testid="issue-comments-page-info"></span>
             <label style="font-size:12px; color:var(--muted); display:inline-flex; align-items:center; gap:4px;">
               Per page
@@ -1289,6 +1514,18 @@ _SPA_HTML = r"""<!DOCTYPE html>
               <input type="url" data-testid="comment-release-url-input" placeholder="Release URL (GitHub / GitLab / etc.)" aria-label="Comment release URL" style="flex:1; min-width:220px;" />
             </div>
           </div>
+          <div style="margin-top:8px; display:flex; gap:8px; align-items:center; flex-wrap:wrap;" data-testid="comment-tags-selector">
+            <strong style="font-size:12px; color:var(--muted);">Tags:</strong>
+            <label style="font-size:12px; display:inline-flex; align-items:center; gap:3px; cursor:pointer;"><input type="checkbox" class="comment-tag-cb" value="decision" data-testid="comment-tag-cb-decision" /> decision</label>
+            <label style="font-size:12px; display:inline-flex; align-items:center; gap:3px; cursor:pointer;"><input type="checkbox" class="comment-tag-cb" value="caveat" data-testid="comment-tag-cb-caveat" /> caveat</label>
+            <label style="font-size:12px; display:inline-flex; align-items:center; gap:3px; cursor:pointer;"><input type="checkbox" class="comment-tag-cb" value="blocker" data-testid="comment-tag-cb-blocker" /> blocker</label>
+            <label style="font-size:12px; display:inline-flex; align-items:center; gap:3px; cursor:pointer;"><input type="checkbox" class="comment-tag-cb" value="release" data-testid="comment-tag-cb-release" /> release</label>
+            <label style="font-size:12px; display:inline-flex; align-items:center; gap:3px; cursor:pointer;"><input type="checkbox" class="comment-tag-cb" value="verification" data-testid="comment-tag-cb-verification" /> verification</label>
+            <label style="font-size:12px; display:inline-flex; align-items:center; gap:3px; cursor:pointer;"><input type="checkbox" class="comment-tag-cb" value="review" data-testid="comment-tag-cb-review" /> review</label>
+            <label style="font-size:12px; display:inline-flex; align-items:center; gap:4px; cursor:pointer; margin-left:8px;">
+              <input type="checkbox" data-testid="comment-diff-stat-checkbox" /> Embed <code class="mono">git diff --stat</code>
+            </label>
+          </div>
           <div class="error-banner hidden" data-testid="comment-validation-error" style="margin-top:8px;"></div>
           <div style="margin-top:10px; display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
             <button class="btn btn-primary" data-testid="btn-add-comment">Post Comment</button>
@@ -1326,7 +1563,14 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <label>One-Line Summary *</label>
           <textarea rows="1" class="single-line-textarea" data-testid="create-summary-input" placeholder="Concise single-line summary"></textarea>
         </div>
+        <div class="hidden" data-testid="create-similar-banner" style="margin:6px 0 10px; padding:8px 10px; border:1px solid #d97706; border-radius:6px; background:var(--surface-muted); font-size:12px;"></div>
         <div class="form-grid">
+          <div class="field-group">
+            <label>Template (optional)</label>
+            <select data-testid="create-template-select">
+              <option value="">(none)</option>
+            </select>
+          </div>
           <div class="field-group">
             <label>Status</label>
             <select data-testid="create-status-select">
@@ -1360,7 +1604,12 @@ _SPA_HTML = r"""<!DOCTYPE html>
               <option value="epic">epic</option>
               <option value="story">story</option>
               <option value="subtask">subtask</option>
+              <option value="repo">repo</option>
             </select>
+          </div>
+          <div class="field-group">
+            <label>File Scopes (csv)</label>
+            <input type="text" data-testid="create-scopes-input" placeholder="src/auth/**, tests/**" />
           </div>
           <div class="field-group">
             <label>Labels (csv)</label>
@@ -1567,20 +1816,63 @@ _SPA_HTML = r"""<!DOCTYPE html>
       </div>
     </div>
 
-    <!-- IMAGE LIGHTBOX MODAL -->
+    <!-- IMAGE LIGHTBOX MODAL (with Before/After Comparison Slider #9) -->
     <div class="modal-backdrop hidden" data-testid="image-lightbox-modal" role="dialog" aria-modal="true" aria-label="Embedded image viewer">
       <div class="modal-card lightbox-card">
         <div class="modal-header">
           <h2 style="margin:0; font-size:16px;" data-testid="lightbox-caption">Image Preview</h2>
           <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+            <button type="button" class="btn btn-sm hidden" data-testid="lightbox-compare-toggle">Compare Before/After</button>
+            <select class="hidden" data-testid="lightbox-compare-mode" aria-label="Comparison view mode" style="width:auto;">
+              <option value="slider">Slider</option>
+              <option value="side-by-side">Side-by-Side</option>
+            </select>
             <a class="btn btn-sm" data-testid="lightbox-open-tab" href="#" target="_blank" rel="noopener noreferrer">Open in New Tab</a>
             <a class="btn btn-sm" data-testid="lightbox-download" href="#" download>Download</a>
             <button type="button" class="btn btn-sm btn-primary" data-testid="btn-close-lightbox">Close</button>
           </div>
         </div>
-        <div class="lightbox-img-wrap">
+        <div class="lightbox-img-wrap" data-testid="lightbox-single-wrap">
           <img class="lightbox-img hidden" data-testid="lightbox-image" alt="Embedded image preview" />
         </div>
+        <div class="lightbox-img-wrap hidden" data-testid="lightbox-compare-wrap" style="flex-direction:column; gap:10px;">
+          <div class="compare-stage" data-testid="lightbox-compare-stage">
+            <img class="hidden" data-testid="lightbox-compare-before-img" alt="Before comparison image" />
+            <div class="compare-after-layer" data-testid="lightbox-compare-after-layer" style="clip-path: inset(0 0 0 50%);">
+              <img class="hidden" data-testid="lightbox-compare-after-img" alt="After comparison image" />
+            </div>
+            <div class="compare-divider" data-testid="lightbox-compare-divider" style="left:50%;"></div>
+          </div>
+          <div class="compare-side-by-side hidden" data-testid="lightbox-compare-sbs">
+            <figure><figcaption style="font-size:12px; color:var(--muted); margin-bottom:4px;">Before</figcaption><img class="hidden" data-testid="lightbox-sbs-before-img" alt="Before side-by-side" /></figure>
+            <figure><figcaption style="font-size:12px; color:var(--muted); margin-bottom:4px;">After</figcaption><img class="hidden" data-testid="lightbox-sbs-after-img" alt="After side-by-side" /></figure>
+          </div>
+          <div style="display:flex; align-items:center; gap:10px; width:100%; max-width:520px;" data-testid="lightbox-slider-row">
+            <span style="font-size:12px;">Before</span>
+            <input type="range" min="0" max="100" value="50" data-testid="lightbox-compare-slider" aria-label="Before and after comparison split percentage" style="flex:1;" />
+            <span style="font-size:12px;">After</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- COMPACT CONTEXT MODAL (#10) -->
+    <div class="modal-backdrop hidden" data-testid="compact-context-modal" role="dialog" aria-modal="true" aria-label="Compact LLM Context">
+      <div class="modal-card" style="max-width:760px;">
+        <div class="modal-header">
+          <h2 style="margin:0; font-size:16px;" data-testid="compact-context-title">Compact LLM Context</h2>
+          <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+            <label style="font-size:12px; display:inline-flex; align-items:center; gap:4px;">
+              Max tokens
+              <input type="number" min="100" max="32000" value="1500" data-testid="compact-context-max-tokens" style="width:86px;" />
+            </label>
+            <button type="button" class="btn btn-sm" data-testid="btn-compact-context-reload">Repack</button>
+            <button type="button" class="btn btn-sm btn-primary" data-testid="btn-compact-context-copy">Copy Markdown</button>
+            <button type="button" class="btn btn-sm" data-testid="btn-close-compact-context">Close</button>
+          </div>
+        </div>
+        <div style="font-size:12px; color:var(--muted); margin-bottom:6px;" data-testid="compact-context-stats"></div>
+        <pre class="onboard-snippet" style="max-height:60vh;" data-testid="compact-context-body"></pre>
       </div>
     </div>
 
@@ -1636,15 +1928,20 @@ _SPA_HTML = r"""<!DOCTYPE html>
     appendingCommentId: null,
     issueCommentsPage: 1,
     issueCommentsPerPage: "10",
+    issueCommentsTag: "",
     highlightedCommentId: null,
     commentsAllPage: 1,
     commentsAllPerPage: 10,
     commentsAllIssue: "",
     commentsAllAuthor: "",
+    commentsAllTag: "",
     commentsAllSearch: "",
     commentsAllSort: "desc",
     commentsAllIncludeArchived: false,
     commentsAllReqSeq: 0,
+    lightboxComparePair: null,
+    lightboxCompareActive: false,
+    similarCheckTimer: null,
     editingViewRef: null,
     gitHookInstalled: false,
     gitHookAvailable: false,
@@ -1682,9 +1979,13 @@ _SPA_HTML = r"""<!DOCTYPE html>
   }
 
   function renderCommentTraceabilityHtml(c, prefix = "comment") {
-    const hasAny = Boolean(c.commit_sha || c.git_branch || c.release_tag || c.release_status || c.commit_url || c.release_url);
+    const tags = Array.isArray(c.tags) ? c.tags : [];
+    const hasAny = Boolean(tags.length || c.commit_sha || c.git_branch || c.release_tag || c.release_status || c.commit_url || c.release_url);
     if (!hasAny) return "";
     const parts = [];
+    for (const tg of tags) {
+      parts.push(`<span class="tag-chip tag-chip-${esc(tg)}" data-testid="${prefix}-tag-${c.id}-${esc(tg)}">#${esc(tg)}</span>`);
+    }
     if (c.commit_sha) {
       const shortSha = String(c.commit_sha).slice(0, 10);
       const shaEl = c.commit_url
@@ -2730,7 +3031,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
   }
 
   function showOnlySection(sectionId) {
-    ["#list-view", "#board-view", "#stats-view", "#comments-view", "#resume-view", "#detail-view"].forEach((id) => {
+    ["#list-view", "#board-view", "#stats-view", "#comments-view", "#resume-view", "#ops-view", "#detail-view"].forEach((id) => {
       const el = qs(id);
       if (el) {
         if (id === sectionId) el.classList.remove("hidden");
@@ -2794,7 +3095,76 @@ _SPA_HTML = r"""<!DOCTYPE html>
     loadResumeView();
   }
 
-  function openImageLightbox(src, altText) {
+  function showOpsView(opts = {}) {
+    state.detailReqSeq += 1;
+    state.activeView = "ops";
+    clearNotFoundError();
+    resetDetailTransientState(true);
+    showOnlySection("#ops-view");
+    state.currentIssue = null;
+    if (!opts.skipHash) setHashRoute("#/ops");
+    loadOpsView();
+  }
+
+  function _applyLightboxComparePercent(pct) {
+    const clamped = Math.max(0, Math.min(100, Number(pct) || 50));
+    const afterLayer = byTestId("lightbox-compare-after-layer");
+    const divider = byTestId("lightbox-compare-divider");
+    if (afterLayer) afterLayer.style.clipPath = `inset(0 0 0 ${clamped}%)`;
+    if (divider) divider.style.left = `${clamped}%`;
+  }
+
+  function _renderLightboxMode() {
+    const singleWrap = byTestId("lightbox-single-wrap");
+    const compareWrap = byTestId("lightbox-compare-wrap");
+    const toggleBtn = byTestId("lightbox-compare-toggle");
+    const modeSel = byTestId("lightbox-compare-mode");
+    const stage = byTestId("lightbox-compare-stage");
+    const sbs = byTestId("lightbox-compare-sbs");
+    const sliderRow = byTestId("lightbox-slider-row");
+    const pair = state.lightboxComparePair;
+    if (toggleBtn) toggleBtn.classList.toggle("hidden", !pair);
+    if (!pair || !state.lightboxCompareActive) {
+      if (singleWrap) singleWrap.classList.remove("hidden");
+      if (compareWrap) compareWrap.classList.add("hidden");
+      if (modeSel) modeSel.classList.add("hidden");
+      if (toggleBtn) toggleBtn.textContent = "Compare Before/After";
+      return;
+    }
+    if (singleWrap) singleWrap.classList.add("hidden");
+    if (compareWrap) compareWrap.classList.remove("hidden");
+    if (modeSel) modeSel.classList.remove("hidden");
+    if (toggleBtn) toggleBtn.textContent = "Single Image";
+    const isSbs = modeSel && modeSel.value === "side-by-side";
+    if (stage) stage.classList.toggle("hidden", isSbs);
+    if (sliderRow) sliderRow.classList.toggle("hidden", isSbs);
+    if (sbs) sbs.classList.toggle("hidden", !isSbs);
+  }
+
+  function _findMatchingBeforeAfterPair(src) {
+    const pairs = (state.currentIssue && state.currentIssue.before_after_pairs) || [];
+    for (const p of pairs) {
+      if ((p.before && p.before.src === src) || (p.after && p.after.src === src)) return p;
+    }
+    return null;
+  }
+
+  function _populateCompareImages(pair) {
+    const bImg = byTestId("lightbox-compare-before-img");
+    const aImg = byTestId("lightbox-compare-after-img");
+    const sbImg = byTestId("lightbox-sbs-before-img");
+    const saImg = byTestId("lightbox-sbs-after-img");
+    const slider = byTestId("lightbox-compare-slider");
+    if (!pair) return;
+    if (bImg) { bImg.src = pair.before.src; bImg.alt = pair.before.alt || "Before"; bImg.classList.remove("hidden"); }
+    if (aImg) { aImg.src = pair.after.src; aImg.alt = pair.after.alt || "After"; aImg.classList.remove("hidden"); }
+    if (sbImg) { sbImg.src = pair.before.src; sbImg.alt = pair.before.alt || "Before"; sbImg.classList.remove("hidden"); }
+    if (saImg) { saImg.src = pair.after.src; saImg.alt = pair.after.alt || "After"; saImg.classList.remove("hidden"); }
+    if (slider) slider.value = "50";
+    _applyLightboxComparePercent(50);
+  }
+
+  function openImageLightbox(src, altText, opts = {}) {
     const modal = byTestId("image-lightbox-modal");
     const imgEl = byTestId("lightbox-image");
     const capEl = byTestId("lightbox-caption");
@@ -2810,17 +3180,32 @@ _SPA_HTML = r"""<!DOCTYPE html>
       dlEl.href = src;
       dlEl.setAttribute("download", altText ? `${altText.replace(/[^a-zA-Z0-9._-]+/g, "_")}` : "image");
     }
+    const pair = opts.comparePair || _findMatchingBeforeAfterPair(src);
+    state.lightboxComparePair = pair;
+    state.lightboxCompareActive = Boolean(pair && opts.startCompare);
+    if (pair) _populateCompareImages(pair);
+    _renderLightboxMode();
     modal.classList.remove("hidden");
   }
 
   function closeImageLightbox() {
     const modal = byTestId("image-lightbox-modal");
-    const imgEl = byTestId("lightbox-image");
     if (modal) modal.classList.add("hidden");
-    if (imgEl) {
-      imgEl.classList.add("hidden");
-      imgEl.removeAttribute("src");
-    }
+    state.lightboxComparePair = null;
+    state.lightboxCompareActive = false;
+    [
+      "lightbox-image",
+      "lightbox-compare-before-img",
+      "lightbox-compare-after-img",
+      "lightbox-sbs-before-img",
+      "lightbox-sbs-after-img",
+    ].forEach((tid) => {
+      const el = byTestId(tid);
+      if (el) {
+        el.classList.add("hidden");
+        el.removeAttribute("src");
+      }
+    });
   }
 
   async function loadResumeView() {
@@ -2842,6 +3227,69 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <div class="resume-stat-pill" data-testid="resume-stat-without-sp"><strong>Active Without Sync Point:</strong> ${esc(data.active_without_sync_point)}</div>
           <div class="resume-stat-pill"><strong>Scanned:</strong> <span class="mono">${esc(fmtTsSec(data.generated_at))}</span></div>
         `;
+      }
+
+      const repoHost = byTestId("resume-pinned-repo");
+      if (repoHost) {
+        const ri = data.repo_issue;
+        if (ri) {
+          repoHost.innerHTML = `
+            <div class="resume-card" style="border-left:4px solid #0f766e;" data-testid="resume-repo-card">
+              <div class="resume-card-header" style="margin-bottom:0;">
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                  <span class="badge type-repo">REPO LOG</span>
+                  <strong class="mono">${esc(ri.display_id)}</strong>
+                  <strong>${esc(ri.summary)}</strong>
+                  <span style="font-size:12px; color:var(--muted);">(${esc(ri.comment_count || 0)} comments &bull; Updated ${esc(fmtTsSec(ri.updated_at))})</span>
+                </div>
+                <button type="button" class="btn btn-sm btn-primary" data-testid="btn-resume-open-repo">Open Repo Log</button>
+              </div>
+            </div>
+          `;
+          byTestId("btn-resume-open-repo", repoHost).addEventListener("click", () => openIssueDetail(ri.number));
+        } else {
+          repoHost.innerHTML = `
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; padding:8px 10px; border:1px dashed var(--border); border-radius:6px; font-size:12px;">
+              <span>No singleton <code class="mono">repo</code> Captain&apos;s Log created yet.</span>
+              <button type="button" class="btn btn-sm" data-testid="btn-resume-ensure-repo">Create Repo Captain&apos;s Log</button>
+            </div>
+          `;
+          byTestId("btn-resume-ensure-repo", repoHost).addEventListener("click", async () => {
+            try {
+              const res = await apiFetch("/api/repo/ensure", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) });
+              if (res && res.issue) openIssueDetail(res.issue.number);
+            } catch (err) { showGlobalError(err.message); }
+          });
+        }
+      }
+
+      const alertsHost = byTestId("resume-alerts-bar");
+      if (alertsHost) {
+        const stale = data.stale_claims || [];
+        const pendRev = data.pending_reviews || [];
+        const kDec = (data.key_decisions || []).length;
+        const kCav = (data.active_caveats || []).length;
+        const kBlk = (data.active_blockers || []).length;
+        const alertBits = [];
+        if (stale.length) {
+          alertBits.push(`<span class="badge" style="background:#b45309; color:#fff;">Stale Claims: ${stale.length}</span> <button type="button" class="btn btn-sm" data-testid="btn-resume-reap-stale">Reap Stale Claims</button>`);
+        }
+        if (pendRev.length) {
+          alertBits.push(`<span class="badge" style="background:#6d28d9; color:#fff;">Pending Reviews: ${pendRev.length}</span>`);
+        }
+        if (kDec || kCav || kBlk) {
+          alertBits.push(`<span class="tag-chip tag-chip-decision">decisions: ${kDec}</span> <span class="tag-chip tag-chip-caveat">caveats: ${kCav}</span> <span class="tag-chip tag-chip-blocker">blockers: ${kBlk}</span>`);
+        }
+        alertsHost.innerHTML = alertBits.length ? `<div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">${alertBits.join(" ")}</div>` : "";
+        const reapBtn = byTestId("btn-resume-reap-stale", alertsHost);
+        if (reapBtn) {
+          reapBtn.addEventListener("click", async () => {
+            try {
+              await apiFetch("/api/claims/reap-stale", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ dry_run: false }) });
+              await loadResumeView();
+            } catch (err) { showGlobalError(err.message); }
+          });
+        }
       }
 
       const host = byTestId("resume-list");
@@ -2955,6 +3403,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
     params.set("sort_order", state.commentsAllSort || "desc");
     if (state.commentsAllIssue) params.set("issue_number", state.commentsAllIssue);
     if (state.commentsAllAuthor) params.set("author", state.commentsAllAuthor);
+    if (state.commentsAllTag) params.set("tag", state.commentsAllTag);
     if (state.commentsAllSearch) params.set("search", state.commentsAllSearch);
     if (state.commentsAllIncludeArchived) params.set("include_archived", "true");
     try {
@@ -3150,6 +3599,80 @@ _SPA_HTML = r"""<!DOCTYPE html>
     byTestId("detail-claimed-by").textContent = issue.claimed_by || "-";
     byTestId("detail-claimed-at").textContent = issue.claimed_at ? fmtTsSec(issue.claimed_at) : "-";
     byTestId("detail-claimed-at").title = issue.claimed_at || "";
+    const leaseEl = byTestId("detail-claim-expires");
+    if (leaseEl) {
+      leaseEl.textContent = issue.claim_expires_at
+        ? `${fmtTsSec(issue.claim_expires_at)}${issue.is_claim_stale ? " [STALE]" : ""}`
+        : "-";
+    }
+    const revEl = byTestId("detail-review-state");
+    if (revEl) {
+      revEl.textContent = issue.review_state || "none";
+      revEl.className = `badge ${issue.review_state === "approved" ? "status-resolved" : (issue.review_state === "changes_requested" ? "status-blocked" : "")}`;
+    }
+    const remEl = byTestId("detail-remote-link");
+    if (remEl) {
+      const rl = issue.remote_link;
+      if (rl && rl.provider && rl.repo) {
+        const lbl = `${rl.provider}:${rl.repo}#${rl.number || ""}`;
+        remEl.innerHTML = rl.url
+          ? `<a class="clickable-link" href="${esc(rl.url)}" target="_blank" rel="noopener noreferrer">${esc(lbl)}</a>`
+          : esc(lbl);
+      } else {
+        remEl.textContent = "-";
+      }
+    }
+    const isRepoSingleton = issue.issue_type === "repo";
+    ["btn-close-issue", "btn-archive-issue", "btn-delete-issue"].forEach((tid) => {
+      const b = byTestId(tid);
+      if (b) b.disabled = isRepoSingleton;
+    });
+    const hbBtn = byTestId("btn-heartbeat-issue");
+    if (hbBtn) hbBtn.disabled = issue.status !== "in_progress";
+    const scopesHost = byTestId("detail-scopes-list");
+    const scopesInp = byTestId("detail-scopes-input");
+    const scopesBadge = byTestId("detail-scopes-conflict-badge");
+    const scopesArr = Array.isArray(issue.file_scopes) ? issue.file_scopes : [];
+    if (scopesHost) {
+      scopesHost.innerHTML = scopesArr.length
+        ? scopesArr.map((s) => `<span class="scope-pill">${esc(s)}</span>`).join("")
+        : `<span style="color:var(--muted); font-size:12px;">none</span>`;
+    }
+    if (scopesInp) scopesInp.value = scopesArr.join(", ");
+    if (scopesBadge) scopesBadge.classList.add("hidden");
+    if (scopesArr.length && scopesBadge) {
+      apiFetch(`/api/issues/${issue.number}/scope-conflicts`).then((cf) => {
+        if (state.currentIssue && state.currentIssue.number === issue.number && cf && cf.conflict_count > 0) {
+          scopesBadge.textContent = `OVERLAP (${cf.conflict_count})`;
+          scopesBadge.classList.remove("hidden");
+        }
+      }).catch(() => {});
+    }
+    const baBar = byTestId("detail-before-after-bar");
+    const baHost = byTestId("detail-before-after-buttons");
+    const baPairs = Array.isArray(issue.before_after_pairs) ? issue.before_after_pairs : [];
+    if (baBar && baHost) {
+      baHost.innerHTML = "";
+      if (baPairs.length > 0) {
+        baBar.classList.remove("hidden");
+        baPairs.forEach((pair, idx) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "btn btn-sm btn-primary";
+          btn.setAttribute("data-testid", `btn-compare-pair-${idx}`);
+          btn.textContent = `Compare: ${pair.label || `Pair #${idx + 1}`}`;
+          btn.addEventListener("click", () => {
+            openImageLightbox(pair.before.src, pair.label || "Before / After Comparison", {
+              comparePair: pair,
+              startCompare: true,
+            });
+          });
+          baHost.appendChild(btn);
+        });
+      } else {
+        baBar.classList.add("hidden");
+      }
+    }
     byTestId("detail-status-select").value = issue.status;
     byTestId("detail-type-select").value = issue.issue_type;
 
@@ -3306,6 +3829,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
     loadGitHookStatus();
     // Dependency DAG SVG
     loadDependencyGraph(issue.number);
+    // Review Gate & Verification Ledger
+    renderReviewSection(issue);
+    renderVerificationsSection(issue);
 
     // Comments
     let preservedCommentDraft = null;
@@ -3340,7 +3866,10 @@ _SPA_HTML = r"""<!DOCTYPE html>
         preservedAppendError = activeAppErr.textContent;
       }
     }
-    const allComments = issue.comments || [];
+    const rawAllComments = issue.comments || [];
+    const allComments = state.issueCommentsTag
+      ? rawAllComments.filter((c) => Array.isArray(c.tags) && c.tags.includes(state.issueCommentsTag))
+      : rawAllComments;
     const totalComments = allComments.length;
     const perPageVal = state.issueCommentsPerPage === "all" ? Math.max(totalComments, 1) : Math.max(1, Number(state.issueCommentsPerPage) || 10);
     const totalCommentPages = Math.max(1, Math.ceil(totalComments / perPageVal));
@@ -4403,7 +4932,173 @@ _SPA_HTML = r"""<!DOCTYPE html>
       showStatsView({ skipHash: true });
       return true;
     }
+    if (h === "#/ops") {
+      showOpsView({ skipHash: true });
+      return true;
+    }
     return false;
+  }
+
+  function renderReviewSection(issue) {
+    const badge = byTestId("review-gate-badge");
+    const list = byTestId("review-history-list");
+    const rstate = issue.review_state || "none";
+    if (badge) {
+      badge.textContent = rstate;
+      badge.className = `badge ${rstate === "approved" ? "status-resolved" : (rstate === "changes_requested" ? "status-blocked" : (rstate === "pending" ? "status-in_review" : ""))}`;
+    }
+    if (!list) return;
+    const revs = Array.isArray(issue.reviews) ? issue.reviews : [];
+    if (!revs.length) {
+      list.innerHTML = `<span style="color:var(--muted);">No review events recorded yet.</span>`;
+      return;
+    }
+    list.innerHTML = revs.map((r) => `
+      <div style="padding:4px 0; border-top:1px solid var(--border);" data-testid="review-item-${r.id}">
+        <strong>${esc(r.action)}</strong> by <strong>${esc(r.actor)}</strong>
+        <span class="mono" style="color:var(--muted);">${esc(fmtTsSec(r.created_at))}</span>
+        ${r.note ? `&mdash; ${esc(r.note)}` : ""}
+      </div>
+    `).join("");
+  }
+
+  function renderVerificationsSection(issue) {
+    const list = byTestId("verifications-list");
+    if (!list) return;
+    const recs = Array.isArray(issue.verifications) ? issue.verifications : [];
+    if (!recs.length) {
+      list.innerHTML = `<div style="color:var(--muted); font-size:12px;">No verification runs recorded yet.</div>`;
+      return;
+    }
+    list.innerHTML = recs.map((v) => `
+      <div class="rel-row" data-testid="verification-item-${v.id}">
+        <span>
+          <span class="badge ${v.exit_code === 0 ? "status-resolved" : "status-blocked"}">${esc(v.status)} (exit=${esc(v.exit_code)})</span>
+          <code class="mono" style="margin-left:6px;">${esc(v.command)}</code>
+          ${v.excerpt ? `<span style="font-size:12px; color:var(--muted); margin-left:6px;">${esc(String(v.excerpt).slice(0, 120))}</span>` : ""}
+        </span>
+        <span class="mono" style="font-size:11px; color:var(--muted);">${esc(v.actor)} &bull; ${esc(fmtTsSec(v.created_at))}</span>
+      </div>
+    `).join("");
+  }
+
+  async function openCompactContextModal(issueNumber) {
+    const modal = byTestId("compact-context-modal");
+    const maxInp = byTestId("compact-context-max-tokens");
+    const maxTokens = Math.max(100, Math.min(32000, Number(maxInp && maxInp.value) || 1500));
+    try {
+      const data = await apiFetch(`/api/issues/${issueNumber}/context?compact=true&max_tokens=${maxTokens}`);
+      byTestId("compact-context-title").textContent = `Compact LLM Context — #${issueNumber}`;
+      byTestId("compact-context-stats").textContent = `Estimated tokens: ${data.estimated_tokens} / ${data.max_tokens} | Truncated: ${data.truncated ? "yes" : "no"}`;
+      byTestId("compact-context-body").textContent = data.markdown || "";
+      if (modal) modal.classList.remove("hidden");
+    } catch (err) {
+      showGlobalError(err.message);
+    }
+  }
+
+  function renderOpsDoctor(doc) {
+    const badge = byTestId("ops-doctor-badge");
+    const host = byTestId("ops-doctor-checks");
+    if (badge) {
+      const h = String(doc.health || "unknown");
+      badge.textContent = h.toUpperCase();
+      badge.className = `badge ${h === "healthy" ? "status-resolved" : (h === "warning" ? "status-on_hold" : "status-blocked")}`;
+    }
+    if (host) {
+      const chks = doc.checks || [];
+      host.innerHTML = chks.map((c) => `
+        <div style="padding:3px 0; border-bottom:1px solid var(--border);">
+          <strong class="mono">[${esc(String(c.status || "").toUpperCase())}]</strong>
+          <strong>${esc(c.name)}</strong>: ${esc(c.message)}
+        </div>
+      `).join("") + ((doc.fixes_applied && doc.fixes_applied.length)
+        ? `<div style="margin-top:6px; color:var(--accent);"><strong>Fixes applied:</strong> ${esc(doc.fixes_applied.join("; "))}</div>`
+        : "");
+    }
+  }
+
+  function renderOpsTemplates(tpls) {
+    const cnt = byTestId("ops-templates-count");
+    const host = byTestId("ops-templates-list");
+    if (cnt) cnt.textContent = String((tpls || []).length);
+    if (!host) return;
+    if (!tpls || !tpls.length) {
+      host.innerHTML = `<div style="color:var(--muted);">No workspace templates yet. Click Seed 4 Built-Ins or create one below.</div>`;
+      return;
+    }
+    host.innerHTML = "";
+    for (const t of tpls) {
+      const row = document.createElement("div");
+      row.className = "rel-row";
+      row.setAttribute("data-testid", `ops-template-item-${t.name}`);
+      row.innerHTML = `
+        <span><strong class="mono">${esc(t.name)}</strong> <span class="badge">${esc(t.issue_type)}</span> <span style="color:var(--muted);">${esc(t.description || "")}</span></span>
+        <button type="button" class="btn btn-sm btn-danger" data-testid="btn-ops-template-del-${esc(t.name)}">Del</button>
+      `;
+      byTestId(`btn-ops-template-del-${t.name}`, row).addEventListener("click", async () => {
+        try {
+          await apiFetch(`/api/templates/${encodeURIComponent(t.name)}`, { method: "DELETE" });
+          await loadOpsView();
+        } catch (err) { showGlobalError(err.message); }
+      });
+      host.appendChild(row);
+    }
+  }
+
+  async function loadOpsView() {
+    clearGlobalError();
+    try {
+      const [repoRes, docRes, ledRes, mdRes, gcRes, tplRes, remRes, metaRes] = await Promise.all([
+        apiFetch("/api/repo"),
+        apiFetch("/api/doctor"),
+        apiFetch("/api/ledger/status"),
+        apiFetch("/api/merge-driver/status"),
+        apiFetch("/api/gc/report"),
+        apiFetch("/api/templates"),
+        apiFetch("/api/remote/status"),
+        apiFetch("/api/meta"),
+      ]);
+      const repoEl = byTestId("ops-repo-status");
+      if (repoEl) {
+        if (repoRes && repoRes.issue) {
+          repoEl.innerHTML = `Active singleton: <strong class="mono">${esc(repoRes.issue.display_id)}</strong> &mdash; ${esc(repoRes.issue.summary)} (${esc((repoRes.issue.comments || []).length)} comments)`;
+        } else {
+          repoEl.textContent = "No singleton 'repo' Captain's Log created yet. Click below to initialize it.";
+        }
+      }
+      renderOpsDoctor(docRes || {});
+      const ledBadge = byTestId("ops-ledger-badge");
+      const ledEl = byTestId("ops-ledger-status");
+      if (ledBadge) {
+        const st = ledRes && ledRes.in_sync ? "in-sync" : (ledRes && ledRes.exists ? "stale" : "missing");
+        ledBadge.textContent = st;
+        ledBadge.className = `badge ${st === "in-sync" ? "status-resolved" : "status-on_hold"}`;
+      }
+      if (ledEl) {
+        ledEl.textContent = `Ledger records: ${(ledRes && ledRes.actual_records) || 0}/${(ledRes && ledRes.expected_records) || 0} | Git merge driver: ${(mdRes && mdRes.installed) ? "INSTALLED" : "not installed"}`;
+      }
+      const gcBadge = byTestId("ops-gc-badge");
+      const gcEl = byTestId("ops-gc-status");
+      if (gcBadge) gcBadge.textContent = `${(gcRes && gcRes.total_mb) || 0} MB`;
+      if (gcEl) {
+        gcEl.textContent = `DB + Assets: ${(gcRes && gcRes.total_mb) || 0} MB | Duplicate assets: ${(gcRes && gcRes.duplicate_asset_count) || 0} | Orphan files: ${((gcRes && gcRes.orphan_disk_files) || []).length}`;
+      }
+      renderOpsTemplates((tplRes && tplRes.templates) || []);
+      const remCnt = byTestId("ops-remote-count");
+      const remList = byTestId("ops-remote-list");
+      const remIssues = (remRes && remRes.issues) || [];
+      if (remCnt) remCnt.textContent = `${remIssues.length} linked`;
+      if (remList) {
+        remList.innerHTML = remIssues.length
+          ? remIssues.map((it) => `<div><strong class="mono">${esc(it.display_id)}</strong> &harr; ${esc(it.remote_link.provider)}:${esc(it.remote_link.repo)}#${esc(it.remote_link.number)}</div>`).join("")
+          : `<div style="color:var(--muted);">No remote GitHub/GitLab links yet.</div>`;
+      }
+      const upgVer = byTestId("ops-upgrade-version");
+      if (upgVer && metaRes && metaRes.version) upgVer.textContent = `v${metaRes.version}`;
+    } catch (err) {
+      showGlobalError(err.message);
+    }
   }
 
   function closeLiveSync() {
@@ -4688,7 +5383,221 @@ _SPA_HTML = r"""<!DOCTYPE html>
     byTestId("nav-comments").addEventListener("click", () => showCommentsView());
     byTestId("nav-resume").addEventListener("click", () => showResumeView());
     byTestId("nav-stats").addEventListener("click", () => showStatsView());
+    byTestId("nav-ops").addEventListener("click", () => showOpsView());
     byTestId("btn-back-to-list").addEventListener("click", () => showListView());
+
+    // Ops View actions
+    byTestId("btn-ops-refresh").addEventListener("click", () => loadOpsView());
+    byTestId("btn-ops-repo-ensure").addEventListener("click", async () => {
+      try {
+        const res = await apiFetch("/api/repo/ensure", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) });
+        if (res && res.issue) openIssueDetail(res.issue.number);
+      } catch (err) { showGlobalError(err.message); }
+    });
+    byTestId("btn-ops-doctor-run").addEventListener("click", async () => {
+      try { renderOpsDoctor(await apiFetch("/api/doctor")); } catch (err) { showGlobalError(err.message); }
+    });
+    byTestId("btn-ops-doctor-fix").addEventListener("click", async () => {
+      try {
+        renderOpsDoctor(await apiFetch("/api/doctor/fix", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) }));
+        await loadOpsView();
+      } catch (err) { showGlobalError(err.message); }
+    });
+    byTestId("btn-ops-ledger-sync").addEventListener("click", async () => {
+      try {
+        await apiFetch("/api/ledger/sync", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) });
+        await loadOpsView();
+      } catch (err) { showGlobalError(err.message); }
+    });
+    byTestId("btn-ops-ledger-rebuild").addEventListener("click", async () => {
+      try {
+        await apiFetch("/api/ledger/rebuild", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) });
+        await loadOpsView();
+      } catch (err) { showGlobalError(err.message); }
+    });
+    byTestId("btn-ops-merge-driver-install").addEventListener("click", async () => {
+      try {
+        await apiFetch("/api/merge-driver/install", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) });
+        await loadOpsView();
+      } catch (err) { showGlobalError(err.message); }
+    });
+    byTestId("btn-ops-merge-driver-remove").addEventListener("click", async () => {
+      try {
+        await apiFetch("/api/merge-driver", { method: "DELETE" });
+        await loadOpsView();
+      } catch (err) { showGlobalError(err.message); }
+    });
+    const runOpsGc = async (dryRun) => {
+      const bVal = byTestId("ops-gc-budget-input").value.trim();
+      const payload = { dry_run: dryRun };
+      if (bVal) payload.budget_mb = Number(bVal);
+      try {
+        const res = await apiFetch("/api/gc/run", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+        byTestId("ops-gc-status").textContent = `${dryRun ? "Dry-run" : "GC done"}: deduped=${res.deduped_count}, pruned=${res.pruned_orphan_count}, freed=${res.bytes_freed} bytes, total=${(res.after && res.after.total_mb) || 0} MB`;
+        byTestId("ops-gc-badge").textContent = `${(res.after && res.after.total_mb) || 0} MB`;
+      } catch (err) { showGlobalError(err.message); }
+    };
+    byTestId("btn-ops-gc-dry").addEventListener("click", () => runOpsGc(true));
+    byTestId("btn-ops-gc-run").addEventListener("click", () => runOpsGc(false));
+    byTestId("btn-ops-template-seed").addEventListener("click", async () => {
+      try {
+        await apiFetch("/api/templates/seed", { method: "POST" });
+        await loadOpsView();
+      } catch (err) { showGlobalError(err.message); }
+    });
+    byTestId("btn-ops-template-create").addEventListener("click", async () => {
+      const name = byTestId("ops-template-name-input").value.trim();
+      const issue_type = byTestId("ops-template-type-select").value;
+      const description = byTestId("ops-template-desc-input").value.trim();
+      if (!name) { showGlobalError("Template name is required."); return; }
+      try {
+        await apiFetch("/api/templates", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name, issue_type, description }),
+        });
+        byTestId("ops-template-name-input").value = "";
+        byTestId("ops-template-desc-input").value = "";
+        await loadOpsView();
+      } catch (err) { showGlobalError(err.message); }
+    });
+    byTestId("btn-ops-changelog-gen").addEventListener("click", async () => {
+      const params = new URLSearchParams();
+      const since = byTestId("ops-changelog-since").value.trim();
+      const ms = byTestId("ops-changelog-milestone").value.trim();
+      const incOpen = Boolean(byTestId("ops-changelog-include-open").checked);
+      if (since) params.set("since", since);
+      if (ms) params.set("milestone", ms);
+      if (incOpen) params.set("include_open", "true");
+      try {
+        const res = await apiFetch(`/api/changelog?${params.toString()}`);
+        const pre = byTestId("ops-changelog-output");
+        pre.textContent = res.markdown || "";
+        pre.classList.remove("hidden");
+      } catch (err) { showGlobalError(err.message); }
+    });
+    byTestId("btn-ops-changelog-copy").addEventListener("click", () => {
+      copyCommentUidToClipboard(byTestId("ops-changelog-output").textContent || "", byTestId("btn-ops-changelog-copy"));
+    });
+    byTestId("btn-ops-remote-link").addEventListener("click", async () => {
+      const num = byTestId("ops-remote-issue-input").value.trim().replace(/^#/, "");
+      const provider = byTestId("ops-remote-provider-select").value;
+      const repo = byTestId("ops-remote-repo-input").value.trim();
+      const remote_number = byTestId("ops-remote-num-input").value.trim();
+      if (!num || !repo || !remote_number) { showGlobalError("Provide #N, owner/repo, and remote #."); return; }
+      try {
+        await apiFetch("/api/remote/link", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ issue_number: num, provider, repo, remote_issue_number: remote_number }),
+        });
+        byTestId("ops-remote-issue-input").value = "";
+        byTestId("ops-remote-num-input").value = "";
+        await loadOpsView();
+      } catch (err) { showGlobalError(err.message); }
+    });
+    byTestId("btn-ops-upgrade-check").addEventListener("click", async () => {
+      const stEl = byTestId("ops-upgrade-status");
+      if (stEl) stEl.textContent = "Checking latest GitHub release...";
+      try {
+        const info = await apiFetch("/api/upgrade/check");
+        if (stEl) {
+          stEl.textContent = `Installed: v${info.current_version} | Latest: v${info.latest_version} (${info.update_available ? "UPDATE AVAILABLE" : "up to date"})`;
+        }
+      } catch (err) {
+        if (stEl) stEl.textContent = `Check failed: ${err.message}`;
+      }
+    });
+
+    // Lightbox Before/After comparison controls (#9)
+    byTestId("lightbox-compare-toggle").addEventListener("click", () => {
+      if (!state.lightboxComparePair) return;
+      state.lightboxCompareActive = !state.lightboxCompareActive;
+      _renderLightboxMode();
+    });
+    byTestId("lightbox-compare-mode").addEventListener("change", () => _renderLightboxMode());
+    byTestId("lightbox-compare-slider").addEventListener("input", (e) => {
+      _applyLightboxComparePercent(e.target.value);
+    });
+
+    // Compact Context modal controls (#10)
+    byTestId("btn-compact-context").addEventListener("click", () => {
+      if (state.currentIssue) openCompactContextModal(state.currentIssue.number);
+    });
+    byTestId("btn-compact-context-reload").addEventListener("click", () => {
+      if (state.currentIssue) openCompactContextModal(state.currentIssue.number);
+    });
+    byTestId("btn-compact-context-copy").addEventListener("click", () => {
+      copyCommentUidToClipboard(byTestId("compact-context-body").textContent || "", byTestId("btn-compact-context-copy"));
+    });
+    byTestId("btn-close-compact-context").addEventListener("click", () => {
+      byTestId("compact-context-modal").classList.add("hidden");
+    });
+
+    // Detail Heartbeat, File Scopes, Review Gate, Verification Ledger, Tag Filter
+    byTestId("btn-heartbeat-issue").addEventListener("click", async () => {
+      if (!state.currentIssue) return;
+      try {
+        const updated = await apiFetch(`/api/issues/${state.currentIssue.number}/heartbeat`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ttl: "30m" }),
+        });
+        renderIssueDetail(updated);
+      } catch (err) { showGlobalError(err.message); }
+    });
+    byTestId("btn-save-scopes").addEventListener("click", async () => {
+      if (!state.currentIssue) return;
+      const raw = byTestId("detail-scopes-input").value.trim();
+      const scopes = raw ? raw.split(",").map((s) => s.trim()).filter(Boolean) : [];
+      try {
+        const updated = await apiFetch(`/api/issues/${state.currentIssue.number}/scopes`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode: "set", file_scopes: scopes }),
+        });
+        renderIssueDetail(updated);
+      } catch (err) { showGlobalError(err.message); }
+    });
+    const submitReviewAction = async (action) => {
+      if (!state.currentIssue) return;
+      const note = byTestId("review-note-input").value.trim();
+      try {
+        const updated = await apiFetch(`/api/issues/${state.currentIssue.number}/review`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action, note, move_to_in_progress: action === "changes_requested" }),
+        });
+        byTestId("review-note-input").value = "";
+        renderIssueDetail(updated);
+      } catch (err) { showGlobalError(err.message); }
+    };
+    byTestId("btn-review-request").addEventListener("click", () => submitReviewAction("request"));
+    byTestId("btn-review-approve").addEventListener("click", () => submitReviewAction("approve"));
+    byTestId("btn-review-changes").addEventListener("click", () => submitReviewAction("changes_requested"));
+    byTestId("btn-record-verification").addEventListener("click", async () => {
+      if (!state.currentIssue) return;
+      const command = byTestId("verify-cmd-input").value.trim();
+      const exit_code = Number(byTestId("verify-exit-input").value);
+      const excerpt = byTestId("verify-excerpt-input").value.trim();
+      if (!command) { showGlobalError("Verification command is required."); return; }
+      try {
+        await apiFetch(`/api/issues/${state.currentIssue.number}/verifications`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ command, exit_code, excerpt }),
+        });
+        byTestId("verify-cmd-input").value = "";
+        byTestId("verify-exit-input").value = "0";
+        byTestId("verify-excerpt-input").value = "";
+        await openIssueDetail(state.currentIssue.number, { preserveTransient: true });
+      } catch (err) { showGlobalError(err.message); }
+    });
+    byTestId("issue-comments-tag-filter").addEventListener("change", (e) => {
+      state.issueCommentsTag = e.target.value || "";
+      state.issueCommentsPage = 1;
+      if (state.currentIssue) renderIssueDetail(state.currentIssue);
+    });
 
     byTestId("btn-resume-refresh").addEventListener("click", () => loadResumeView());
     byTestId("resume-include-closed").addEventListener("change", () => loadResumeView());
@@ -4766,6 +5675,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
       state.commentsAllSearch = byTestId("comments-all-search").value.trim();
       state.commentsAllIssue = byTestId("comments-all-issue-filter").value.trim();
       state.commentsAllAuthor = byTestId("comments-all-author-filter").value.trim();
+      const tagSel = byTestId("comments-all-tag-filter");
+      state.commentsAllTag = tagSel ? tagSel.value : "";
       state.commentsAllSort = byTestId("comments-all-sort-select").value || "desc";
       state.commentsAllPerPage = Number(byTestId("comments-all-per-page").value) || 10;
       state.commentsAllIncludeArchived = Boolean(byTestId("comments-all-include-archived").checked);
@@ -4796,6 +5707,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
       byTestId("comments-all-search").value = "";
       byTestId("comments-all-issue-filter").value = "";
       byTestId("comments-all-author-filter").value = "";
+      const tagSel = byTestId("comments-all-tag-filter");
+      if (tagSel) tagSel.value = "";
       byTestId("comments-all-sort-select").value = "desc";
       byTestId("comments-all-per-page").value = "10";
       byTestId("comments-all-include-archived").checked = false;
@@ -5196,6 +6109,23 @@ _SPA_HTML = r"""<!DOCTYPE html>
       byTestId("create-priority-select").value = "medium";
       byTestId("create-type-select").value = defaultType;
       byTestId("create-labels-input").value = "";
+      const scopesEl = byTestId("create-scopes-input");
+      if (scopesEl) scopesEl.value = "";
+      const simBanner = byTestId("create-similar-banner");
+      if (simBanner) { simBanner.innerHTML = ""; simBanner.classList.add("hidden"); }
+      const tplSel = byTestId("create-template-select");
+      if (tplSel) {
+        tplSel.innerHTML = `<option value="">(none)</option>`;
+        apiFetch("/api/templates").then((res) => {
+          const tpls = (res && res.templates) || [];
+          for (const t of tpls) {
+            const opt = document.createElement("option");
+            opt.value = t.name;
+            opt.textContent = `${t.name} (${t.issue_type}/${t.priority})`;
+            tplSel.appendChild(opt);
+          }
+        }).catch(() => {});
+      }
       byTestId("create-assignee-input").value = "";
       byTestId("create-reporter-input").value = "";
       byTestId("create-milestone-input").value = "";
@@ -5211,6 +6141,22 @@ _SPA_HTML = r"""<!DOCTYPE html>
       byTestId("create-validation-error").classList.add("hidden");
       byTestId("create-issue-modal").classList.remove("hidden");
     }
+    byTestId("create-summary-input").addEventListener("input", () => {
+      if (state.similarCheckTimer) clearTimeout(state.similarCheckTimer);
+      const q = byTestId("create-summary-input").value.trim();
+      const banner = byTestId("create-similar-banner");
+      if (!banner) return;
+      if (q.length < 4) { banner.innerHTML = ""; banner.classList.add("hidden"); return; }
+      state.similarCheckTimer = setTimeout(async () => {
+        try {
+          const res = await apiFetch(`/api/issues/similar?q=${encodeURIComponent(q)}&limit=3`);
+          const matches = (res && res.matches) || [];
+          if (!matches.length) { banner.innerHTML = ""; banner.classList.add("hidden"); return; }
+          banner.innerHTML = `<strong>Possible duplicates / related issues:</strong> ` + matches.map((m) => `<span class="mono">${esc(m.display_id)}</span> ${esc(m.summary)} (${esc(m.score)})`).join(" &bull; ");
+          banner.classList.remove("hidden");
+        } catch (_) {}
+      }, 250);
+    });
     byTestId("btn-new-issue").addEventListener("click", () => openCreateModal("task"));
     byTestId("btn-new-todo").addEventListener("click", () => openCreateModal("todo"));
     byTestId("btn-create-cancel").addEventListener("click", () => {
@@ -5232,13 +6178,17 @@ _SPA_HTML = r"""<!DOCTYPE html>
         ? [{ relation_type: byTestId("create-rel-type-select").value, target_number: relTarget }]
         : [];
       const labelsRaw = byTestId("create-labels-input").value.trim();
+      const scopesRaw = byTestId("create-scopes-input") ? byTestId("create-scopes-input").value.trim() : "";
+      const tplVal = byTestId("create-template-select") ? byTestId("create-template-select").value.trim() : "";
       const payload = {
         summary: byTestId("create-summary-input").value,
         description: editors["create-desc"].getValue(),
         status: byTestId("create-status-select").value,
-        priority: byTestId("create-priority-select").value,
-        issue_type: byTestId("create-type-select").value,
+        priority: tplVal ? null : byTestId("create-priority-select").value,
+        issue_type: tplVal ? null : byTestId("create-type-select").value,
         labels: labelsRaw ? labelsRaw.split(",").map((s) => s.trim()).filter(Boolean) : [],
+        file_scopes: scopesRaw ? scopesRaw.split(",").map((s) => s.trim()).filter(Boolean) : [],
+        template: tplVal || null,
         assignee: byTestId("create-assignee-input").value.trim() || null,
         reporter: byTestId("create-reporter-input").value.trim() || null,
         milestone: byTestId("create-milestone-input").value.trim() || null,
@@ -5331,8 +6281,19 @@ _SPA_HTML = r"""<!DOCTYPE html>
     });
     byTestId("btn-close-issue").addEventListener("click", async () => {
       if (!state.currentIssue) return;
+      const gChk = Boolean(byTestId("close-gate-checklist")?.checked);
+      const gVer = Boolean(byTestId("close-gate-verify")?.checked);
+      const gApp = Boolean(byTestId("close-gate-approved")?.checked);
       try {
-        const updated = await apiFetch(`/api/issues/${state.currentIssue.number}/close`, { method: "POST" });
+        const updated = await apiFetch(`/api/issues/${state.currentIssue.number}/close`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            require_checklist_complete: gChk,
+            require_green_verify: gVer,
+            require_approved: gApp,
+          }),
+        });
         renderIssueDetail(updated);
         syncOpenEditForm(updated);
       } catch (err) {
@@ -5630,7 +6591,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
         : `/api/issues/${state.currentIssue.number}/comments`;
       let createdComment = null;
       try {
-        const postPayload = { body, author };
+        const selectedTags = qsa(".comment-tag-cb:checked").map((cb) => cb.value);
+        const includeDiffStat = Boolean(byTestId("comment-diff-stat-checkbox")?.checked);
+        const postPayload = { body, author, tags: selectedTags, include_diff_stat: includeDiffStat };
         if (targetStatus) postPayload.status = targetStatus;
         if (shaInp && shaInp.value.trim()) postPayload.commit_sha = shaInp.value.trim();
         if (branchInp && branchInp.value.trim()) postPayload.git_branch = branchInp.value.trim();
@@ -5658,6 +6621,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
         );
         editors["new-comment"].clear();
         clearTraceInputs();
+        qsa(".comment-tag-cb").forEach((cb) => { cb.checked = false; });
+        const dsCb = byTestId("comment-diff-stat-checkbox");
+        if (dsCb) dsCb.checked = false;
         if (syncCb) syncCb.checked = false;
         if (statusSel) statusSel.value = "";
         await openIssueDetail(state.currentIssue.number, { highlightCommentId: createdComment.id });
@@ -5880,6 +6846,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
       if (e.key === "Escape") {
         const lb = byTestId("image-lightbox-modal");
         if (lb && !lb.classList.contains("hidden")) closeImageLightbox();
+        const cc = byTestId("compact-context-modal");
+        if (cc && !cc.classList.contains("hidden")) cc.classList.add("hidden");
         const cp = byTestId("command-palette-modal");
         if (cp && !cp.classList.contains("hidden")) cp.classList.add("hidden");
         const sv = byTestId("save-view-modal");
