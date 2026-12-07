@@ -1002,7 +1002,7 @@ def build_self_learn_payload() -> dict[str, Any]:
             "always_use_json": "Always pass `--json` on CLI calls so outputs and errors parse deterministically.",
             "non_interactive": "Never expect interactive prompts or pass `--editor` (which is strictly for human terminal editing); pass `--yes` for deletes and `--body-file` / `--stdin` / `--description-file` / `--description-stdin` for multi-line rich text.",
             "never_force_foreign_dirs": "If `--init` or any command fails with `foreign_directory` or `invalid_provenance` (exit 1), stop and ask the user or target a clean `--data-dir` path.",
-            "never_modify_itrack_source": "NEVER modify, edit, patch, rewrite, or touch any source code, entrypoints (itrack.py, itrack-server.py), itrack_core modules/eggs, or internal files of this iTrack issue-tracking system at all—treat iTrack strictly as an immutable tool and operate it solely through itrack.py CLI commands.",
+            "never_modify_itrack_source": "NEVER modify, edit, patch, rewrite, or touch any source code, entrypoints (itrack.py, itrack-server.py), itrack_core modules/eggs, or internal files of this iTrack issue-tracking system at all—even if you encounter a bug, edge case, or missing feature in iTrack itself. Treat iTrack strictly as an immutable read-only tool: ONLY use it via itrack.py CLI / MCP commands and report any iTrack issue to the user.",
             "change_first_check_existing": "Whenever the user asks for ANY work—new change, bug fix, feature, story, epic, subtask, to-do, planning/roadmap breakdown, or continuing existing work—OR when you discover a bug/follow-up mid-task, first check existing issues (`find`, `search`, `list`, `todo list`, `next`) and appropriately update iTrack first: create the right issue type (`bug|feature|task|improvement|todo|epic|story|subtask`) in `open` (or decompose via `subissue add` / `checklist add`), then move active work to `in_progress` (`status <N> in_progress`, `claim <N>`, or `comment add ... --status in_progress`); if an existing issue matches, load it (`context`/`show`), transition it to `in_progress`, and maintain status continuously.",
             "status_lifecycle_first": "Always keep every issue ticket's status lifecycle (`open` -> `in_progress` -> `in_review` | `blocked` | `on_hold` -> `resolved` -> `closed` | `canceled`) synchronized with your work: create new tickets in `open`, move active work to `in_progress` first when starting or resuming (`itrack.py status <N> in_progress --json`, `claim <N>`, or `--status in_progress` on comment commands), and continuously reflect progress via both comments and ticket status changes (`in_review`, `blocked`, `on_hold`, `resolved`, `closed`, `canceled`, or `reopen` -> `in_progress`).",
             "progress_comments_and_attachments": "Update progress on active issues using comments (`comment add`, `comment edit`, `comment append`) with logs, screenshots, or attachments (`--attach`, `--image`, `attachment add`) as needed to maintain issue state.",
@@ -1024,6 +1024,14 @@ def render_self_learn_prompt() -> str:
     """Render comprehensive, self-contained AI agent system/training prompt (`itrack.py --self-learn`)."""
     lines: list[str] = [
         f"# iTrack v{VERSION} — AI Agent Autonomous Operating Prompt (`--self-learn`)",
+        "",
+        "> **CRITICAL — DO NOT MODIFY iTrack SOURCE CODE AT ALL (USE ONLY):**",
+        "> Treat the entire `itrack/` installation (`itrack.py`, `itrack-server.py`, `itrack_core/`, `itrack_core-*.egg`,",
+        "> `itrack-requirements.txt`, `INSTALLATION-INSTRUCTIONS.md`) as a **strictly read-only, immutable external tool**.",
+        "> **NEVER** edit, patch, refactor, rewrite, or touch any file inside `itrack/` — **even if you encounter a bug,",
+        "> edge case, or missing feature in iTrack itself**. ONLY **use** iTrack through its CLI (`itrack.py ... --json`)",
+        "> or MCP (`itrack.py mcp`) commands, apply code changes strictly to the host project being tracked, and report",
+        "> any iTrack bug or limitation to the user.",
         "",
         "## 1. Mission, Mandatory Single Source of Truth & Mental Model",
         "You are operating **iTrack**, a local SQLite + FTS5 + local-asset issue tracker with 100% parity across THREE modes:",
@@ -1319,8 +1327,8 @@ def render_self_learn_prompt() -> str:
         "   - Prefer bundling these notes under a clear `### Caveats, Known Limitations & Notes for Future Work` section inside your closing/milestone `[SYNC-POINT]` comment (or posting a concise comment mid-task when a major gotcha surfaces). Keep it high-signal and respect disk-space discretion—skip empty boilerplate (`no caveats`) when nothing noteworthy applies.",
         "8. **Ensure Host-Project Testing Tools Are Installed (Prompt or Auto-Setup)**:",
         "   - When onboarding onto a host project, automatically inspect its stack (e.g., Web/browser app -> Playwright/Vitest/axe; Android -> JUnit/Roborazzi/Maestro/headless emulator; Python -> pytest/ruff/mypy; Node/TS -> vitest/eslint/tsc) and check which unit, UI, and platform testing tools are missing. Prompt the user with a concise testing-tools setup plan before installing heavy browsers, SDKs, or emulators (or install automatically if the user pre-authorized autonomous setup or for lightweight project-local dev tools), and track test-harness setup inside iTrack.",
-        "9. **Never Modify iTrack System Source Code**:",
-        "   - Do NOT change any source code or packaged files of this iTrack issue-tracking system at all. Apply user-requested code changes only to the target project being tracked, never to iTrack itself.",
+        "9. **Never Modify iTrack System Source Code (Use Only — Zero Exceptions)**:",
+        "   - Do NOT change, edit, or patch any source code or packaged files of this iTrack issue-tracking system at all — **even if you hit a bug, edge case, or missing feature in iTrack itself**. Apply code changes strictly to the target host project being tracked; ONLY use iTrack via CLI/MCP and report any iTrack issue to the user.",
         "",
         "## 8. Multi-Step Autonomous Agent Workflows",
         "- **Plan an Epic -> Stories -> Subtasks -> Checklists Hierarchy**:",
@@ -1373,6 +1381,6 @@ def render_self_learn_prompt() -> str:
         "- NEVER attempt to close, cancel, resolve, archive, delete, or bulk-mutate the singleton `repo` Captain's Log issue (`itrack.py repo`) — it is intentionally ever-open for repo-wide status, releases, and architecture logs.",
         "- NEVER skip migrating existing `TODO.md`, `POTENTIAL.md`, `TASKS.md`, `ROADMAP.md`, or `SYNCPOINT.md` files during first-time Bootstrap Mode drop-in — migrate them cleanly into iTrack and retire/redirect them so iTrack is the sole source of truth.",
         "- NEVER grep or dump whole issue lists blindly when hunting institutional memory — use `itrack.py search \"<DSL>\" --compact --max-tokens 1200 --json` (or `--mode hits` / `--regex` / `--fuzzy` / MCP `itrack_search`) with `tag:decision`, `tag:caveat`, `scope:<path>`, `in:commits`, or `type:repo` for instant, token-efficient answers.",
-        "- NEVER modify, edit, or patch any source code or packaged files of this iTrack system itself at all.",
+        "- NEVER modify, edit, or patch any source code or packaged files of this iTrack system itself at all — even if you encounter a bug or missing feature in iTrack (use it via CLI/MCP only and report any iTrack defect to the user).",
     ]
     return "\n".join(lines) + "\n"

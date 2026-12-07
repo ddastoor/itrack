@@ -478,6 +478,10 @@ A self-contained, drop-in issue tracker designed for **both AI agents and humans
    ```
 
 ### What's New in v{version}
+- **Top-of-Prompt iTrack Immutability Banner in `--self-learn` & Continuation Onboarding (Fixes #37):**
+  - Added a prominent top-of-prompt warning banner immediately before Section 1 of `itrack.py --self-learn`, sharpened `rules.never_modify_itrack_source`, Section `7.9`, Section `9`, and the fenced host-repo Continuation Mode instructions in `itrack_core/onboarding.py` to make it unmistakable that AI agents must **never** edit, patch, or modify any file inside `itrack/` — **even if they encounter a bug, edge case, or missing feature in iTrack itself** — and must only **use** iTrack via CLI/MCP while reporting any iTrack defect to the user.
+
+### Previous Milestone (`v2.2.0`)
 - **Production Hardening & Human/Agent Polish Suite (Items 1–8) — 100% Three-Way CLI ↔ Web GUI ↔ TUI Parity (+ REST API, MCP & `--self-learn`) (Fixes #32, Fixes #33, Fixes #34, Fixes #35):**
   1. **Secret / Credential Leak Guard (`#33`):** Blocks high-confidence secrets (AWS, GitHub, GitLab, OpenAI, Anthropic, Stripe, Slack, Google API keys, PEM private keys, DB URLs with passwords, Bearer JWTs) **by default** on `create`, `edit`, `comment add|edit|append|sync`, `verify record|run`, and UTF-8 text attachments (`ValidationError(code="secret_detected")`), with explicit `--redact-secrets` (`[REDACTED:<KIND>]`) and `--allow-secrets` flags, `secrets scan`, `doctor` secrets audit, Web UI Ops card, TUI Ops `S`, REST `GET /api/secrets/scan`, and MCP `itrack_secrets_scan`.
   2. **Pre-Commit WAL + Ledger + Secret Guard Git Hook (`#33`):** `git-hook install` now installs BOTH fenced `.git/hooks/post-commit` (`git-sync`) AND fenced `.git/hooks/pre-commit` (opt-out via `--no-pre-commit`) running `pre-commit-check --stage-ledger` to checkpoint SQLite WAL, sync & stage `ledger.jsonl`, verify SQLite integrity, and block commits with leaked secrets or corruption when `itrack-issues/` is staged.

@@ -141,7 +141,7 @@ def render_continuation_instructions(
         ONBOARD_BEGIN_MARKER,
         f"## iTrack Issue Tracker — Continuation Mode (v{VERSION})",
         "",
-        f"This repository already has **iTrack** checked in at `{script_ref}` with its checked-in issue database and assets in `{data_ref}/`. You are in **Continuation Mode** (do **NOT** re-download iTrack from `ddastoor/itrack`, and **NEVER** modify, edit, or patch any file inside `{itrack_dir_ref if itrack_dir_ref not in ('', '.') else 'itrack'}/`).",
+        f"This repository already has **iTrack** checked in at `{script_ref}` with its checked-in issue database and assets in `{data_ref}/`. You are in **Continuation Mode** (do **NOT** re-download iTrack from `ddastoor/itrack`, and **NEVER** modify, edit, or patch any file inside `{itrack_dir_ref if itrack_dir_ref not in ('', '.') else 'itrack'}/` — **even if you encounter a bug or missing feature in iTrack itself**; ONLY use iTrack via CLI/MCP and report any iTrack issue to the user).",
         "",
         "### Mandatory First Steps in Every New Session or Fresh Machine",
         f"1. **Self-learn from zero arguments first:** Run `python3 {script_ref}` with **no arguments**, then follow the discovery ladder (`python3 {script_ref} --help` -> `python3 {script_ref} --self-learn`) before operating iTrack.",

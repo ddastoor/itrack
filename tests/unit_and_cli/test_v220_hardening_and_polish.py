@@ -557,6 +557,17 @@ class TestV220Feature8LocalHooksAndSelfLearnParity:
         for snippet in ("pre-commit-check", "secrets scan", "backup restore", "local-hooks.json", "itrack.py inbox", "--expected-updated-at"):
             assert snippet in prompt
 
+        # Top-of-prompt immutability banner appears BEFORE Section 1 and explicitly forbids patching even on bugs
+        banner_idx = prompt.index("CRITICAL — DO NOT MODIFY iTrack SOURCE CODE AT ALL (USE ONLY)")
+        sec1_idx = prompt.index("## 1. Mission")
+        assert banner_idx < sec1_idx
+        assert "even if you encounter a bug" in prompt.lower()
+        assert "even if you encounter a bug" in sl_payload["rules"]["never_modify_itrack_source"].lower()
+        from itrack_core.onboarding import render_continuation_instructions
+
+        cont = render_continuation_instructions()
+        assert "even if you encounter a bug" in cont.lower()
+
         opts = build_options_payload()
         assert "inbox" in opts["enums"]["tui_views"]
         assert "desktop_notify" in opts["enums"]["hook_actions"]
