@@ -15,13 +15,19 @@ When a user tells an AI agent in a brand-new project:
 
 The agent executes **Bootstrap Mode** once:
 
-1. **Download and unpack the latest release bundle (`itrack-v2.3.0.zip`) into `./itrack/` at the host project root:**
+1. **Download and unpack the latest release bundle (`itrack-v2.3.1.zip`) into `./itrack/` at the host project root:**
+   > **Important — Do NOT `git clone ddastoor/itrack` into `./itrack/`.** Always download the compiled release zip (`itrack-v*.zip`) from GitHub Releases so you drop in the clean, sourceless `.egg` runtime bundle without nested `.git` history or test suites.
+
    ```bash
+   # Option A (with GitHub CLI `gh`):
    gh release download --repo ddastoor/itrack --pattern 'itrack-v*.zip' --dir .
    unzip -o itrack-v*.zip
    rm -f itrack-v*.zip
+
+   # Option B (without `gh` — pure curl + python3 stdlib):
+   URL=$(curl -fsSL https://api.github.com/repos/ddastoor/itrack/releases/latest | python3 -c "import json,sys; print(next(a['browser_download_url'] for a in json.load(sys.stdin)['assets'] if a['name'].endswith('.zip')))")
+   curl -fsSL -o itrack-latest.zip "$URL" && unzip -o itrack-latest.zip && rm -f itrack-latest.zip
    ```
-   *(Without `gh` CLI: download the latest `itrack-v*.zip` from `https://github.com/ddastoor/itrack/releases/latest` and `unzip` it so `./itrack/itrack.py` exists.)*
 
 2. **Bootstrap self-learning by running `itrack.py` with ZERO arguments FIRST (Mandatory):**
    ```bash

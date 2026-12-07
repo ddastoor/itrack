@@ -685,3 +685,38 @@ class TestCrossVendorAgentErgonomicsV230:
         after = mdc.read_text(encoding="utf-8")
         assert "alwaysApply: true" in after
         assert "BEGIN ITRACK CONTINUATION INSTRUCTIONS" not in after
+
+    def test_upstream_pr_guidance_ubiquitous_fungible_mandate_and_readme_no_clone_v231(self) -> None:
+        from itrack_core.onboarding import render_continuation_instructions
+
+        sl_payload = build_self_learn_payload()
+        default_prompt = render_self_learn_prompt()
+        compact_prompt = render_self_learn_prompt(compact=True)
+        cont = render_continuation_instructions()
+
+        # 1. Upstream repository origin & PR contribution path with English rationale
+        assert "upstream_repo_and_pr_contributions" in sl_payload["rules"]
+        assert "https://github.com/ddastoor/itrack" in sl_payload["rules"]["upstream_repo_and_pr_contributions"]
+        assert "pull request" in sl_payload["rules"]["upstream_repo_and_pr_contributions"].lower()
+        assert "rationale" in sl_payload["rules"]["upstream_repo_and_pr_contributions"].lower()
+        for text in (default_prompt, compact_prompt, cont):
+            assert "https://github.com/ddastoor/itrack" in text
+            assert "pull request" in text.lower()
+            assert "rationale" in text.lower()
+
+        # 2. Ubiquitous, fungible, universal zero-sidecar-file handoff mandate
+        assert "ubiquitous_fungible_universal_handoff" in sl_payload["rules"]
+        uf_rule = sl_payload["rules"]["ubiquitous_fungible_universal_handoff"].lower()
+        for kw in ("ubiquitous", "fungible", "universal", "handoff.md", "potentials.md", "syncpoint.md", "todo.md", "crash"):
+            assert kw in uf_rule, f"Missing '{kw}' in ubiquitous_fungible_universal_handoff rule"
+        for text in (default_prompt, compact_prompt, cont):
+            low = text.lower()
+            for kw in ("ubiquitous", "fungible", "universal", "handoff.md", "potentials.md", "syncpoint.md", "todo.md", "crash"):
+                assert kw in low, f"Missing '{kw}' in prompt/onboarding text"
+
+        # 3. README.md & INSTALLATION-INSTRUCTIONS.md prevent git clone and provide curl fallback
+        repo_root = Path(__file__).resolve().parents[2]
+        for doc_name in ("README.md", "INSTALLATION-INSTRUCTIONS.md"):
+            doc_txt = (repo_root / doc_name).read_text(encoding="utf-8")
+            assert "do not `git clone ddastoor/itrack`" in doc_txt.lower()
+            assert "api.github.com/repos/ddastoor/itrack/releases/latest" in doc_txt
