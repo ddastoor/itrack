@@ -84,7 +84,23 @@ def test_v160_lightbox_resume_view_and_onboard_panel_e2e(
     page.get_by_test_id("btn-close-lightbox").click()
     expect(page.get_by_test_id("image-lightbox-modal")).to_be_hidden()
 
-    # 4. Verify Two-Mode Repo Onboarding panel inside Features / Help modal (#12)
+    # 4. Verify Web UI comment composer custom GitLab commit/release URL inputs (#16)
+    page.get_by_test_id("comment-commit-sha-input").fill("d" * 40)
+    page.get_by_test_id("comment-git-branch-input").fill("release/2.0")
+    page.get_by_test_id("comment-release-tag-input").fill("v2.0.0")
+    page.get_by_test_id("comment-release-status-select").select_option("released")
+    page.get_by_test_id("comment-commit-url-input").fill("https://gitlab.example.com/acme/app/-/commit/" + "d" * 40)
+    page.get_by_test_id("comment-release-url-input").fill("https://gitlab.example.com/acme/app/-/releases/v2.0.0")
+    page.locator('#new-comment-host [contenteditable="true"]').fill("Released v2.0.0 on GitLab.")
+    page.get_by_test_id("btn-add-comment").click()
+    expect(page.get_by_test_id("comment-trace-tag-2")).to_have_attribute(
+        "href", "https://gitlab.example.com/acme/app/-/releases/v2.0.0"
+    )
+    expect(page.get_by_test_id("comment-trace-sha-2")).to_have_attribute(
+        "href", "https://gitlab.example.com/acme/app/-/commit/" + "d" * 40
+    )
+
+    # 5. Verify Two-Mode Repo Onboarding panel inside Features / Help modal (#12)
     page.get_by_test_id("nav-features").click()
     expect(page.get_by_test_id("features-view")).to_be_visible()
     expect(page.get_by_test_id("features-onboard-panel")).to_be_visible()

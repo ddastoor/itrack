@@ -16,10 +16,13 @@ from itrack_core import (
     ConflictError,
     IssueStore,
     create_app,
+    derive_vcs_traceability_urls,
     detect_caller_surface,
     format_osc8_link,
     init_workspace,
+    inspect_git_head,
     install_repo_onboarding,
+    parse_vcs_repo_url,
     render_rich_html_for_cli,
     verify_itrack_directory,
 )
@@ -432,3 +435,162 @@ class TestWorkspaceResumeScanner:
             assert mcp_ob["ok"] is True
         finally:
             store.close()
+
+
+class TestMultiVCSTraceabilityAndAgentDiscretionV170:
+    """Verify #16 (multi-VCS post-release extreme traceability) & #17 (full agent discretion over types/decomposition)."""
+
+    def test_parse_and_derive_vcs_urls_for_github_gitlab_bitbucket_codeberg_and_self_hosted(self) -> None:
+        sha = "c" * 40
+        tag = "v2.3.0"
+
+        # GitHub HTTPS & SSH
+        assert parse_vcs_repo_url("https://github.com/ddastoor/itrack.git") == ("github", "https://github.com/ddastoor/itrack")
+        assert derive_vcs_traceability_urls("git@github.com:ddastoor/itrack.git", commit_sha=sha, release_tag=tag) == (
+            f"https://github.com/ddastoor/itrack/commit/{sha}",
+            f"https://github.com/ddastoor/itrack/releases/tag/{tag}",
+            "github",
+        )
+
+        # GitLab with nested subgroups & self-hosted gitlab.*
+        assert parse_vcs_repo_url("git@gitlab.com:acme/platform/core-api.git") == (
+            "gitlab",
+            "https://gitlab.com/acme/platform/core-api",
+        )
+        assert derive_vcs_traceability_urls(
+            "https://gitlab.corp.example.com/team/sub/service.git", commit_sha=sha, release_tag=tag
+        ) == (
+            f"https://gitlab.corp.example.com/team/sub/service/-/commit/{sha}",
+            f"https://gitlab.corp.example.com/team/sub/service/-/releases/{tag}",
+            "gitlab",
+        )
+
+        # Bitbucket
+        assert derive_vcs_traceability_urls(
+            "git@bitbucket.org:orgname/proj.git", commit_sha=sha, release_tag=tag
+        ) == (
+            f"https://bitbucket.org/orgname/proj/commits/{sha}",
+            f"https://bitbucket.org/orgname/proj/src/{tag}",
+            "bitbucket",
+        )
+
+        # Codeberg & self-hosted Gitea / Forgejo
+        assert derive_vcs_traceability_urls(
+            "https://codeberg.org/alice/tool.git", commit_sha=sha, release_tag=tag
+        ) == (
+            f"https://codeberg.org/alice/tool/commit/{sha}",
+            f"https://codeberg.org/alice/tool/releases/tag/{tag}",
+            "gitea",
+        )
+        assert derive_vcs_traceability_urls(
+            "https://gitea.internal/dev/repo.git", commit_sha=sha, release_tag=tag
+        ) == (
+            f"https://gitea.internal/dev/repo/commit/{sha}",
+            f"https://gitea.internal/dev/repo/releases/tag/{tag}",
+            "gitea",
+        )
+
+        # Unrecognized / local path returns (None, None, None)
+        assert parse_vcs_repo_url("/srv/git/local.git") == (None, None)
+        assert derive_vcs_traceability_urls("/srv/git/local.git", commit_sha=sha, release_tag=tag) == (None, None, None)
+
+    def test_auto_git_and_api_derive_gitlab_release_and_commit_urls_and_preserve_custom_url(
+        self, tmp_path: Path
+    ) -> None:
+        repo = tmp_path / "gitlab_repo"
+        repo.mkdir()
+        subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=str(repo), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Dev"], cwd=str(repo), check=True, capture_output=True)
+        subprocess.run(
+            ["git", "remote", "add", "origin", "git@gitlab.com:acme/platform/app.git"],
+            cwd=str(repo),
+            check=True,
+            capture_output=True,
+        )
+        (repo / "app.py").write_text("print('ok')\n", encoding="utf-8")
+        subprocess.run(["git", "add", "app.py"], cwd=str(repo), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Initial release"], cwd=str(repo), check=True, capture_output=True)
+        subprocess.run(["git", "tag", "v2.3.0"], cwd=str(repo), check=True, capture_output=True)
+
+        head = inspect_git_head(repo)
+        assert head["available"] is True
+        assert head["vcs_provider"] == "gitlab"
+        assert head["repo_web_url"] == "https://gitlab.com/acme/platform/app"
+        assert head["commit_url"] == f"https://gitlab.com/acme/platform/app/-/commit/{head['commit_sha']}"
+        assert head["release_url"] == "https://gitlab.com/acme/platform/app/-/releases/v2.3.0"
+
+        assert _run_cli(repo, "--init", "--json").returncode == 0
+        assert _run_cli(repo, "create", "--summary", "Ship v2.3.0", "--description", "Release ticket", "--json").returncode == 0
+
+        cmt_gl = _run_cli(
+            repo,
+            "comment",
+            "add",
+            "1",
+            "--auto-git",
+            "--repo",
+            str(repo),
+            "--release-status",
+            "released",
+            "--body",
+            "Shipped in GitLab v2.3.0.",
+            "--json",
+        )
+        assert cmt_gl.returncode == 0
+        gl_json = cmt_gl.json()
+        assert gl_json["release_tag"] == "v2.3.0"
+        assert gl_json["release_status"] == "released"
+        assert gl_json["commit_url"] == f"https://gitlab.com/acme/platform/app/-/commit/{head['commit_sha']}"
+        assert gl_json["release_url"] == "https://gitlab.com/acme/platform/app/-/releases/v2.3.0"
+
+        # Explicit custom release URL overrides auto-derivation cleanly
+        custom_url = "https://releases.internal.corp/app/v2.3.0"
+        cmt_custom = _run_cli(
+            repo,
+            "comment",
+            "add",
+            "1",
+            "--auto-git",
+            "--repo",
+            str(repo),
+            "--release-tag",
+            "v2.3.0",
+            "--release-status",
+            "released",
+            "--release-url",
+            custom_url,
+            "--body",
+            "Mirrored on internal release portal.",
+            "--json",
+        )
+        assert cmt_custom.returncode == 0
+        assert cmt_custom.json()["release_url"] == custom_url
+
+    def test_self_learn_and_docs_enforce_post_release_traceability_and_full_agent_discretion(
+        self, tmp_path: Path
+    ) -> None:
+        sl_res = _run_cli(tmp_path, "--self-learn", "--json")
+        assert sl_res.returncode == 0
+        payload = sl_res.json()
+        rules = payload["rules"]
+        prompt = payload["prompt"]
+
+        # #16 post-release extreme traceability across GitHub, GitLab & any VCS
+        assert "post_release_traceability" in rules
+        assert "GitLab" in rules["post_release_traceability"]
+        assert "--release-url" in rules["post_release_traceability"]
+        assert "AFTER EVERY RELEASE" in prompt
+        assert "GitLab" in prompt
+        assert "Bitbucket" in prompt
+
+        # #17 full agent discretion over issue types & epic/story/sub-issue/subtask decomposition
+        assert "FULL DISCRETION" in rules["agile_hierarchy_mapping"]
+        assert "subtask" in rules["agile_hierarchy_mapping"]
+        assert "FULL AGENT DISCRETION OVER ISSUE TYPES & HIERARCHY BREAKDOWN" in prompt
+        assert "Exercise Full Discretion Over Issue Types & Epic / Story / Sub-Issue / Subtask Decomposition" in prompt
+
+        install_md = (REPO_ROOT / "INSTALLATION-INSTRUCTIONS.md").read_text(encoding="utf-8")
+        assert "Full Discretion Over Type & Breakdown" in install_md
+        assert "Post-Release Extreme Traceability" in install_md
+        assert "GitLab" in install_md

@@ -366,6 +366,82 @@ def remove_git_hook(*, repo_path: str | Path | None = None) -> dict[str, Any]:
 
 _GITHUB_HTTPS_RE = re.compile(r"^https?://(?:[^@/]+@)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", re.IGNORECASE)
 _GITHUB_SSH_RE = re.compile(r"^(?:ssh://)?git@github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", re.IGNORECASE)
+_VCS_HTTPS_RE = re.compile(r"^https?://(?:[^@/]+@)?([A-Za-z0-9.-]+(?::\d+)?)/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+?)(?:\.git)?/?$", re.IGNORECASE)
+_VCS_SSH_RE = re.compile(r"^(?:ssh://)?(?:[^@/]+@)?([A-Za-z0-9.-]+)(?::(?!/)|\:\d+/|/)([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+?)(?:\.git)?/?$", re.IGNORECASE)
+
+
+def _classify_vcs_host(host_raw: str) -> tuple[str | None, str]:
+    host_l = host_raw.strip().lower()
+    host_no_port = host_l.split(":", 1)[0]
+    if host_no_port == "github.com" or host_no_port.startswith("github.") or host_no_port.endswith(".github.com"):
+        return "github", host_l
+    if host_no_port == "gitlab.com" or host_no_port.startswith("gitlab.") or ".gitlab." in host_no_port:
+        return "gitlab", host_l
+    if host_no_port == "bitbucket.org" or host_no_port.startswith("bitbucket."):
+        return "bitbucket", host_l
+    if (
+        host_no_port == "codeberg.org"
+        or host_no_port.startswith("gitea.")
+        or host_no_port.startswith("forgejo.")
+        or ".gitea." in host_no_port
+        or ".forgejo." in host_no_port
+    ):
+        return "gitea", host_l
+    return None, host_l
+
+
+def parse_vcs_repo_url(remote_url: str | None) -> tuple[str | None, str | None]:
+    """Normalize a GitHub, GitLab (incl. subgroups/self-hosted), Bitbucket, or Codeberg/Gitea/Forgejo remote URL.
+
+    Returns `(provider, https_repo_base_url)` or `(None, None)` when unrecognized/local.
+    """
+    if not remote_url or not isinstance(remote_url, str):
+        return None, None
+    cleaned = remote_url.strip()
+    if not cleaned:
+        return None, None
+    m = _VCS_HTTPS_RE.match(cleaned)
+    if m is None and ("@" in cleaned or cleaned.lower().startswith("ssh://")):
+        m = _VCS_SSH_RE.match(cleaned)
+    if not m:
+        return None, None
+    host_raw, slug_raw = m.group(1), m.group(2).strip("/")
+    if slug_raw.lower().endswith(".git"):
+        slug_raw = slug_raw[:-4].rstrip("/")
+    provider, host_norm = _classify_vcs_host(host_raw)
+    if not provider or not slug_raw:
+        return None, None
+    # Non-GitLab hosts expect owner/repo (2 segments); GitLab supports nested groups/subgroups
+    parts = [p for p in slug_raw.split("/") if p]
+    if len(parts) < 2:
+        return None, None
+    if provider != "gitlab" and len(parts) != 2:
+        return None, None
+    return provider, f"https://{host_norm}/{'/'.join(parts)}"
+
+
+def derive_vcs_traceability_urls(
+    remote_url: str | None,
+    *,
+    commit_sha: str | None = None,
+    release_tag: str | None = None,
+) -> tuple[str | None, str | None, str | None]:
+    """Derive `(commit_url, release_url, vcs_provider)` for GitHub, GitLab, Bitbucket, or Codeberg/Gitea/Forgejo."""
+    provider, base = parse_vcs_repo_url(remote_url)
+    if not provider or not base:
+        return None, None, None
+    sha_clean = commit_sha.strip() if commit_sha and commit_sha.strip() else None
+    tag_clean = release_tag.strip() if release_tag and release_tag.strip() else None
+    if provider == "gitlab":
+        c_url = f"{base}/-/commit/{sha_clean}" if sha_clean else None
+        r_url = f"{base}/-/releases/{tag_clean}" if tag_clean else None
+    elif provider == "bitbucket":
+        c_url = f"{base}/commits/{sha_clean}" if sha_clean else None
+        r_url = f"{base}/src/{tag_clean}" if tag_clean else None
+    else:  # github, gitea / codeberg / forgejo
+        c_url = f"{base}/commit/{sha_clean}" if sha_clean else None
+        r_url = f"{base}/releases/tag/{tag_clean}" if tag_clean else None
+    return c_url, r_url, provider
 
 
 def parse_github_repo_url(remote_url: str | None) -> str | None:
@@ -427,6 +503,8 @@ def inspect_git_head(repo_path: str | Path | None = None) -> dict[str, Any]:
             "git_branch": None,
             "release_tag": None,
             "release_status": None,
+            "vcs_provider": None,
+            "repo_web_url": None,
             "github_repo_url": None,
             "commit_url": None,
             "release_url": None,
@@ -440,6 +518,8 @@ def inspect_git_head(repo_path: str | Path | None = None) -> dict[str, Any]:
         check=False,
     )
     if sha_proc.returncode != 0 or not sha_proc.stdout.strip():
+        remote_url = _get_origin_remote_url(repo_root)
+        vcs_provider, repo_web_url = parse_vcs_repo_url(remote_url)
         return {
             "ok": True,
             "available": False,
@@ -450,7 +530,9 @@ def inspect_git_head(repo_path: str | Path | None = None) -> dict[str, Any]:
             "git_branch": _current_branch(repo_root),
             "release_tag": None,
             "release_status": "local_only",
-            "github_repo_url": parse_github_repo_url(_get_origin_remote_url(repo_root)),
+            "vcs_provider": vcs_provider,
+            "repo_web_url": repo_web_url,
+            "github_repo_url": parse_github_repo_url(remote_url),
             "commit_url": None,
             "release_url": None,
         }
@@ -484,7 +566,8 @@ def inspect_git_head(repo_path: str | Path | None = None) -> dict[str, Any]:
 
     remote_url = _get_origin_remote_url(repo_root)
     github_repo_url = parse_github_repo_url(remote_url)
-    commit_url, release_url = derive_github_traceability_urls(
+    vcs_provider, repo_web_url = parse_vcs_repo_url(remote_url)
+    commit_url, release_url, _ = derive_vcs_traceability_urls(
         remote_url,
         commit_sha=full_sha,
         release_tag=release_tag,
@@ -498,6 +581,8 @@ def inspect_git_head(repo_path: str | Path | None = None) -> dict[str, Any]:
         "git_branch": branch,
         "release_tag": release_tag,
         "release_status": release_status,
+        "vcs_provider": vcs_provider,
+        "repo_web_url": repo_web_url,
         "github_repo_url": github_repo_url,
         "commit_url": commit_url,
         "release_url": release_url,
@@ -536,14 +621,14 @@ def resolve_comment_traceability_with_git(
             if status_v is None:
                 status_v = head_info.get("release_status")
 
-    # Auto-derive GitHub URLs whenever sha or tag is present and explicit URL was not passed
+    # Auto-derive VCS URLs (GitHub, GitLab, Bitbucket, Codeberg/Gitea/Forgejo) whenever sha or tag is present
     if (sha_v and not c_url_v) or (tag_v and not r_url_v):
         if head_info is None:
             head_info = inspect_git_head(repo_path=repo_path)
-        gh_base = head_info.get("github_repo_url") if head_info else None
-        if gh_base:
-            derived_c, derived_r = derive_github_traceability_urls(
-                gh_base,
+        vcs_base = (head_info.get("repo_web_url") or head_info.get("github_repo_url")) if head_info else None
+        if vcs_base:
+            derived_c, derived_r, _ = derive_vcs_traceability_urls(
+                vcs_base,
                 commit_sha=str(sha_v) if isinstance(sha_v, str) else None,
                 release_tag=str(tag_v) if isinstance(tag_v, str) else None,
             )

@@ -1275,7 +1275,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
             <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
               <input type="text" data-testid="comment-commit-sha-input" placeholder="Commit SHA (7-40 hex)" aria-label="Comment commit SHA" style="width:190px;" />
               <input type="text" data-testid="comment-git-branch-input" placeholder="Branch (e.g. main)" aria-label="Comment git branch" style="width:130px;" />
-              <input type="text" data-testid="comment-release-tag-input" placeholder="Release tag (e.g. v1.5.0)" aria-label="Comment release tag" style="width:150px;" />
+              <input type="text" data-testid="comment-release-tag-input" placeholder="Release tag (e.g. v1.7.0)" aria-label="Comment release tag" style="width:150px;" />
               <select data-testid="comment-release-status-select" aria-label="Comment release status" style="width:auto;">
                 <option value="">Release status (none)</option>
                 <option value="local_only">local_only</option>
@@ -1283,6 +1283,10 @@ _SPA_HTML = r"""<!DOCTYPE html>
                 <option value="tagged">tagged</option>
                 <option value="released">released</option>
               </select>
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:6px;">
+              <input type="url" data-testid="comment-commit-url-input" placeholder="Commit URL (GitHub / GitLab / Bitbucket / VCS)" aria-label="Comment commit URL" style="flex:1; min-width:220px;" />
+              <input type="url" data-testid="comment-release-url-input" placeholder="Release URL (GitHub / GitLab / etc.)" aria-label="Comment release URL" style="flex:1; min-width:220px;" />
             </div>
           </div>
           <div class="error-banner hidden" data-testid="comment-validation-error" style="margin-top:8px;"></div>
@@ -3413,6 +3417,10 @@ _SPA_HTML = r"""<!DOCTYPE html>
             </select>
             <button type="button" class="btn btn-sm" data-testid="btn-edit-comment-fill-git-${c.id}">Fill from Git</button>
           </div>
+          <div style="margin-top:6px; display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+            <input type="url" data-testid="edit-comment-commit-url-${c.id}" value="${esc(c.commit_url || "")}" placeholder="Commit URL (GitHub / GitLab / VCS)" aria-label="Edit comment commit URL" style="flex:1; min-width:200px;" />
+            <input type="url" data-testid="edit-comment-release-url-${c.id}" value="${esc(c.release_url || "")}" placeholder="Release URL (GitHub / GitLab / etc.)" aria-label="Edit comment release URL" style="flex:1; min-width:200px;" />
+          </div>
           <div style="margin-top:6px; display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
             <label style="display:inline-flex; align-items:center; gap:6px; font-weight:normal;">
               <input type="checkbox" data-testid="edit-comment-sync-checkbox-${c.id}" ${(isEditing && preservedCommentSync !== null ? preservedCommentSync : isSync) ? "checked" : ""} />
@@ -3485,6 +3493,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
             if (head.git_branch) byTestId(`edit-comment-git-branch-${c.id}`, card).value = head.git_branch;
             if (head.release_tag) byTestId(`edit-comment-release-tag-${c.id}`, card).value = head.release_tag;
             if (head.release_status) byTestId(`edit-comment-release-status-${c.id}`, card).value = head.release_status;
+            if (head.commit_url) byTestId(`edit-comment-commit-url-${c.id}`, card).value = head.commit_url;
+            if (head.release_url) byTestId(`edit-comment-release-url-${c.id}`, card).value = head.release_url;
           } catch (err) {
             showGlobalError(err.message);
           }
@@ -3639,6 +3649,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
         const editBranch = (byTestId(`edit-comment-git-branch-${c.id}`, card) || {}).value ?? "";
         const editTag = (byTestId(`edit-comment-release-tag-${c.id}`, card) || {}).value ?? "";
         const editRelStatus = (byTestId(`edit-comment-release-status-${c.id}`, card) || {}).value ?? "";
+        const editCommitUrl = (byTestId(`edit-comment-commit-url-${c.id}`, card) || {}).value ?? "";
+        const editReleaseUrl = (byTestId(`edit-comment-release-url-${c.id}`, card) || {}).value ?? "";
         const editAttInput = byTestId(`edit-comment-attachments-input-${c.id}`, card);
         const newFiles = Array.from((editAttInput && editAttInput.files) || []);
         if (newFiles.some((f) => f.size === 0)) {
@@ -3653,6 +3665,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
             git_branch: editBranch.trim(),
             release_tag: editTag.trim(),
             release_status: editRelStatus.trim(),
+            commit_url: editCommitUrl.trim(),
+            release_url: editReleaseUrl.trim(),
           };
           if (wantSync) {
             const syncPayload = { comment_id: c.id, body: bodyVal, ...tracePatch };
@@ -5538,6 +5552,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
         if (head.git_branch) byTestId("comment-git-branch-input").value = head.git_branch;
         if (head.release_tag) byTestId("comment-release-tag-input").value = head.release_tag;
         if (head.release_status) byTestId("comment-release-status-select").value = head.release_status;
+        if (head.commit_url) byTestId("comment-commit-url-input").value = head.commit_url;
+        if (head.release_url) byTestId("comment-release-url-input").value = head.release_url;
       } catch (err) {
         showGlobalError(err.message);
       }
@@ -5561,11 +5577,15 @@ _SPA_HTML = r"""<!DOCTYPE html>
       const branchInp = byTestId("comment-git-branch-input");
       const tagInp = byTestId("comment-release-tag-input");
       const relSel = byTestId("comment-release-status-select");
+      const cUrlInp = byTestId("comment-commit-url-input");
+      const rUrlInp = byTestId("comment-release-url-input");
       const clearTraceInputs = () => {
         if (shaInp) shaInp.value = "";
         if (branchInp) branchInp.value = "";
         if (tagInp) tagInp.value = "";
         if (relSel) relSel.value = "";
+        if (cUrlInp) cUrlInp.value = "";
+        if (rUrlInp) rUrlInp.value = "";
       };
       const endpoint = isSyncPoint
         ? `/api/issues/${state.currentIssue.number}/comments/sync`
@@ -5578,6 +5598,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
         if (branchInp && branchInp.value.trim()) postPayload.git_branch = branchInp.value.trim();
         if (tagInp && tagInp.value.trim()) postPayload.release_tag = tagInp.value.trim();
         if (relSel && relSel.value.trim()) postPayload.release_status = relSel.value.trim();
+        if (cUrlInp && cUrlInp.value.trim()) postPayload.commit_url = cUrlInp.value.trim();
+        if (rUrlInp && rUrlInp.value.trim()) postPayload.release_url = rUrlInp.value.trim();
         createdComment = await apiFetch(endpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
