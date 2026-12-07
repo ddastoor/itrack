@@ -5,9 +5,11 @@ Runs:
   1. Ruff lint & Python 3.10 syntax compatibility check
   2. Mypy static type analysis
   3. Bandit static security scan (zero High-severity issues)
-  4. Parallel Unit, CLI, Hypothesis Fuzz & WAL Concurrency tests with coverage
-  5. Playwright Web UI E2E, Responsive, Dual-Theme & Accessibility audit suite
-  6. Compiled sourceless .egg release bundle self-verification
+  4. Vulture high-confidence dead-code check (--min-confidence 80)
+  5. Optional pip-audit dependency CVE scan (skip offline via --skip-audit)
+  6. Parallel Unit, CLI, Hypothesis/Schemathesis Fuzz, PTY TUI & Multi-Process WAL tests with coverage
+  7. Playwright Web UI E2E, Responsive, Dual-Theme & axe-core WCAG 2.1 AA audit suite
+  8. Compiled sourceless .egg release bundle self-verification
 """
 
 from __future__ import annotations
@@ -39,6 +41,7 @@ def _run_step(title: str, cmd: list[str]) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run iTrack full quality & verification gate.")
     parser.add_argument("--quick", action="store_true", help="Skip Playwright browser E2E and release bundle build.")
+    parser.add_argument("--skip-audit", action="store_true", help="Skip online pip-audit dependency CVE check.")
     parser.add_argument("--no-parallel", action="store_true", help="Run unit/CLI pytest sequentially instead of -n auto.")
     parser.add_argument("--min-cov", type=float, default=65.0, help="Minimum in-process branch/line coverage percentage (default: 65; CLI tests run via subprocess).")
     args = parser.parse_args()
@@ -50,6 +53,12 @@ def main() -> int:
         "Bandit Security Audit",
         [_bin("bandit"), "-c", "pyproject.toml", "-r", "itrack.py", "itrack-server.py", "itrack_core", "scripts", "-lll", "-q"],
     )
+    _run_step(
+        "Vulture Dead-Code Scan",
+        [_bin("vulture"), "itrack.py", "itrack-server.py", "itrack_core", "scripts", "--min-confidence", "80"],
+    )
+    if not args.skip_audit:
+        _run_step("Pip-Audit Dependency CVEs", [_bin("pip-audit")])
 
     unit_cmd = [
         py,

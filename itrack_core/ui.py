@@ -15,7 +15,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
     --surface-muted: #f8fafc;
     --border: #d8dee9;
     --text: #1e293b;
-    --muted: #64748b;
+    --muted: #475569;
     --primary: #2563eb;
     --primary-hover: #1d4ed8;
     --danger: #dc2626;
@@ -229,7 +229,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
   .status-on_hold { background: #ffedd5; color: #9a3412; }
   .status-resolved { background: #dcfce7; color: #166534; }
   .status-closed { background: #e2e8f0; color: #475569; }
-  .status-canceled { background: #f3f4f6; color: #6b7280; text-decoration: line-through; }
+  .status-canceled { background: #f3f4f6; color: #4b5563; text-decoration: line-through; }
   .priority-low { background: #f1f5f9; color: #475569; }
   .priority-medium { background: #e0f2fe; color: #0369a1; }
   .priority-high { background: #ffedd5; color: #c2410c; }
@@ -510,12 +510,20 @@ _SPA_HTML = r"""<!DOCTYPE html>
     --border: #334155;
     --text: #e2e8f0;
     --muted: #94a3b8;
-    --primary: #3b82f6;
-    --primary-hover: #2563eb;
-    --danger: #ef4444;
-    --danger-hover: #dc2626;
+    --primary: #2563eb;
+    --primary-hover: #1d4ed8;
+    --danger: #dc2626;
+    --danger-hover: #b91c1c;
     --shadow: 0 2px 12px rgba(0, 0, 0, 0.35);
   }
+  :root[data-theme="dark"] a { color: #93c5fd; }
+  :root[data-theme="dark"] .clickable-link { color: #60a5fa; }
+  :root[data-theme="dark"] .comment-uid-badge { color: #93c5fd; background: #1e293b; border-color: #3b82f6; }
+  :root[data-theme="dark"] .sync-banner,
+  :root[data-theme="dark"] .comment-card.comment-sync { background: #29200b; border-color: #d97706; color: #fef3c7; }
+  :root[data-theme="dark"] .bulk-bar { background: #172554; border-color: #1d4ed8; color: #eff6ff; }
+  :root[data-theme="dark"] .error-banner { background: #450a0a; border-color: #b91c1c; color: #fecaca; }
+  :root[data-theme="dark"] .success-banner { background: #052e16; border-color: #15803d; color: #bbf7d0; }
   :root[data-theme="dark"] .app-header { background: #020617; border-bottom: 1px solid var(--border); }
   :root[data-theme="dark"] input, :root[data-theme="dark"] select, :root[data-theme="dark"] textarea {
     background: #0f172a; color: var(--text); border-color: var(--border);
@@ -600,7 +608,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
   .compare-side-by-side img { max-width: 100%; max-height: 58vh; object-fit: contain; border: 1px solid var(--border); border-radius: 4px; }
   .badge-type-repo, .type-repo { background: #0f766e; color: #fff; }
   .search-mark { background: #fde047; color: #111827; padding: 0 2px; border-radius: 3px; font-weight: 600; }
-  [data-theme="dark"] .search-mark { background: #ca8a04; color: #fff; }
+  [data-theme="dark"] .search-mark { background: #a16207; color: #fff; }
   .search-controls-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
   .search-chip-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 8px; }
   .search-chip {
@@ -686,7 +694,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         <div class="filters-grid">
           <div class="field-group">
             <label>Status</label>
-            <select data-testid="filter-status">
+            <select data-testid="filter-status" aria-label="Filter by status">
               <option value="">All</option>
               <option value="open">open</option>
               <option value="in_progress">in_progress</option>
@@ -700,7 +708,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           </div>
           <div class="field-group">
             <label>Priority</label>
-            <select data-testid="filter-priority">
+            <select data-testid="filter-priority" aria-label="Filter by priority">
               <option value="">All</option>
               <option value="low">low</option>
               <option value="medium">medium</option>
@@ -710,7 +718,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           </div>
           <div class="field-group">
             <label>Type</label>
-            <select data-testid="filter-type">
+            <select data-testid="filter-type" aria-label="Filter by issue type">
               <option value="">All</option>
               <option value="bug">bug</option>
               <option value="feature">feature</option>
@@ -741,23 +749,23 @@ _SPA_HTML = r"""<!DOCTYPE html>
           </div>
           <div class="field-group">
             <label>Created From</label>
-            <input type="date" data-testid="filter-created-from" />
+            <input type="date" data-testid="filter-created-from" aria-label="Created from date" />
           </div>
           <div class="field-group">
             <label>Created To</label>
-            <input type="date" data-testid="filter-created-to" />
+            <input type="date" data-testid="filter-created-to" aria-label="Created to date" />
           </div>
           <div class="field-group">
             <label>Updated From</label>
-            <input type="date" data-testid="filter-updated-from" />
+            <input type="date" data-testid="filter-updated-from" aria-label="Updated from date" />
           </div>
           <div class="field-group">
             <label>Updated To</label>
-            <input type="date" data-testid="filter-updated-to" />
+            <input type="date" data-testid="filter-updated-to" aria-label="Updated to date" />
           </div>
           <div class="field-group">
             <label>Archived</label>
-            <select data-testid="filter-archived">
+            <select data-testid="filter-archived" aria-label="Filter archived issues">
               <option value="exclude">Exclude archived</option>
               <option value="include">Include archived</option>
               <option value="only">Archived only</option>
@@ -779,7 +787,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <button class="btn" data-testid="btn-reset-filters">Reset</button>
           <span style="margin-left:auto; display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
             <label style="font-size:12px;color:var(--muted);">Sort by</label>
-            <select data-testid="sort-by-select">
+            <select data-testid="sort-by-select" aria-label="Sort issues by">
               <option value="number">number</option>
               <option value="created_at">created_at</option>
               <option value="updated_at">updated_at</option>
@@ -787,7 +795,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
               <option value="status">status</option>
               <option value="summary">summary</option>
             </select>
-            <select data-testid="sort-order-select">
+            <select data-testid="sort-order-select" aria-label="Sort order">
               <option value="asc">asc</option>
               <option value="desc">desc</option>
             </select>
@@ -796,7 +804,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
 
         <div class="saved-views-bar" data-testid="saved-views-bar">
           <strong style="font-size:12px; color:var(--muted);">Saved Views:</strong>
-          <select data-testid="saved-view-select" style="width:auto; min-width:160px;">
+          <select data-testid="saved-view-select" aria-label="Select saved view" style="width:auto; min-width:160px;">
             <option value="">-- Select Saved View --</option>
           </select>
           <button type="button" class="btn btn-sm" data-testid="btn-save-current-view">Save Current View</button>
@@ -806,7 +814,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
 
       <div class="bulk-bar hidden" data-testid="bulk-actions-bar">
         <strong data-testid="bulk-selected-count">0 selected</strong>
-        <select data-testid="bulk-status-select">
+        <select data-testid="bulk-status-select" aria-label="Bulk update status">
           <option value="">Status (unchanged)</option>
           <option value="open">open</option>
           <option value="in_progress">in_progress</option>
@@ -817,14 +825,14 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <option value="closed">closed</option>
           <option value="canceled">canceled</option>
         </select>
-        <select data-testid="bulk-priority-select">
+        <select data-testid="bulk-priority-select" aria-label="Bulk update priority">
           <option value="">Priority (unchanged)</option>
           <option value="low">low</option>
           <option value="medium">medium</option>
           <option value="high">high</option>
           <option value="critical">critical</option>
         </select>
-        <select data-testid="bulk-type-select">
+        <select data-testid="bulk-type-select" aria-label="Bulk update issue type">
           <option value="">Type (unchanged)</option>
           <option value="bug">bug</option>
           <option value="feature">feature</option>
@@ -850,7 +858,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <table data-testid="issue-list-table">
             <thead>
               <tr>
-                <th><input type="checkbox" data-testid="select-all-issues" /></th>
+                <th><input type="checkbox" data-testid="select-all-issues" aria-label="Select all visible issues" /></th>
                 <th>#</th>
                 <th>Summary</th>
                 <th>Status</th>
@@ -878,7 +886,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           </div>
           <div class="pagination-controls">
             <label style="font-size:12px;color:var(--muted);">Per page</label>
-            <select data-testid="pagination-per-page">
+            <select data-testid="pagination-per-page" aria-label="Issues per page">
               <option value="5">5</option>
               <option value="10" selected>10</option>
               <option value="20">20</option>
@@ -901,7 +909,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <h2 style="margin:0;">Kanban Board</h2>
           <div style="display:flex; gap:8px; align-items:center;">
             <label style="font-size:12px; color:var(--muted);">Swimlanes:</label>
-            <select data-testid="board-group-by-select">
+            <select data-testid="board-group-by-select" aria-label="Group Kanban board by">
               <option value="none">None</option>
               <option value="priority">Priority</option>
               <option value="milestone">Milestone</option>
@@ -993,7 +1001,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           </div>
           <div class="field-group">
             <label>Tag</label>
-            <select data-testid="comments-all-tag-filter">
+            <select data-testid="comments-all-tag-filter" aria-label="Filter all comments by tag">
               <option value="">All tags</option>
               <option value="decision">decision</option>
               <option value="caveat">caveat</option>
@@ -1006,14 +1014,14 @@ _SPA_HTML = r"""<!DOCTYPE html>
           </div>
           <div class="field-group">
             <label>Sort Order</label>
-            <select data-testid="comments-all-sort-select">
+            <select data-testid="comments-all-sort-select" aria-label="Sort all comments">
               <option value="desc">Newest first</option>
               <option value="asc">Oldest first</option>
             </select>
           </div>
           <div class="field-group">
             <label>Per Page</label>
-            <select data-testid="comments-all-per-page">
+            <select data-testid="comments-all-per-page" aria-label="Comments per page">
               <option value="5">5</option>
               <option value="10" selected>10</option>
               <option value="20">20</option>
@@ -1095,7 +1103,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <!-- Workspace Health Doctor (#13) -->
           <div class="ops-card" data-testid="ops-doctor-card">
             <h3><span>Workspace Health Doctor</span><span class="badge" data-testid="ops-doctor-badge">checking...</span></h3>
-            <div data-testid="ops-doctor-checks" style="font-size:12px; max-height:190px; overflow:auto;"></div>
+            <div data-testid="ops-doctor-checks" role="region" tabindex="0" aria-label="Workspace doctor check results" style="font-size:12px; max-height:190px; overflow:auto;"></div>
             <div style="display:flex; gap:8px; flex-wrap:wrap;">
               <button type="button" class="btn btn-sm" data-testid="btn-ops-doctor-run">Run Audit</button>
               <button type="button" class="btn btn-sm btn-primary" data-testid="btn-ops-doctor-fix">Auto-Fix Safe Issues</button>
@@ -1131,7 +1139,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
             <div data-testid="ops-templates-list" style="font-size:12px; max-height:150px; overflow:auto;"></div>
             <div style="display:flex; gap:6px; flex-wrap:wrap;">
               <input type="text" data-testid="ops-template-name-input" placeholder="slug-name" style="width:120px;" />
-              <select data-testid="ops-template-type-select" style="width:auto;">
+              <select data-testid="ops-template-type-select" aria-label="Template issue type" style="width:auto;">
                 <option value="task">task</option>
                 <option value="bug">bug</option>
                 <option value="feature">feature</option>
@@ -1169,7 +1177,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
             <div data-testid="ops-remote-list" style="font-size:12px; max-height:130px; overflow:auto;"></div>
             <div style="display:flex; gap:6px; flex-wrap:wrap;">
               <input type="text" data-testid="ops-remote-issue-input" placeholder="#N" style="width:65px;" />
-              <select data-testid="ops-remote-provider-select" style="width:auto;">
+              <select data-testid="ops-remote-provider-select" aria-label="Remote bridge provider" style="width:auto;">
                 <option value="github">github</option>
                 <option value="gitlab">gitlab</option>
               </select>
@@ -1268,7 +1276,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <label style="font-size:12px; display:inline-flex; align-items:center; gap:4px; cursor:pointer;">
             <input type="checkbox" data-testid="search-include-archived" /> Archived
           </label>
-          <select data-testid="search-sort-select" style="width:auto; font-size:12px; padding:4px 8px;">
+          <select data-testid="search-sort-select" aria-label="Sort search results" style="width:auto; font-size:12px; padding:4px 8px;">
             <option value="relevance">Sort: Relevance</option>
             <option value="updated_at">Sort: Updated</option>
             <option value="created_at">Sort: Created</option>
@@ -1339,7 +1347,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           </div>
           <div class="detail-actions">
             <button class="btn btn-sm btn-primary" data-testid="btn-claim-issue">Claim</button>
-            <select data-testid="detail-status-select">
+            <select data-testid="detail-status-select" aria-label="Change issue status">
               <option value="open">open</option>
               <option value="in_progress">in_progress</option>
               <option value="in_review">in_review</option>
@@ -1349,7 +1357,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
               <option value="closed">closed</option>
               <option value="canceled">canceled</option>
             </select>
-            <select data-testid="detail-type-select">
+            <select data-testid="detail-type-select" aria-label="Change issue type">
               <option value="bug">bug</option>
               <option value="feature">feature</option>
               <option value="task">task</option>
@@ -1423,7 +1431,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <div class="form-grid">
             <div class="field-group">
               <label>Status</label>
-              <select data-testid="edit-status-select">
+              <select data-testid="edit-status-select" aria-label="Edit issue status">
                 <option value="open">open</option>
                 <option value="in_progress">in_progress</option>
                 <option value="in_review">in_review</option>
@@ -1436,7 +1444,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
             </div>
             <div class="field-group">
               <label>Priority</label>
-              <select data-testid="edit-priority-select">
+              <select data-testid="edit-priority-select" aria-label="Edit issue priority">
                 <option value="low">low</option>
                 <option value="medium">medium</option>
                 <option value="high">high</option>
@@ -1445,7 +1453,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
             </div>
             <div class="field-group">
               <label>Type</label>
-              <select data-testid="edit-type-select">
+              <select data-testid="edit-type-select" aria-label="Edit issue type">
                 <option value="bug">bug</option>
                 <option value="feature">feature</option>
                 <option value="task">task</option>
@@ -1471,7 +1479,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
             </div>
             <div class="field-group">
               <label>Due Date</label>
-              <input type="date" data-testid="edit-due-date-input" />
+              <input type="date" data-testid="edit-due-date-input" aria-label="Edit due date" />
             </div>
             <div class="field-group">
               <label>Labels (csv)</label>
@@ -1489,7 +1497,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <div class="field-group" style="margin-top:10px;">
             <label>Issue Attachments</label>
             <div data-testid="edit-attachments-list"></div>
-            <input type="file" multiple data-testid="edit-attachments-input" style="margin-top:6px;" />
+            <input type="file" multiple data-testid="edit-attachments-input" aria-label="Add attachments during edit" style="margin-top:6px;" />
           </div>
           <div class="error-banner hidden" data-testid="edit-validation-error" style="margin-top:10px;"></div>
           <div class="conflict-banner hidden" data-testid="edit-conflict-banner">
@@ -1522,7 +1530,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <div data-testid="attachments-list"></div>
           <div class="hidden" data-testid="attachments-empty" style="color:var(--muted); font-size:13px; padding:6px 0;">No attachments yet.</div>
           <div style="display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; align-items:center;">
-            <input type="file" multiple data-testid="attachment-file-input" />
+            <input type="file" multiple data-testid="attachment-file-input" aria-label="Upload issue attachments" />
             <input type="text" data-testid="attachment-description-input" placeholder="Description (optional)" style="width:200px;" />
             <button type="button" class="btn btn-sm btn-primary" data-testid="btn-upload-attachment">Attach File</button>
           </div>
@@ -1543,7 +1551,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <h3>Sub-Issues (<span data-testid="subissues-progress">0/0</span>)</h3>
           <div data-testid="subissues-list"></div>
           <div style="display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; align-items:center;">
-            <select data-testid="subissue-type-select" style="width:auto;">
+            <select data-testid="subissue-type-select" aria-label="New sub-issue type" style="width:auto;">
               <option value="task" selected>task</option>
               <option value="subtask">subtask</option>
               <option value="story">story</option>
@@ -1562,7 +1570,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         <h3 style="margin-top:20px;">Relationships</h3>
         <div data-testid="relationships-list"></div>
         <div style="display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; align-items:center;">
-          <select data-testid="relationship-type-select">
+          <select data-testid="relationship-type-select" aria-label="Relationship type">
             <option value="blocks">blocks</option>
             <option value="blocked_by">blocked_by</option>
             <option value="relates_to">relates_to</option>
@@ -1593,7 +1601,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <div style="display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; align-items:center;">
             <input type="text" data-testid="commit-sha-input" placeholder="Commit SHA (7-40 hex)" style="width:180px;" />
             <input type="text" data-testid="commit-subject-input" placeholder="Commit subject (optional)" style="width:240px;" />
-            <select data-testid="commit-kind-select">
+            <select data-testid="commit-kind-select" aria-label="Commit link kind">
               <option value="refs">refs</option>
               <option value="fixes">fixes</option>
               <option value="closes">closes</option>
@@ -1685,7 +1693,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <div id="new-comment-host"></div>
           <div class="field-group" style="margin-top:8px;">
             <label>Comment Attachments</label>
-            <input type="file" multiple data-testid="comment-attachments-input" />
+            <input type="file" multiple data-testid="comment-attachments-input" aria-label="Attach files to comment" />
             <div data-testid="comment-attachments-staged" style="margin-top:6px;"></div>
           </div>
           <div style="margin-top:8px; padding:8px; border:1px solid var(--border); border-radius:6px; background:var(--surface);" data-testid="comment-traceability-inputs">
@@ -1763,13 +1771,13 @@ _SPA_HTML = r"""<!DOCTYPE html>
         <div class="form-grid">
           <div class="field-group">
             <label>Template (optional)</label>
-            <select data-testid="create-template-select">
+            <select data-testid="create-template-select" aria-label="Issue template">
               <option value="">(none)</option>
             </select>
           </div>
           <div class="field-group">
             <label>Status</label>
-            <select data-testid="create-status-select">
+            <select data-testid="create-status-select" aria-label="Initial issue status">
               <option value="open" selected>open</option>
               <option value="in_progress">in_progress</option>
               <option value="in_review">in_review</option>
@@ -1782,7 +1790,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           </div>
           <div class="field-group">
             <label>Priority</label>
-            <select data-testid="create-priority-select">
+            <select data-testid="create-priority-select" aria-label="Initial issue priority">
               <option value="low">low</option>
               <option value="medium" selected>medium</option>
               <option value="high">high</option>
@@ -1791,7 +1799,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           </div>
           <div class="field-group">
             <label>Type</label>
-            <select data-testid="create-type-select">
+            <select data-testid="create-type-select" aria-label="Initial issue type">
               <option value="bug">bug</option>
               <option value="feature">feature</option>
               <option value="task" selected>task</option>
@@ -1825,7 +1833,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           </div>
           <div class="field-group">
             <label>Due Date</label>
-            <input type="date" data-testid="create-due-date-input" />
+            <input type="date" data-testid="create-due-date-input" aria-label="Due date" />
           </div>
           <div class="field-group">
             <label>Parent Issue #</label>
@@ -1833,7 +1841,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           </div>
           <div class="field-group">
             <label>Initial Link Type</label>
-            <select data-testid="create-rel-type-select">
+            <select data-testid="create-rel-type-select" aria-label="Initial relationship type">
               <option value="blocks">blocks</option>
               <option value="blocked_by">blocked_by</option>
               <option value="relates_to">relates_to</option>
@@ -1851,7 +1859,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         </div>
         <div class="field-group" style="margin-top:10px;">
           <label>Attachments</label>
-          <input type="file" multiple data-testid="create-attachments-input" />
+          <input type="file" multiple data-testid="create-attachments-input" aria-label="Attach files to new issue" />
           <div data-testid="create-attachments-list" style="margin-top:6px;"></div>
         </div>
         <div class="error-banner hidden" data-testid="create-validation-error" style="margin-top:10px;"></div>
@@ -1888,13 +1896,13 @@ _SPA_HTML = r"""<!DOCTYPE html>
         <div class="error-banner hidden" data-testid="export-error-banner"></div>
         <h3 style="margin-top:0;">Export</h3>
         <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:10px;">
-          <select data-testid="export-scope-select">
+          <select data-testid="export-scope-select" aria-label="Export scope">
             <option value="all">All issues</option>
             <option value="filtered">Current filtered list</option>
             <option value="single">Single issue</option>
           </select>
           <input type="text" data-testid="export-issue-number-input" placeholder="Issue #" style="width:100px;" />
-          <select data-testid="export-format-select">
+          <select data-testid="export-format-select" aria-label="Export format">
             <option value="json">json</option>
             <option value="csv">csv</option>
             <option value="markdown">markdown</option>
@@ -1905,7 +1913,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
 
         <h3 style="margin-top:16px;">Import (JSON)</h3>
         <div style="margin-bottom:8px;">
-          <input type="file" data-testid="import-file-input" accept=".json,application/json" />
+          <input type="file" data-testid="import-file-input" aria-label="Import issues JSON file" accept=".json,application/json" />
         </div>
         <textarea data-testid="import-json-textarea" placeholder='Paste JSON export payload here...' style="width:100%; height:120px; font-family:var(--mono); font-size:12px;"></textarea>
         <div style="margin-top:8px;">
@@ -1935,7 +1943,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
             <button type="button" class="btn btn-sm" data-testid="btn-onboard-copy">Copy Snippet</button>
           </div>
           <div class="error-banner hidden" data-testid="onboard-error-banner" style="margin-top:8px;"></div>
-          <pre class="onboard-snippet" data-testid="onboard-snippet-preview"></pre>
+          <pre class="onboard-snippet" data-testid="onboard-snippet-preview" role="region" tabindex="0" aria-label="Continuation Mode onboarding snippet"></pre>
         </section>
         <section data-testid="features-tui-panel" style="margin-bottom:16px; border:1px solid var(--border); border-radius:8px; padding:12px;">
           <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
@@ -1957,7 +1965,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <div style="font-size:12px; color:var(--muted); margin-bottom:6px;">
             100% CLI &harr; Web GUI &harr; TUI parity over SSH/tmux without starting the HTTP server: <code class="mono">python3 itrack/itrack.py tui</code> (keys: <code class="mono">1-8</code> views, <code class="mono">#</code> jump, <code class="mono">j/k</code> move, <code class="mono">/</code> search, <code class="mono">Q</code> quick-edit, <code class="mono">Space/B/D</code> bulk, <code class="mono">n/e/C/A/D</code> CRUD, <code class="mono">m/g</code> board, <code class="mono">a/S/E/z</code> comments, <code class="mono">l/v/E/M/G/I/W/S/B/K/h</code> ops, <code class="mono">?</code> help, <code class="mono">q</code> quit).
           </div>
-          <pre class="onboard-snippet" data-testid="tui-snapshot-preview" style="max-height:220px; overflow:auto; font-size:11px; line-height:1.25;"></pre>
+          <pre class="onboard-snippet" data-testid="tui-snapshot-preview" role="region" tabindex="0" aria-label="Terminal TUI snapshot preview" style="max-height:220px; overflow:auto; font-size:11px; line-height:1.25;"></pre>
         </section>
         <div data-testid="features-list"></div>
         <section data-testid="features-mcp-panel" style="margin-top:16px; border-top:1px solid var(--border); padding-top:12px;">
@@ -1968,7 +1976,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <div style="font-size:12px; color:var(--muted); margin-bottom:6px;">
             Drop-in MCP client config (<code class="mono">itrack.py mcp --config</code>) for Claude Code, Cursor, Codex &amp; VS Code Copilot:
           </div>
-          <pre class="onboard-snippet" data-testid="mcp-config-snippet" style="max-height:150px; overflow:auto; font-size:11px; margin-bottom:10px;"></pre>
+          <pre class="onboard-snippet" data-testid="mcp-config-snippet" role="region" tabindex="0" aria-label="MCP client configuration JSON" style="max-height:150px; overflow:auto; font-size:11px; margin-bottom:10px;"></pre>
           <div data-testid="mcp-tools-list"></div>
         </section>
       </div>
@@ -1991,7 +1999,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         </div>
         <div class="field-group" style="margin-top:8px;">
           <label>Display Mode</label>
-          <select data-testid="save-view-mode-select">
+          <select data-testid="save-view-mode-select" aria-label="Saved view display mode">
             <option value="table">table</option>
             <option value="board">board</option>
           </select>
@@ -2674,7 +2682,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         <button type="button" class="btn btn-primary btn-sm" data-testid="${prefix}-link-insert">Insert Link</button>
       </div>
       <div class="rt-popover hidden" data-testid="${prefix}-image-popover">
-        <input type="file" accept="image/*" data-testid="${prefix}-image-file" />
+        <input type="file" accept="image/*" data-testid="${prefix}-image-file" aria-label="Upload image into rich-text editor" />
         <input type="text" data-testid="${prefix}-image-src" placeholder="Image URL or data:image/... URI" style="width:220px;" />
         <input type="text" data-testid="${prefix}-image-alt" placeholder="Alt text" style="width:140px;" />
         <button type="button" class="btn btn-primary btn-sm" data-testid="${prefix}-image-insert">Insert Image</button>
@@ -3199,7 +3207,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
             : "";
           const inlinePrioritySelectHtml = `<select class="inline-quick-select" data-testid="inline-priority-${item.number}" aria-label="Quick change priority for #${item.number}">${INLINE_PRIORITIES.map((p) => `<option value="${p}" ${p === item.priority ? "selected" : ""}>${p}</option>`).join("")}</select>`;
           tr.innerHTML = `
-            <td><input type="checkbox" data-testid="issue-checkbox-${item.number}" ${checked} /></td>
+            <td><input type="checkbox" data-testid="issue-checkbox-${item.number}" aria-label="Select issue #${item.number}" ${checked} /></td>
             <td><a class="clickable-link" data-testid="issue-number-${item.number}">${esc(item.display_id)}</a></td>
             <td><a class="clickable-link" data-testid="issue-summary-${item.number}">${esc(item.summary)}</a>${item.archived ? ' <span class="badge">archived</span>' : ''}${readyBadge}${clBadge}${parentBadge}${claimBtn}</td>
             <td><div class="inline-cell-wrap"><span class="badge status-${esc(item.status)}" data-testid="issue-status-${item.number}">${esc(item.status)}</span>${inlineStatusSelectHtml}</div></td>
@@ -4757,7 +4765,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <div id="edit-comment-host-${c.id}"></div>
           <div data-testid="edit-comment-attachments-list-${c.id}" style="margin-top:8px;"></div>
           <div style="margin-top:6px;">
-            <input type="file" multiple data-testid="edit-comment-attachments-input-${c.id}" />
+            <input type="file" multiple data-testid="edit-comment-attachments-input-${c.id}" aria-label="Attach files to edited comment C-${c.id}" />
           </div>
           <div style="margin-top:6px; display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
             <input type="text" data-testid="edit-comment-commit-sha-${c.id}" value="${esc(c.commit_sha || "")}" placeholder="Commit SHA" aria-label="Edit comment commit SHA" style="width:170px;" />
@@ -5127,7 +5135,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         : `added ${fmtTsSec(item.created_at)}`;
       row.innerHTML = `
         <span style="display:flex; align-items:center; gap:8px; flex:1; flex-wrap:wrap;">
-          <input type="checkbox" data-testid="checklist-checkbox-${item.id}" ${item.completed ? "checked" : ""} />
+          <input type="checkbox" data-testid="checklist-checkbox-${item.id}" aria-label="Toggle checklist item ${esc(item.title)}" ${item.completed ? "checked" : ""} />
           <span data-testid="checklist-title-${item.id}" style="${item.completed ? "text-decoration:line-through; color:var(--muted);" : ""}">${esc(item.title)}</span>
           <span class="mono" style="font-size:11px; color:var(--muted);" data-testid="checklist-ts-${item.id}" title="${esc(item.completed_at || item.created_at || "")}">${esc(clTsLabel)}</span>
           <input type="text" class="hidden" data-testid="checklist-edit-input-${item.id}" value="${esc(item.title)}" style="max-width:260px;" />
@@ -8178,6 +8186,20 @@ _SPA_HTML = r"""<!DOCTYPE html>
         if (cp && !cp.classList.contains("hidden")) cp.classList.add("hidden");
         const sv = byTestId("save-view-modal");
         if (sv && !sv.classList.contains("hidden")) sv.classList.add("hidden");
+        const cm = byTestId("create-issue-modal");
+        if (cm && !cm.classList.contains("hidden")) {
+          const cancelBtn = byTestId("btn-create-cancel");
+          if (cancelBtn) cancelBtn.click();
+          else cm.classList.add("hidden");
+        }
+        const fm = byTestId("features-view");
+        if (fm && !fm.classList.contains("hidden")) {
+          const closeFeat = byTestId("btn-close-features");
+          if (closeFeat) closeFeat.click();
+          else fm.classList.add("hidden");
+        }
+        const dm = byTestId("confirm-delete-modal");
+        if (dm && !dm.classList.contains("hidden")) dm.classList.add("hidden");
         return;
       }
       const tgt = e.target;

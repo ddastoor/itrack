@@ -15,7 +15,7 @@ When a user tells an AI agent in a brand-new project:
 
 The agent executes **Bootstrap Mode** once:
 
-1. **Download and unpack the latest release bundle (`itrack-v2.3.1.zip`) into `./itrack/` at the host project root:**
+1. **Download and unpack the latest release bundle (`itrack-v2.4.0.zip`) into `./itrack/` at the host project root:**
    > **Important — Do NOT `git clone ddastoor/itrack` into `./itrack/`.** Always download the compiled release zip (`itrack-v*.zip`) from GitHub Releases so you drop in the clean, sourceless `.egg` runtime bundle without nested `.git` history or test suites.
 
    ```bash

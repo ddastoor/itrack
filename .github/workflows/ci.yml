@@ -38,6 +38,13 @@ jobs:
       - name: Bandit security scan
         run: bandit -c pyproject.toml -r itrack.py itrack-server.py itrack_core scripts -lll -q
 
+      - name: Vulture dead-code check
+        run: vulture itrack.py itrack-server.py itrack_core scripts --min-confidence 80
+
+      - name: Dependency CVE audit (pip-audit)
+        if: matrix.python-version == '3.12'
+        run: pip-audit
+
       - name: Unit, CLI, Hypothesis fuzz & WAL concurrency suite with coverage
         run: |
           python -B -m pytest -p no:cacheprovider -n auto \

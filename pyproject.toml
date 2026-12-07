@@ -2,6 +2,7 @@
 testpaths = ["tests/unit_and_cli", "tests/ui_e2e"]
 python_files = ["test_*.py"]
 addopts = ["-p", "no:cacheprovider"]
+timeout = 120
 markers = [
     "slow: long-running stress, fuzz, or browser tests",
     "e2e: Playwright browser end-to-end tests",
