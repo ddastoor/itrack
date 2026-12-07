@@ -678,3 +678,97 @@ def test_paginated_comments_and_unique_comment_ids_cli_ui_parity_e2e(ui_env: Liv
     expect(page.get_by_test_id("detail-number")).to_have_text("#2", timeout=5000)
     expect(page.get_by_test_id(f"comment-uid-{c_beta['id']}")).to_have_text(beta_uid)
     expect(page.get_by_test_id(f"comment-item-{c_beta['id']}")).to_have_class(re.compile(r"comment-highlight"))
+
+
+@pytest.mark.e2e
+def test_second_precision_timestamps_and_comment_traceability_cli_ui_parity_e2e(
+    ui_env: LiveUIEnv, tmp_path: Path
+) -> None:
+    """Verify #8 (second-precision timestamps everywhere) & #10 (comment commit/release traceability) in Web UI <-> CLI."""
+    page = ui_env.page
+    cli = ui_env.cli
+    ts_re = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC")
+
+    sha1 = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+    sha2 = "fedcba9876543210fedcba9876543210fedcba98"
+
+    cli.run_json("create", "--summary", "Traceable Feature", "--description", "Verify timestamps & traceability", "--checklist", "Check timestamps")
+    cli.run_json("create", "--summary", "Linked Target", "--description", "Related issue")
+    cli.run_json("check", "1", "1")
+    cli.run_json("link", "add", "1", "blocks", "2")
+    att_file = tmp_path / "proof.txt"
+    att_file.write_text("proof artifact", encoding="utf-8")
+    att = cli.run_json("attachment", "add", "1", str(att_file))
+    cm = cli.run_json("commit", "link", "1", sha1, "--subject", "Initial implementation (Refs #1)")
+    c1 = cli.run_json(
+        "comment",
+        "add",
+        "1",
+        "--author",
+        "antigravity",
+        "--body",
+        "Milestone 1 complete and verified.",
+        "--commit-sha",
+        sha1,
+        "--git-branch",
+        "main",
+        "--release-tag",
+        "v1.5.0",
+        "--release-status",
+        "released",
+        "--commit-url",
+        f"https://github.com/ddastoor/itrack/commit/{sha1}",
+        "--release-url",
+        "https://github.com/ddastoor/itrack/releases/tag/v1.5.0",
+    )
+
+    page.goto(ui_env.base_url)
+    # 1. Issues table shows second-precision UTC timestamp
+    expect(page.get_by_test_id("issue-updated-1")).to_have_text(ts_re, timeout=5000)
+
+    # 2. Issue detail shows second-precision timestamps across metadata, checklist, attachment, relationship, commit, comment, activity
+    page.get_by_test_id("issue-number-1").click()
+    expect(page.get_by_test_id("issue-detail-view")).to_be_visible(timeout=5000)
+    expect(page.get_by_test_id("detail-created-at")).to_have_text(ts_re)
+    expect(page.get_by_test_id("detail-updated-at")).to_have_text(ts_re)
+    expect(page.get_by_test_id("checklist-ts-1")).to_contain_text(ts_re)
+    expect(page.get_by_test_id(f"attachment-ts-{att['id']}")).to_have_text(ts_re)
+    expect(page.get_by_test_id("relationship-ts-1")).to_have_text(ts_re)
+    expect(page.get_by_test_id(f"commit-ts-{cm['id']}")).to_have_text(ts_re)
+    expect(page.get_by_test_id(f"comment-created-at-{c1['id']}")).to_have_text(ts_re)
+    expect(page.locator('[data-testid^="activity-ts-"]').first).to_have_text(ts_re)
+
+    # 3. CLI-created comment traceability badge row renders in Issue Detail + Copy SHA works
+    expect(page.get_by_test_id(f"comment-traceability-{c1['id']}")).to_be_visible()
+    expect(page.get_by_test_id(f"comment-trace-sha-{c1['id']}")).to_have_text(sha1[:10])
+    expect(page.get_by_test_id(f"comment-trace-branch-{c1['id']}")).to_have_text("branch: main")
+    expect(page.get_by_test_id(f"comment-trace-tag-{c1['id']}")).to_have_text("v1.5.0")
+    expect(page.get_by_test_id(f"comment-trace-status-{c1['id']}")).to_have_text("released")
+    page.get_by_test_id(f"btn-copy-comment-sha-{c1['id']}").click()
+    expect(page.get_by_test_id(f"btn-copy-comment-sha-{c1['id']}")).to_contain_text(sha1)
+
+    # 4. Post a second chronological comment from Web UI with traceability inputs & verify CLI parity
+    page.get_by_test_id("new-comment-editor").fill("Follow-up checkpoint posted from Web UI.")
+    page.get_by_test_id("comment-commit-sha-input").fill(sha2)
+    page.get_by_test_id("comment-git-branch-input").fill("release/1.5")
+    page.get_by_test_id("comment-release-tag-input").fill("v1.5.0-rc1")
+    page.get_by_test_id("comment-release-status-select").select_option("tagged")
+    page.get_by_test_id("btn-add-comment").click()
+
+    expect(page.get_by_test_id("comment-traceability-2")).to_be_visible(timeout=5000)
+    expect(page.get_by_test_id("comment-trace-sha-2")).to_have_text(sha2[:10])
+    expect(page.get_by_test_id("comment-trace-status-2")).to_have_text("tagged")
+
+    cli_c2 = cli.run_json("comment", "show", "C-2")
+    assert cli_c2["commit_sha"] == sha2
+    assert cli_c2["git_branch"] == "release/1.5"
+    assert cli_c2["release_tag"] == "v1.5.0-rc1"
+    assert cli_c2["release_status"] == "tagged"
+
+    # 5. All Comments tab shows both traceability badge rows and second-precision timestamps
+    page.get_by_test_id("nav-comments").click()
+    expect(page.get_by_test_id("comments-view")).to_be_visible(timeout=5000)
+    expect(page.get_by_test_id("all-comment-created-at-2")).to_have_text(ts_re)
+    expect(page.get_by_test_id("all-comment-traceability-2")).to_be_visible()
+    expect(page.get_by_test_id("all-comment-trace-status-1")).to_have_text("released")
+    expect(page.get_by_test_id("all-comment-trace-status-2")).to_have_text("tagged")

@@ -8,13 +8,18 @@ import sys
 from typing import Any, BinaryIO, TextIO
 
 from itrack_core.analytics import compute_workspace_stats
-from itrack_core.git_tracker import sync_repo_commits
+from itrack_core.git_tracker import (
+    inspect_git_head,
+    resolve_comment_traceability_with_git,
+    sync_repo_commits,
+)
 from itrack_core.models import (
     ITrackError,
     VALID_BOARD_GROUP_BY,
     VALID_ISSUE_TYPES,
     VALID_PRIORITIES,
     VALID_RELATIONSHIP_TYPES,
+    VALID_RELEASE_STATUSES,
     VALID_STATUSES,
     VALID_VIEW_MODES,
     VERSION,
@@ -179,8 +184,18 @@ MCP_TOOLS_CATALOG: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "itrack_git_head",
+        "description": "Inspect local git HEAD (full 40-char commit SHA, branch, tag, release_status, and derived GitHub URLs) for comment traceability.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_path": {"type": "string"},
+            },
+        },
+    },
+    {
         "name": "itrack_add_comment",
-        "description": "Add a rich-text comment to an issue and optionally transition its status.",
+        "description": "Add a rich-text comment to an issue with optional Git commit/GitHub release traceability metadata and status transition.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -188,13 +203,21 @@ MCP_TOOLS_CATALOG: list[dict[str, Any]] = [
                 "body": {"type": "string"},
                 "author": {"type": "string"},
                 "status": {"type": "string", "enum": list(VALID_STATUSES)},
+                "commit_sha": {"type": "string"},
+                "git_branch": {"type": "string"},
+                "release_tag": {"type": "string"},
+                "release_status": {"type": "string", "enum": list(VALID_RELEASE_STATUSES)},
+                "commit_url": {"type": "string"},
+                "release_url": {"type": "string"},
+                "auto_git": {"type": "boolean", "default": False},
+                "repo_path": {"type": "string"},
             },
             "required": ["issue_number", "body"],
         },
     },
     {
         "name": "itrack_sync_comment",
-        "description": "Create or update a [SYNC-POINT] handoff comment on an issue.",
+        "description": "Create or update a [SYNC-POINT] handoff comment on an issue with optional Git commit/release traceability metadata.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -204,6 +227,14 @@ MCP_TOOLS_CATALOG: list[dict[str, Any]] = [
                 "replace_latest": {"type": "boolean", "default": False},
                 "author": {"type": "string"},
                 "status": {"type": "string", "enum": list(VALID_STATUSES)},
+                "commit_sha": {"type": "string"},
+                "git_branch": {"type": "string"},
+                "release_tag": {"type": "string"},
+                "release_status": {"type": "string", "enum": list(VALID_RELEASE_STATUSES)},
+                "commit_url": {"type": "string"},
+                "release_url": {"type": "string"},
+                "auto_git": {"type": "boolean", "default": False},
+                "repo_path": {"type": "string"},
             },
             "required": ["issue_number", "body"],
         },
@@ -443,22 +474,46 @@ def _dispatch_tool(store: IssueStore, name: str, args: dict[str, Any]) -> Any:
         )
     if name == "itrack_get_comment":
         return store.get_comment_by_id(args["comment_id"])
+    if name == "itrack_git_head":
+        return inspect_git_head(repo_path=args.get("repo_path"))
     if name == "itrack_add_comment":
+        trace_kw = resolve_comment_traceability_with_git(
+            commit_sha=args.get("commit_sha"),
+            git_branch=args.get("git_branch"),
+            release_tag=args.get("release_tag"),
+            release_status=args.get("release_status"),
+            commit_url=args.get("commit_url"),
+            release_url=args.get("release_url"),
+            auto_git=bool(args.get("auto_git", False)),
+            repo_path=args.get("repo_path"),
+        )
         cmt = store.add_comment(
             args["issue_number"],
             args["body"],
             author=args.get("author"),
+            **trace_kw,
         )
         if args.get("status") is not None:
             store.update_issue(args["issue_number"], status=args["status"], actor=args.get("author"))
         return cmt
     if name == "itrack_sync_comment":
+        trace_kw = resolve_comment_traceability_with_git(
+            commit_sha=args.get("commit_sha"),
+            git_branch=args.get("git_branch"),
+            release_tag=args.get("release_tag"),
+            release_status=args.get("release_status"),
+            commit_url=args.get("commit_url"),
+            release_url=args.get("release_url"),
+            auto_git=bool(args.get("auto_git", False)),
+            repo_path=args.get("repo_path"),
+        )
         cmt = store.sync_comment(
             args["issue_number"],
             args["body"],
             comment_id=args.get("comment_id"),
             replace_latest=bool(args.get("replace_latest", False)),
             author=args.get("author"),
+            **trace_kw,
         )
         if args.get("status") is not None:
             store.update_issue(args["issue_number"], status=args["status"], actor=args.get("author"))

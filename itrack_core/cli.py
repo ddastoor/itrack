@@ -32,6 +32,7 @@ from itrack_core.git_tracker import (
     inspect_git_commit,
     install_git_hook,
     remove_git_hook,
+    resolve_comment_traceability_with_git,
     sync_repo_commits,
 )
 from itrack_core.mcp_server import get_mcp_tools_manifest, run_mcp_stdio_server
@@ -45,6 +46,7 @@ from itrack_core.models import (
     VALID_STATUSES,
     VERSION,
     ValidationError,
+    format_timestamp_seconds,
     normalize_label_list,
     parse_issue_number,
     parse_positive_int,
@@ -66,7 +68,13 @@ from itrack_core.server_ctl import (
     start_server,
     stop_server,
 )
-from itrack_core.storage import DEFAULT_REPO_ROOT, IssueStore, init_workspace, resolve_data_dir
+from itrack_core.storage import (
+    DEFAULT_REPO_ROOT,
+    IssueStore,
+    _UNSET as _STORE_UNSET,
+    init_workspace,
+    resolve_data_dir,
+)
 
 
 def _parse_unique_attachment_ids(raw_ids: Sequence[str] | None) -> list[int]:
@@ -189,6 +197,22 @@ def _add_comment_body_and_media_args(
     parser.add_argument("--image-alt", action="append", default=None, help="Alt text for embedded image.")
     parser.add_argument("--image-url", action="append", default=None, help="Embed image by URL or data URI.")
     parser.add_argument("--attach", action="append", default=None, help="Attach a local file to the comment (repeatable).")
+    parser.add_argument("--commit-sha", default=None, help="Optional Git commit SHA (7-40 hex) for traceability.")
+    parser.add_argument("--git-branch", default=None, help="Optional Git branch name for traceability.")
+    parser.add_argument("--release-tag", default=None, help="Optional release tag (e.g. v1.5.0) for traceability.")
+    parser.add_argument(
+        "--release-status",
+        default=None,
+        help="Optional GitHub/release status (local_only|pushed|tagged|released).",
+    )
+    parser.add_argument("--commit-url", default=None, help="Optional GitHub/VCS commit URL.")
+    parser.add_argument("--release-url", default=None, help="Optional GitHub/VCS release URL.")
+    parser.add_argument(
+        "--auto-git",
+        action="store_true",
+        help="Auto-fill unset commit SHA, branch, release tag/status, and GitHub URLs from local git HEAD.",
+    )
+    parser.add_argument("--repo", dest="git_repo", default=None, help="Optional local git repo path for --auto-git / GitHub URL derivation.")
     if include_remove_attachment:
         parser.add_argument(
             "--remove-attachment",
@@ -1082,6 +1106,53 @@ def _print_json(data: Any) -> None:
     sys.stdout.write(json.dumps(data, indent=2) + "\n")
 
 
+def _format_comment_traceability_line(cmt: dict[str, Any]) -> str | None:
+    parts: list[str] = []
+    if cmt.get("commit_sha"):
+        sha_s = str(cmt["commit_sha"])
+        br = f" ({cmt['git_branch']})" if cmt.get("git_branch") else ""
+        parts.append(f"commit:{sha_s}{br}")
+    if cmt.get("release_tag") or cmt.get("release_status"):
+        rel_bits = [b for b in (cmt.get("release_tag"), f"[{cmt['release_status']}]" if cmt.get("release_status") else None) if b]
+        parts.append(f"release:{' '.join(rel_bits)}")
+    if cmt.get("commit_url"):
+        parts.append(f"commit_url:{cmt['commit_url']}")
+    if cmt.get("release_url"):
+        parts.append(f"release_url:{cmt['release_url']}")
+    return f"Traceability: {' | '.join(parts)}" if parts else None
+
+
+def _resolve_cli_comment_traceability(args: argparse.Namespace, *, partial: bool = False) -> tuple[dict[str, Any], bool]:
+    keys = ("commit_sha", "git_branch", "release_tag", "release_status", "commit_url", "release_url")
+    auto_git = bool(getattr(args, "auto_git", False))
+    repo_path = getattr(args, "git_repo", None)
+    raw_vals = {k: getattr(args, k, None) for k in keys}
+    has_any = auto_git or any(v is not None for v in raw_vals.values())
+    if partial and not has_any:
+        return {k: _STORE_UNSET for k in keys}, False
+    resolved = resolve_comment_traceability_with_git(
+        commit_sha=raw_vals["commit_sha"],
+        git_branch=raw_vals["git_branch"],
+        release_tag=raw_vals["release_tag"],
+        release_status=raw_vals["release_status"],
+        commit_url=raw_vals["commit_url"],
+        release_url=raw_vals["release_url"],
+        auto_git=auto_git,
+        repo_path=repo_path,
+    )
+    if not partial:
+        return resolved, has_any
+    out: dict[str, Any] = {}
+    for k in keys:
+        if raw_vals[k] is not None or (auto_git and resolved[k] is not None) or (
+            k in ("commit_url", "release_url") and resolved[k] is not None
+        ):
+            out[k] = resolved[k]
+        else:
+            out[k] = _STORE_UNSET
+    return out, has_any
+
+
 def _print_issue_detail_human(issue: dict[str, Any]) -> None:
     lines: list[str] = [
         f"{issue['display_id']} — {issue['summary']}",
@@ -1090,15 +1161,15 @@ def _print_issue_detail_human(issue: dict[str, Any]) -> None:
         f"Labels: {', '.join(issue.get('labels') or []) or 'none'}",
         f"Assignee: {issue.get('assignee') or 'unassigned'} | Reporter: {issue.get('reporter') or 'unknown'}",
         f"Milestone: {issue.get('milestone') or 'none'} | Due Date: {issue.get('due_date') or 'none'}",
-        f"Created: {issue['created_at']} | Updated: {issue['updated_at']}"
-        + (f" | Closed: {issue['closed_at']}" if issue.get("closed_at") else ""),
+        f"Created: {format_timestamp_seconds(issue['created_at'])} | Updated: {format_timestamp_seconds(issue['updated_at'])}"
+        + (f" | Closed: {format_timestamp_seconds(issue['closed_at'])}" if issue.get("closed_at") else ""),
     ]
     if issue.get("cloned_from"):
         lines.append(f"Cloned From: #{issue['cloned_from']}")
     if issue.get("parent_number"):
         lines.append(f"Parent Issue: #{issue['parent_number']}")
     if issue.get("claimed_by"):
-        lines.append(f"Claimed By: {issue['claimed_by']} at {issue.get('claimed_at') or '-'}")
+        lines.append(f"Claimed By: {issue['claimed_by']} at {format_timestamp_seconds(issue.get('claimed_at'))}")
     lines.append(f"Ready Queue Eligible: {'yes' if issue.get('is_ready') else 'no'}")
     lines.append("")
     lines.append("Description:")
@@ -1111,7 +1182,12 @@ def _print_issue_detail_human(issue: dict[str, Any]) -> None:
     if checklist:
         for item in checklist:
             mark = "x" if item.get("completed") else " "
-            lines.append(f"  [{mark}] (#{item['id']}) {item['title']}")
+            ts_note = (
+                f" [completed {format_timestamp_seconds(item['completed_at'])}]"
+                if item.get("completed") and item.get("completed_at")
+                else f" [added {format_timestamp_seconds(item.get('created_at'))}]"
+            )
+            lines.append(f"  [{mark}] (#{item['id']}) {item['title']}{ts_note}")
     else:
         lines.append("  (none)")
 
@@ -1130,7 +1206,10 @@ def _print_issue_detail_human(issue: dict[str, Any]) -> None:
     lines.append(f"Git Commits ({len(commits)}):")
     if commits:
         for cm in commits:
-            lines.append(f"  [{cm['id']}] {cm['short_sha']} ({cm['link_kind']}) {cm['subject']} — {cm['author'] or 'unknown'}")
+            cm_ts = format_timestamp_seconds(cm.get("committed_at") or cm.get("created_at"))
+            lines.append(
+                f"  [{cm['id']}] {cm['short_sha']} ({cm['link_kind']}) {cm['subject']} — {cm['author'] or 'unknown'} ({cm_ts})"
+            )
     else:
         lines.append("  (none)")
 
@@ -1139,9 +1218,10 @@ def _print_issue_detail_human(issue: dict[str, Any]) -> None:
     lines.append(f"Relationships ({len(rels)}):")
     if rels:
         for rel in rels:
+            rel_ts = format_timestamp_seconds(rel.get("created_at"))
             lines.append(
                 f"  [{rel['id']}] {rel['relation_type']} {rel['target_display_id']} "
-                f"({rel['target_summary']}) [{rel['target_status']}]"
+                f"({rel['target_summary']}) [{rel['target_status']}] ({rel_ts})"
             )
     else:
         lines.append("  (none)")
@@ -1153,8 +1233,9 @@ def _print_issue_detail_human(issue: dict[str, Any]) -> None:
         for att in attachments:
             scope_note = f" [comment #{att['comment_id']}]" if att.get("comment_id") is not None else ""
             desc_note = f" — {att['description']}" if att.get("description") else ""
+            att_ts = format_timestamp_seconds(att.get("created_at"))
             lines.append(
-                f"  [{att['id']}] {att['filename']} ({att['mime_type']}, {att['size_bytes']} bytes){scope_note}{desc_note}"
+                f"  [{att['id']}] {att['filename']} ({att['mime_type']}, {att['size_bytes']} bytes, {att_ts}){scope_note}{desc_note}"
             )
     else:
         lines.append("  (none)")
@@ -1164,15 +1245,19 @@ def _print_issue_detail_human(issue: dict[str, Any]) -> None:
     lines.append(f"Comments ({len(comments)}):")
     if comments:
         for c in comments:
-            edited = f" [edited {c['updated_at']}]" if c.get("is_edited") else ""
+            edited = f" [edited {format_timestamp_seconds(c['updated_at'])}]" if c.get("is_edited") else ""
             c_uid = c.get("display_id") or f"C-{c['id']}"
-            lines.append(f"  [{c_uid}] Comment #{c['id']} by {c['author']} ({c['created_at']}){edited}:")
+            lines.append(f"  [{c_uid}] Comment #{c['id']} by {c['author']} ({format_timestamp_seconds(c['created_at'])}){edited}:")
+            trace_line = _format_comment_traceability_line(c)
+            if trace_line:
+                lines.append(f"    {trace_line}")
             rendered = render_rich_html_for_cli(c.get("body", ""))
             for rline in rendered.splitlines() or [""]:
                 lines.append(f"    {rline}")
             for catt in c.get("attachments", []):
+                catt_ts = format_timestamp_seconds(catt.get("created_at"))
                 lines.append(
-                    f"    [Attachment #{catt['id']}] {catt['filename']} ({catt['mime_type']}, {catt['size_bytes']} bytes)"
+                    f"    [Attachment #{catt['id']}] {catt['filename']} ({catt['mime_type']}, {catt['size_bytes']} bytes, {catt_ts})"
                 )
     else:
         lines.append("  (none)")
@@ -1182,7 +1267,7 @@ def _print_issue_detail_human(issue: dict[str, Any]) -> None:
     lines.append(f"Activity ({len(activity)}):")
     if activity:
         for ev in activity:
-            lines.append(f"  [{ev['id']}] {ev['created_at']} {ev['event_type']} by {ev['actor']}: {ev['summary']}")
+            lines.append(f"  [{ev['id']}] {format_timestamp_seconds(ev['created_at'])} {ev['event_type']} by {ev['actor']}: {ev['summary']}")
     else:
         lines.append("  (none)")
 
@@ -1199,7 +1284,7 @@ def _print_issue_context_human(ctx: dict[str, Any]) -> None:
     latest = ctx.get("latest_sync_point")
     if latest:
         sys.stdout.write(
-            f"Latest [SYNC-POINT] (Comment #{latest['id']} by {latest['author']} at {latest['updated_at']}):\n"
+            f"Latest [SYNC-POINT] (Comment #{latest['id']} by {latest['author']} at {format_timestamp_seconds(latest['updated_at'])}):\n"
         )
         for line in render_rich_html_for_cli(latest.get("body", "")).splitlines() or [""]:
             sys.stdout.write(f"  {line}\n")
@@ -1255,7 +1340,9 @@ def _print_paginated_list_human(res: dict[str, Any]) -> None:
         sys.stdout.write(
             f"  {item['display_id']}  {item['summary']}  "
             f"({item['status']} | {item['priority']} | {item['issue_type']}{lbls} | "
-            f"assignee:{assignee} | comments:{item['comment_count']} | updated:{item['updated_at']}{arch})\n"
+            f"assignee:{assignee} | comments:{item['comment_count']} | "
+            f"created:{format_timestamp_seconds(item['created_at'])} | "
+            f"updated:{format_timestamp_seconds(item['updated_at'])}{arch})\n"
         )
 
 
@@ -2064,7 +2151,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     for rel in rels:
                         sys.stdout.write(
                             f"  [{rel['id']}] {rel['relation_type']} {rel['target_display_id']} "
-                            f"({rel['target_summary']}) [{rel['target_status']}]\n"
+                            f"({rel['target_summary']}) [{rel['target_status']}] ({format_timestamp_seconds(rel.get('created_at'))})\n"
                         )
                 return 0
 
@@ -2168,6 +2255,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     use_editor=use_editor,
                     editor_cmd=getattr(args, "editor_cmd", None),
                 )
+                trace_kw, _ = _resolve_cli_comment_traceability(args, partial=False)
                 uploaded_assets = []
                 eff_actor = _resolve_comment_actor(args.author, actor) or actor
                 try:
@@ -2181,12 +2269,14 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                             full_body,
                             replace_latest=False,
                             author=eff_actor,
+                            **trace_kw,
                         )
                     else:
                         cmt = store.add_comment(
                             args.issue_number,
                             full_body,  # type: ignore[arg-type]
                             author=eff_actor,
+                            **trace_kw,
                         )
                     cmt = _finalize_comment_attachments_and_status(
                         store,
@@ -2203,10 +2293,14 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 if json_mode:
                     _print_json(cmt)
                 else:
+                    c_uid = cmt.get("display_id") or f"C-{cmt['id']}"
                     sys.stdout.write(
-                        f"Comment #{cmt['id']} added to #{cmt['issue_number']} by {cmt['author']}:\n"
-                        f"{render_rich_html_for_cli(cmt['body'])}\n"
+                        f"[{c_uid}] Comment #{cmt['id']} added to #{cmt['issue_number']} by {cmt['author']} ({format_timestamp_seconds(cmt['created_at'])}):\n"
                     )
+                    trace_line = _format_comment_traceability_line(cmt)
+                    if trace_line:
+                        sys.stdout.write(f"  {trace_line}\n")
+                    sys.stdout.write(f"{render_rich_html_for_cli(cmt['body'])}\n")
                     for catt in cmt.get("attachments", []):
                         sys.stdout.write(f"  [Attachment #{catt['id']}] {catt['filename']}\n")
                 return 0
@@ -2263,7 +2357,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     if not cmts_out:
                         sys.stdout.write("  No matching comments found.\n")
                     for c in cmts_out:
-                        edited = f" [edited {c['updated_at']}]" if c.get("is_edited") else ""
+                        edited = f" [edited {format_timestamp_seconds(c['updated_at'])}]" if c.get("is_edited") else ""
                         c_uid = c.get("display_id") or f"C-{c['id']}"
                         issue_ctx = ""
                         if payload["issue_number"] is None:
@@ -2271,8 +2365,11 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                             i_sum = c.get("issue_summary") or ""
                             issue_ctx = f" on #{c['issue_number']} [{i_st}] {i_sum} —"
                         sys.stdout.write(
-                            f"  [{c_uid}] Comment #{c['id']}{issue_ctx} by {c['author']} ({c['created_at']}){edited}:\n"
+                            f"  [{c_uid}] Comment #{c['id']}{issue_ctx} by {c['author']} ({format_timestamp_seconds(c['created_at'])}){edited}:\n"
                         )
+                        trace_line = _format_comment_traceability_line(c)
+                        if trace_line:
+                            sys.stdout.write(f"    {trace_line}\n")
                         for line in render_rich_html_for_cli(c["body"]).splitlines() or [""]:
                             sys.stdout.write(f"    {line}\n")
                         for catt in c.get("attachments", []):
@@ -2287,13 +2384,16 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 if json_mode:
                     _print_json(cmt)
                 else:
-                    edited = f" [edited {cmt['updated_at']}]" if cmt.get("is_edited") else ""
+                    edited = f" [edited {format_timestamp_seconds(cmt['updated_at'])}]" if cmt.get("is_edited") else ""
                     c_uid = cmt.get("display_id") or f"C-{cmt['id']}"
                     st_ctx = f" [{cmt['issue_status']}]" if cmt.get("issue_status") else ""
                     sys.stdout.write(
-                        f"[{c_uid}] Comment #{cmt['id']} on #{cmt['issue_number']}{st_ctx} by {cmt['author']} ({cmt['created_at']}){edited}:\n"
-                        f"{render_rich_html_for_cli(cmt['body'])}\n"
+                        f"[{c_uid}] Comment #{cmt['id']} on #{cmt['issue_number']}{st_ctx} by {cmt['author']} ({format_timestamp_seconds(cmt['created_at'])}){edited}:\n"
                     )
+                    trace_line = _format_comment_traceability_line(cmt)
+                    if trace_line:
+                        sys.stdout.write(f"  {trace_line}\n")
+                    sys.stdout.write(f"{render_rich_html_for_cli(cmt['body'])}\n")
                     for catt in cmt.get("attachments", []):
                         sys.stdout.write(f"  [Attachment #{catt['id']}] {catt['filename']}\n")
                 return 0
@@ -2309,6 +2409,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     raise ValidationError("Specify only one comment body source (inline, file, stdin, or --editor).")
                 preloaded_atts = _validate_readable_files(args.attach, label="Attachment")
                 rem_att_ids = _parse_unique_attachment_ids(getattr(args, "remove_attachment", None))
+                trace_kw, has_trace = _resolve_cli_comment_traceability(args, partial=True)
                 has_media_inputs = bool(args.image or args.image_url or preloaded_atts)
                 has_any_change = bool(
                     args.body is not None
@@ -2319,14 +2420,15 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     or rem_att_ids
                     or args.sync_point
                     or target_status is not None
+                    or has_trace
                 )
                 if is_append and not has_any_change:
                     raise ValidationError(
-                        "Provide comment body, image, attachment, sync-point, or status update to append."
+                        "Provide comment body, image, attachment, traceability metadata, sync-point, or status update to append."
                     )
                 if handler == "comment_edit" and not has_any_change:
                     raise ValidationError(
-                        "Provide comment body, image, attachment changes, sync-point, or status update."
+                        "Provide comment body, image, attachment changes, traceability metadata, sync-point, or status update."
                     )
                 existing_cmt = store.get_comment(args.issue_number, args.comment_id)
                 existing_cmt_att_ids = {int(a["id"]) for a in existing_cmt.get("attachments", [])}
@@ -2364,6 +2466,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                                 append_body,  # type: ignore[arg-type]
                                 actor=eff_actor,
                                 as_sync_point=bool(args.sync_point),
+                                **trace_kw,
                             )
                         elif args.sync_point:
                             cmt = store.sync_comment(
@@ -2371,13 +2474,15 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                                 None,
                                 comment_id=existing_cmt["id"],
                                 author=eff_actor,
+                                **trace_kw,
                             )
-                        elif preloaded_atts or rem_att_ids:
+                        elif preloaded_atts or rem_att_ids or has_trace:
                             cmt = store.update_comment(
                                 args.issue_number,
                                 args.comment_id,
                                 existing_cmt["body"],
                                 actor=eff_actor,
+                                **trace_kw,
                             )
                         else:
                             cmt = existing_cmt
@@ -2389,13 +2494,15 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                                     None,
                                     comment_id=existing_cmt["id"],
                                     author=eff_actor,
+                                    **trace_kw,
                                 )
-                            elif preloaded_atts or rem_att_ids:
+                            elif preloaded_atts or rem_att_ids or has_trace:
                                 cmt = store.update_comment(
                                     args.issue_number,
                                     args.comment_id,
                                     existing_cmt["body"],
                                     actor=eff_actor,
+                                    **trace_kw,
                                 )
                             else:
                                 cmt = existing_cmt
@@ -2410,13 +2517,15 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                                     body_arg,
                                     comment_id=existing_cmt["id"],
                                     author=eff_actor,
+                                    **trace_kw,
                                 )
                             else:
                                 cmt = store.update_comment(
                                     args.issue_number,
                                     args.comment_id,
-                                    body_arg,  # type: ignore[arg-type]
+                                    body_arg,
                                     actor=eff_actor,
+                                    **trace_kw,
                                 )
                     cmt = _finalize_comment_attachments_and_status(
                         store,
@@ -2433,10 +2542,14 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 if json_mode:
                     _print_json(cmt)
                 else:
+                    c_uid = cmt.get("display_id") or f"C-{cmt['id']}"
                     sys.stdout.write(
-                        f"Comment #{cmt['id']} on #{cmt['issue_number']} updated ({cmt['updated_at']}):\n"
-                        f"{render_rich_html_for_cli(cmt['body'])}\n"
+                        f"[{c_uid}] Comment #{cmt['id']} on #{cmt['issue_number']} updated ({format_timestamp_seconds(cmt['updated_at'])}):\n"
                     )
+                    trace_line = _format_comment_traceability_line(cmt)
+                    if trace_line:
+                        sys.stdout.write(f"  {trace_line}\n")
+                    sys.stdout.write(f"{render_rich_html_for_cli(cmt['body'])}\n")
                     for catt in cmt.get("attachments", []):
                         sys.stdout.write(f"  [Attachment #{catt['id']}] {catt['filename']}\n")
                 return 0
@@ -2489,6 +2602,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         else ""
                     ),
                 )
+                is_sync_update = sync_existing_cmt is not None
+                trace_kw, _ = _resolve_cli_comment_traceability(args, partial=is_sync_update)
                 uploaded_assets = []
                 eff_actor = _resolve_comment_actor(args.author, actor) or actor
                 try:
@@ -2507,6 +2622,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         comment_id=args.comment_id,
                         replace_latest=bool(args.replace_latest),
                         author=eff_actor,
+                        **trace_kw,
                     )
                     cmt = _finalize_comment_attachments_and_status(
                         store,
@@ -2524,10 +2640,15 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     _print_json(cmt)
                 else:
                     action_word = "updated" if cmt.get("is_edited") else "added"
+                    c_uid = cmt.get("display_id") or f"C-{cmt['id']}"
+                    ts_disp = format_timestamp_seconds(cmt["updated_at"] if cmt.get("is_edited") else cmt["created_at"])
                     sys.stdout.write(
-                        f"Sync-point comment #{cmt['id']} {action_word} on #{cmt['issue_number']}:\n"
-                        f"{render_rich_html_for_cli(cmt['body'])}\n"
+                        f"[{c_uid}] Sync-point comment #{cmt['id']} {action_word} on #{cmt['issue_number']} ({ts_disp}):\n"
                     )
+                    trace_line = _format_comment_traceability_line(cmt)
+                    if trace_line:
+                        sys.stdout.write(f"  {trace_line}\n")
+                    sys.stdout.write(f"{render_rich_html_for_cli(cmt['body'])}\n")
                     for catt in cmt.get("attachments", []):
                         sys.stdout.write(f"  [Attachment #{catt['id']}] {catt['filename']}\n")
                 return 0
@@ -2573,8 +2694,9 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     for att in atts:
                         scope_note = f" [comment #{att['comment_id']}]" if att.get("comment_id") is not None else ""
                         desc_note = f" — {att['description']}" if att.get("description") else ""
+                        att_ts = format_timestamp_seconds(att.get("created_at"))
                         sys.stdout.write(
-                            f"  [{att['id']}] {att['filename']} ({att['mime_type']}, {att['size_bytes']} bytes){scope_note}{desc_note}\n"
+                            f"  [{att['id']}] {att['filename']} ({att['mime_type']}, {att['size_bytes']} bytes, {att_ts}){scope_note}{desc_note}\n"
                         )
                 return 0
 
@@ -2637,7 +2759,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     sys.stdout.write(f"Activity history for #{num} ({len(events)}):\n")
                     for ev in events:
                         sys.stdout.write(
-                            f"  [{ev['id']}] {ev['created_at']} {ev['event_type']} by {ev['actor']}: {ev['summary']}\n"
+                            f"  [{ev['id']}] {format_timestamp_seconds(ev['created_at'])} {ev['event_type']} by {ev['actor']}: {ev['summary']}\n"
                         )
                 return 0
 
@@ -2789,7 +2911,12 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     sys.stdout.write(f"Checklist for #{num} ({done}/{total}):\n")
                     for it in items:
                         mark = "x" if it.get("completed") else " "
-                        sys.stdout.write(f"  [{mark}] (#{it['id']}) {it['title']}\n")
+                        ts_note = (
+                            f" [completed {format_timestamp_seconds(it['completed_at'])}]"
+                            if it.get("completed") and it.get("completed_at")
+                            else f" [added {format_timestamp_seconds(it.get('created_at'))}]"
+                        )
+                        sys.stdout.write(f"  [{mark}] (#{it['id']}) {it['title']}{ts_note}\n")
                 return 0
 
             if handler == "checklist_add":
@@ -3134,8 +3261,9 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 else:
                     sys.stdout.write(f"Git Commits for #{num} ({len(commits)}):\n")
                     for cm in commits:
+                        cm_ts = format_timestamp_seconds(cm.get("committed_at") or cm.get("created_at"))
                         sys.stdout.write(
-                            f"  [{cm['id']}] {cm['short_sha']} ({cm['link_kind']}) {cm['subject']} — {cm['author'] or 'unknown'}\n"
+                            f"  [{cm['id']}] {cm['short_sha']} ({cm['link_kind']}) {cm['subject']} — {cm['author'] or 'unknown'} ({cm_ts})\n"
                         )
                 return 0
 
@@ -3189,7 +3317,9 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         sys.stdout.write(f"Workspace Events (latest_id={latest_id}, count={len(evs)}):\n")
                         for ev in evs:
                             iss_tag = f" #{ev['issue_number']}" if ev.get("issue_number") else ""
-                            sys.stdout.write(f"  [{ev['id']}] {ev['created_at']} {ev['event_type']}{iss_tag} by {ev['actor']}: {ev['summary']}\n")
+                            sys.stdout.write(
+                                f"  [{ev['id']}] {format_timestamp_seconds(ev['created_at'])} {ev['event_type']}{iss_tag} by {ev['actor']}: {ev['summary']}\n"
+                            )
                     return 0
 
                 if args.poll_interval <= 0:
@@ -3207,7 +3337,9 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                                 sys.stdout.write(json.dumps(ev) + "\n")
                             else:
                                 iss_tag = f" #{ev['issue_number']}" if ev.get("issue_number") else ""
-                                sys.stdout.write(f"[{ev['id']}] {ev['created_at']} {ev['event_type']}{iss_tag} by {ev['actor']}: {ev['summary']}\n")
+                                sys.stdout.write(
+                                    f"[{ev['id']}] {format_timestamp_seconds(ev['created_at'])} {ev['event_type']}{iss_tag} by {ev['actor']}: {ev['summary']}\n"
+                                )
                         sys.stdout.flush()
                         if deadline is not None:
                             rem = deadline - time.monotonic()

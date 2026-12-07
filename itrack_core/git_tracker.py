@@ -362,3 +362,201 @@ def remove_git_hook(*, repo_path: str | Path | None = None) -> dict[str, Any]:
         "repo_root": str(repo_root),
         "has_other_hooks": bool(rem_non_shebang),
     }
+
+
+_GITHUB_HTTPS_RE = re.compile(r"^https?://(?:[^@/]+@)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", re.IGNORECASE)
+_GITHUB_SSH_RE = re.compile(r"^(?:ssh://)?git@github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", re.IGNORECASE)
+
+
+def parse_github_repo_url(remote_url: str | None) -> str | None:
+    """Normalize a GitHub remote URL (HTTPS or SSH) to 'https://github.com/<owner>/<repo>', or None if non-GitHub."""
+    if not remote_url or not isinstance(remote_url, str):
+        return None
+    cleaned = remote_url.strip()
+    if not cleaned:
+        return None
+    for pat in (_GITHUB_HTTPS_RE, _GITHUB_SSH_RE):
+        m = pat.match(cleaned)
+        if m:
+            slug = m.group(1).strip("/")
+            if slug:
+                return f"https://github.com/{slug}"
+    return None
+
+
+def derive_github_traceability_urls(
+    remote_url: str | None,
+    *,
+    commit_sha: str | None = None,
+    release_tag: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Derive GitHub commit and release URLs from a GitHub remote URL (returns (None, None) for non-GitHub remotes)."""
+    base = parse_github_repo_url(remote_url)
+    if not base:
+        return None, None
+    c_url = f"{base}/commit/{commit_sha.strip()}" if commit_sha and commit_sha.strip() else None
+    r_url = f"{base}/releases/tag/{release_tag.strip()}" if release_tag and release_tag.strip() else None
+    return c_url, r_url
+
+
+def _get_origin_remote_url(repo_root: Path) -> str | None:
+    proc = subprocess.run(
+        ["git", "remote", "get-url", "origin"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    val = proc.stdout.strip()
+    return val or None
+
+
+def inspect_git_head(repo_path: str | Path | None = None) -> dict[str, Any]:
+    """Inspect HEAD commit SHA, branch, tag, pushed status, and optional GitHub URLs for comment traceability."""
+    try:
+        repo_root, _ = _resolve_repo_paths(repo_path)
+    except (ValidationError, ITrackError) as exc:
+        return {
+            "ok": True,
+            "available": False,
+            "reason": str(exc),
+            "commit_sha": None,
+            "short_sha": None,
+            "git_branch": None,
+            "release_tag": None,
+            "release_status": None,
+            "github_repo_url": None,
+            "commit_url": None,
+            "release_url": None,
+        }
+
+    sha_proc = subprocess.run(
+        ["git", "rev-parse", "--verify", "HEAD"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if sha_proc.returncode != 0 or not sha_proc.stdout.strip():
+        return {
+            "ok": True,
+            "available": False,
+            "repo_root": str(repo_root),
+            "reason": "Repository has no commits yet.",
+            "commit_sha": None,
+            "short_sha": None,
+            "git_branch": _current_branch(repo_root),
+            "release_tag": None,
+            "release_status": "local_only",
+            "github_repo_url": parse_github_repo_url(_get_origin_remote_url(repo_root)),
+            "commit_url": None,
+            "release_url": None,
+        }
+
+    full_sha = sha_proc.stdout.strip().lower()
+    branch = _current_branch(repo_root)
+    tag_proc = subprocess.run(
+        ["git", "tag", "--points-at", "HEAD"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    tags = [t.strip() for t in (tag_proc.stdout or "").splitlines() if t.strip()]
+    release_tag = tags[-1] if tags else None
+
+    remote_proc = subprocess.run(
+        ["git", "branch", "-r", "--contains", full_sha],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    is_pushed = bool(remote_proc.returncode == 0 and remote_proc.stdout.strip())
+    if release_tag:
+        release_status = "tagged"
+    elif is_pushed:
+        release_status = "pushed"
+    else:
+        release_status = "local_only"
+
+    remote_url = _get_origin_remote_url(repo_root)
+    github_repo_url = parse_github_repo_url(remote_url)
+    commit_url, release_url = derive_github_traceability_urls(
+        remote_url,
+        commit_sha=full_sha,
+        release_tag=release_tag,
+    )
+    return {
+        "ok": True,
+        "available": True,
+        "repo_root": str(repo_root),
+        "commit_sha": full_sha,
+        "short_sha": full_sha[:7],
+        "git_branch": branch,
+        "release_tag": release_tag,
+        "release_status": release_status,
+        "github_repo_url": github_repo_url,
+        "commit_url": commit_url,
+        "release_url": release_url,
+    }
+
+
+def resolve_comment_traceability_with_git(
+    *,
+    commit_sha: Any = None,
+    git_branch: Any = None,
+    release_tag: Any = None,
+    release_status: Any = None,
+    commit_url: Any = None,
+    release_url: Any = None,
+    auto_git: bool = False,
+    repo_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Optionally auto-fill from git HEAD and auto-derive GitHub URLs when origin is GitHub."""
+    sha_v = commit_sha
+    branch_v = git_branch
+    tag_v = release_tag
+    status_v = release_status
+    c_url_v = commit_url
+    r_url_v = release_url
+
+    head_info: dict[str, Any] | None = None
+    if auto_git:
+        head_info = inspect_git_head(repo_path=repo_path)
+        if head_info.get("available"):
+            if sha_v is None:
+                sha_v = head_info.get("commit_sha")
+            if branch_v is None:
+                branch_v = head_info.get("git_branch")
+            if tag_v is None:
+                tag_v = head_info.get("release_tag")
+            if status_v is None:
+                status_v = head_info.get("release_status")
+
+    # Auto-derive GitHub URLs whenever sha or tag is present and explicit URL was not passed
+    if (sha_v and not c_url_v) or (tag_v and not r_url_v):
+        if head_info is None:
+            head_info = inspect_git_head(repo_path=repo_path)
+        gh_base = head_info.get("github_repo_url") if head_info else None
+        if gh_base:
+            derived_c, derived_r = derive_github_traceability_urls(
+                gh_base,
+                commit_sha=str(sha_v) if isinstance(sha_v, str) else None,
+                release_tag=str(tag_v) if isinstance(tag_v, str) else None,
+            )
+            if sha_v and c_url_v is None and derived_c:
+                c_url_v = derived_c
+            if tag_v and r_url_v is None and derived_r:
+                r_url_v = derived_r
+
+    return {
+        "commit_sha": sha_v,
+        "git_branch": branch_v,
+        "release_tag": tag_v,
+        "release_status": status_v,
+        "commit_url": c_url_v,
+        "release_url": r_url_v,
+    }

@@ -32,6 +32,7 @@ from itrack_core.models import (
     VALID_ISSUE_TYPES,
     VALID_PRIORITIES,
     VALID_RELATIONSHIP_TYPES,
+    VALID_RELEASE_STATUSES,
     VALID_STATUSES,
     VALID_VIEW_MODES,
     VERSION,
@@ -52,6 +53,7 @@ from itrack_core.models import (
     validate_iso_date,
     validate_label_name,
     validate_optional_text,
+    validate_optional_url,
     validate_sort_by,
     validate_sort_order,
     validate_summary,
@@ -62,9 +64,60 @@ from itrack_core.richtext import (
 )
 
 
+_UNSET: Any = object()
+
+
 def _clean_actor(raw: Any, default: str = "anonymous") -> str:
     """Validate optional actor/author string and normalize blanks to `default`."""
     return validate_optional_text(raw) or default
+
+
+def _normalize_single_line_opt(raw: Any, field_name: str) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValidationError(f"Invalid {field_name}: must be a string.")
+    if "\n" in raw or "\r" in raw:
+        raise ValidationError(f"Invalid {field_name}: newlines are not allowed.")
+    cleaned = raw.strip()
+    return cleaned or None
+
+
+def _validate_comment_traceability(
+    *,
+    commit_sha: Any = None,
+    git_branch: Any = None,
+    release_tag: Any = None,
+    release_status: Any = None,
+    commit_url: Any = None,
+    release_url: Any = None,
+) -> dict[str, str | None]:
+    sha_clean: str | None = None
+    if commit_sha is not None:
+        if not isinstance(commit_sha, str):
+            raise ValidationError("Invalid commit_sha: must be a hex commit SHA string.")
+        if commit_sha.strip():
+            sha_clean = validate_git_sha(commit_sha)
+    branch_clean = _normalize_single_line_opt(git_branch, "git_branch")
+    tag_clean = _normalize_single_line_opt(release_tag, "release_tag")
+    rel_status_clean: str | None = None
+    if release_status is not None:
+        if not isinstance(release_status, str):
+            raise ValidationError(
+                f"Invalid release_status: expected one of {', '.join(VALID_RELEASE_STATUSES)}."
+            )
+        if release_status.strip():
+            rel_status_clean = validate_enum(release_status, VALID_RELEASE_STATUSES, "release_status")
+    c_url_clean = validate_optional_url(commit_url, "commit_url")
+    r_url_clean = validate_optional_url(release_url, "release_url")
+    return {
+        "commit_sha": sha_clean,
+        "git_branch": branch_clean,
+        "release_tag": tag_clean,
+        "release_status": rel_status_clean,
+        "commit_url": c_url_clean,
+        "release_url": r_url_clean,
+    }
 
 def _resolve_app_root() -> Path:
     cur = Path(__file__).resolve().parent.parent
@@ -720,6 +773,12 @@ class IssueStore:
                     body_text TEXT NOT NULL,
                     images_json TEXT NOT NULL DEFAULT '[]',
                     is_edited INTEGER NOT NULL DEFAULT 0,
+                    commit_sha TEXT,
+                    git_branch TEXT,
+                    release_tag TEXT,
+                    release_status TEXT,
+                    commit_url TEXT,
+                    release_url TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -847,6 +906,13 @@ class IssueStore:
         if "claimed_at" not in issue_cols:
             cur.execute("ALTER TABLE issues ADD COLUMN claimed_at TEXT;")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_issues_parent ON issues(parent_number);")
+
+        comment_cols = {
+            r["name"] for r in cur.execute("PRAGMA table_info(comments);").fetchall()
+        }
+        for col_name in ("commit_sha", "git_branch", "release_tag", "release_status", "commit_url", "release_url"):
+            if col_name not in comment_cols:
+                cur.execute(f"ALTER TABLE comments ADD COLUMN {col_name} TEXT;")
 
         fts_cols = {
             r["name"] for r in cur.execute("PRAGMA table_info(issues_fts);").fetchall()
@@ -1133,10 +1199,18 @@ class IssueStore:
         if issue is None:
             return
         comment_rows = cur.execute(
-            "SELECT body_text, images_json FROM comments WHERE issue_number = ? ORDER BY id ASC;",
+            "SELECT body_text, images_json, commit_sha, release_tag FROM comments WHERE issue_number = ? ORDER BY id ASC;",
             (issue_number,),
         ).fetchall()
-        comments_text = " ".join(r["body_text"] for r in comment_rows if r["body_text"])
+        comment_parts: list[str] = []
+        for r in comment_rows:
+            if r["body_text"]:
+                comment_parts.append(str(r["body_text"]))
+            if r["commit_sha"]:
+                comment_parts.append(str(r["commit_sha"]))
+            if r["release_tag"]:
+                comment_parts.append(str(r["release_tag"]))
+        comments_text = " ".join(comment_parts)
 
         att_parts: list[str] = []
         att_rows = cur.execute(
@@ -1401,6 +1475,12 @@ class IssueStore:
             "images": json.loads(row["images_json"] or "[]"),
             "attachments": att_list,
             "is_edited": bool(row["is_edited"]),
+            "commit_sha": row["commit_sha"],
+            "git_branch": row["git_branch"],
+            "release_tag": row["release_tag"],
+            "release_status": row["release_status"],
+            "commit_url": row["commit_url"],
+            "release_url": row["release_url"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -3206,10 +3286,30 @@ class IssueStore:
     # ------------------------------------------------------------------
     # Rich-Text Comments
     # ------------------------------------------------------------------
-    def add_comment(self, issue_number: int | str, body: str, *, author: str | None = None) -> dict[str, Any]:
+    def add_comment(
+        self,
+        issue_number: int | str,
+        body: str,
+        *,
+        author: str | None = None,
+        commit_sha: str | None = None,
+        git_branch: str | None = None,
+        release_tag: str | None = None,
+        release_status: str | None = None,
+        commit_url: str | None = None,
+        release_url: str | None = None,
+    ) -> dict[str, Any]:
         num = parse_issue_number(issue_number)
         body_html, body_text, images = validate_mandatory_rich_text(body, field_label="Comment")
         author_clean = _clean_actor(author)
+        trace = _validate_comment_traceability(
+            commit_sha=commit_sha,
+            git_branch=git_branch,
+            release_tag=release_tag,
+            release_status=release_status,
+            commit_url=commit_url,
+            release_url=release_url,
+        )
         now = utc_now_iso()
         with self._lock:
             cur = self._begin_immediate()
@@ -3217,10 +3317,28 @@ class IssueStore:
                 self._ensure_issue_exists(cur, num)
                 cur.execute(
                     """
-                    INSERT INTO comments (issue_number, author, body, body_text, images_json, is_edited, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, 0, ?, ?);
+                    INSERT INTO comments (
+                        issue_number, author, body, body_text, images_json, is_edited,
+                        commit_sha, git_branch, release_tag, release_status, commit_url, release_url,
+                        created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
-                    (num, author_clean, body_html, body_text, json.dumps(images), now, now),
+                    (
+                        num,
+                        author_clean,
+                        body_html,
+                        body_text,
+                        json.dumps(images),
+                        trace["commit_sha"],
+                        trace["git_branch"],
+                        trace["release_tag"],
+                        trace["release_status"],
+                        trace["commit_url"],
+                        trace["release_url"],
+                        now,
+                        now,
+                    ),
                 )
                 cid = int(cur.lastrowid or 0)
                 cur.execute("UPDATE issues SET updated_at = ? WHERE number = ?;", (now, num))
@@ -3305,8 +3423,10 @@ class IssueStore:
                     "LOWER(i.summary) LIKE ?",
                     "LOWER('c-' || CAST(c.id AS TEXT)) LIKE ?",
                     "LOWER('#' || CAST(c.issue_number AS TEXT)) LIKE ?",
+                    "LOWER(COALESCE(c.commit_sha, '')) LIKE ?",
+                    "LOWER(COALESCE(c.release_tag, '')) LIKE ?",
                 ]
-                cond_params: list[Any] = [like_pat, like_pat, like_pat, like_pat, like_pat]
+                cond_params: list[Any] = [like_pat, like_pat, like_pat, like_pat, like_pat, like_pat, like_pat]
                 try:
                     exact_cid = parse_comment_id(search_clean)
                     conds.append("c.id = ?")
@@ -3456,6 +3576,7 @@ class IssueStore:
         actor_clean: str,
         now: str,
         mark_edited: bool = True,
+        trace_updates: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], set[str]]:
         """Update comment row, issue timestamp, activity log, FTS index, and collect candidate orphan assets."""
         candidate_assets: set[str] = set()
@@ -3464,13 +3585,38 @@ class IssueStore:
                 if img.get("asset_id"):
                     candidate_assets.add(str(img["asset_id"]))
         edited_flag = 1 if mark_edited else int(existing["is_edited"])
+        merged_trace = {
+            k: existing[k]
+            for k in ("commit_sha", "git_branch", "release_tag", "release_status", "commit_url", "release_url")
+        }
+        if trace_updates:
+            for k, v in trace_updates.items():
+                if v is not _UNSET:
+                    merged_trace[k] = v
+        validated_trace = _validate_comment_traceability(**merged_trace)
         cur.execute(
             """
             UPDATE comments
-            SET body = ?, body_text = ?, images_json = ?, is_edited = ?, updated_at = ?
+            SET body = ?, body_text = ?, images_json = ?, is_edited = ?,
+                commit_sha = ?, git_branch = ?, release_tag = ?, release_status = ?, commit_url = ?, release_url = ?,
+                updated_at = ?
             WHERE id = ? AND issue_number = ?;
             """,
-            (body_html, body_text, json.dumps(images), edited_flag, now, cid, num),
+            (
+                body_html,
+                body_text,
+                json.dumps(images),
+                edited_flag,
+                validated_trace["commit_sha"],
+                validated_trace["git_branch"],
+                validated_trace["release_tag"],
+                validated_trace["release_status"],
+                validated_trace["commit_url"],
+                validated_trace["release_url"],
+                now,
+                cid,
+                num,
+            ),
         )
         cur.execute("UPDATE issues SET updated_at = ? WHERE number = ?;", (now, num))
         self._log_activity(
@@ -3499,14 +3645,31 @@ class IssueStore:
         self,
         issue_number: int | str,
         comment_id: int | str,
-        body: str,
+        body: str | None = None,
         *,
         actor: str | None = None,
         mark_edited: bool = True,
+        commit_sha: Any = _UNSET,
+        git_branch: Any = _UNSET,
+        release_tag: Any = _UNSET,
+        release_status: Any = _UNSET,
+        commit_url: Any = _UNSET,
+        release_url: Any = _UNSET,
     ) -> dict[str, Any]:
         num = parse_issue_number(issue_number)
         cid = parse_comment_id(comment_id)
-        body_html, body_text, images = validate_mandatory_rich_text(body, field_label="Comment")
+        trace_updates = {
+            "commit_sha": commit_sha,
+            "git_branch": git_branch,
+            "release_tag": release_tag,
+            "release_status": release_status,
+            "commit_url": commit_url,
+            "release_url": release_url,
+        }
+        has_trace_update = any(v is not _UNSET for v in trace_updates.values())
+        if body is None and not has_trace_update:
+            raise ValidationError("Comment body or traceability update is required.")
+        precomputed = validate_mandatory_rich_text(body, field_label="Comment") if body is not None else None
         actor_clean = _clean_actor(actor)
         now = utc_now_iso()
         paths_to_unlink: list[Path] = []
@@ -3520,6 +3683,12 @@ class IssueStore:
                 ).fetchone()
                 if existing is None:
                     raise NotFoundError(f"Comment #{cid} on issue #{num} not found.")
+                if precomputed is not None:
+                    body_html, body_text, images = precomputed
+                else:
+                    body_html = str(existing["body"])
+                    body_text = str(existing["body_text"])
+                    images = json.loads(existing["images_json"] or "[]")
                 result, candidate_assets = self._update_comment_in_tx(
                     cur,
                     num,
@@ -3531,6 +3700,7 @@ class IssueStore:
                     actor_clean=actor_clean,
                     now=now,
                     mark_edited=mark_edited,
+                    trace_updates=trace_updates,
                 )
                 if candidate_assets:
                     paths_to_unlink = self._cleanup_candidate_assets(cur, candidate_assets)
@@ -3550,12 +3720,26 @@ class IssueStore:
         actor: str | None = None,
         mark_edited: bool = True,
         as_sync_point: bool = False,
+        commit_sha: Any = _UNSET,
+        git_branch: Any = _UNSET,
+        release_tag: Any = _UNSET,
+        release_status: Any = _UNSET,
+        commit_url: Any = _UNSET,
+        release_url: Any = _UNSET,
     ) -> dict[str, Any]:
         """Atomically append rich text onto an existing comment, optionally promoting it to [SYNC-POINT]."""
         num = parse_issue_number(issue_number)
         cid = parse_comment_id(comment_id)
         append_html, append_text, _ = validate_mandatory_rich_text(body, field_label="Comment")
         actor_clean = _clean_actor(actor)
+        trace_updates = {
+            "commit_sha": commit_sha,
+            "git_branch": git_branch,
+            "release_tag": release_tag,
+            "release_status": release_status,
+            "commit_url": commit_url,
+            "release_url": release_url,
+        }
         now = utc_now_iso()
         paths_to_unlink: list[Path] = []
         with self._lock:
@@ -3588,6 +3772,7 @@ class IssueStore:
                     actor_clean=actor_clean,
                     now=now,
                     mark_edited=mark_edited,
+                    trace_updates=trace_updates,
                 )
                 if candidate_assets:
                     paths_to_unlink = self._cleanup_candidate_assets(cur, candidate_assets)
@@ -3606,6 +3791,12 @@ class IssueStore:
         comment_id: int | str | None = None,
         replace_latest: bool = False,
         author: str | None = None,
+        commit_sha: Any = _UNSET,
+        git_branch: Any = _UNSET,
+        release_tag: Any = _UNSET,
+        release_status: Any = _UNSET,
+        commit_url: Any = _UNSET,
+        release_url: Any = _UNSET,
     ) -> dict[str, Any]:
         """Add or update a [SYNC-POINT] comment on an issue for seamless agent handoff."""
         num = parse_issue_number(issue_number)
@@ -3617,6 +3808,14 @@ class IssueStore:
         if body is not None:
             precomputed = self._ensure_sync_point_body(body)
         author_clean = _clean_actor(author)
+        trace_updates = {
+            "commit_sha": commit_sha,
+            "git_branch": git_branch,
+            "release_tag": release_tag,
+            "release_status": release_status,
+            "commit_url": commit_url,
+            "release_url": release_url,
+        }
         now = utc_now_iso()
         paths_to_unlink: list[Path] = []
         with self._lock:
@@ -3662,16 +3861,43 @@ class IssueStore:
                         actor_clean=author_clean,
                         now=now,
                         mark_edited=True,
+                        trace_updates=trace_updates,
                     )
                     if candidate_assets:
                         paths_to_unlink = self._cleanup_candidate_assets(cur, candidate_assets)
                 else:
+                    new_trace = _validate_comment_traceability(
+                        commit_sha=None if commit_sha is _UNSET else commit_sha,
+                        git_branch=None if git_branch is _UNSET else git_branch,
+                        release_tag=None if release_tag is _UNSET else release_tag,
+                        release_status=None if release_status is _UNSET else release_status,
+                        commit_url=None if commit_url is _UNSET else commit_url,
+                        release_url=None if release_url is _UNSET else release_url,
+                    )
                     cur.execute(
                         """
-                        INSERT INTO comments (issue_number, author, body, body_text, images_json, is_edited, created_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?, 0, ?, ?);
+                        INSERT INTO comments (
+                            issue_number, author, body, body_text, images_json, is_edited,
+                            commit_sha, git_branch, release_tag, release_status, commit_url, release_url,
+                            created_at, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?);
                         """,
-                        (num, author_clean, body_html, body_text, json.dumps(images), now, now),
+                        (
+                            num,
+                            author_clean,
+                            body_html,
+                            body_text,
+                            json.dumps(images),
+                            new_trace["commit_sha"],
+                            new_trace["git_branch"],
+                            new_trace["release_tag"],
+                            new_trace["release_status"],
+                            new_trace["commit_url"],
+                            new_trace["release_url"],
+                            now,
+                            now,
+                        ),
                     )
                     cid = int(cur.lastrowid or 0)
                     cur.execute("UPDATE issues SET updated_at = ? WHERE number = ?;", (now, num))
@@ -5409,12 +5635,39 @@ class IssueStore:
             if raw_edited is not None and not isinstance(raw_edited, bool):
                 raise ValidationError("Imported comment 'is_edited' must be a boolean.")
             c_edited = 1 if raw_edited else 0
+            c_trace = _validate_comment_traceability(
+                commit_sha=c_obj.get("commit_sha"),
+                git_branch=c_obj.get("git_branch"),
+                release_tag=c_obj.get("release_tag"),
+                release_status=c_obj.get("release_status"),
+                commit_url=c_obj.get("commit_url"),
+                release_url=c_obj.get("release_url"),
+            )
             cur.execute(
                 """
-                INSERT INTO comments (issue_number, author, body, body_text, images_json, is_edited, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                INSERT INTO comments (
+                    issue_number, author, body, body_text, images_json, is_edited,
+                    commit_sha, git_branch, release_tag, release_status, commit_url, release_url,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
-                (next_num, c_author, c_html, c_text, json.dumps(c_imgs), c_edited, c_created, c_updated),
+                (
+                    next_num,
+                    c_author,
+                    c_html,
+                    c_text,
+                    json.dumps(c_imgs),
+                    c_edited,
+                    c_trace["commit_sha"],
+                    c_trace["git_branch"],
+                    c_trace["release_tag"],
+                    c_trace["release_status"],
+                    c_trace["commit_url"],
+                    c_trace["release_url"],
+                    c_created,
+                    c_updated,
+                ),
             )
             new_cid = int(cur.lastrowid or 0)
             raw_cid = c_obj.get("id")

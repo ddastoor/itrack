@@ -20,8 +20,10 @@ from itrack_core.exporter import export_issues, import_issues_json
 from itrack_core.git_tracker import (
     get_git_hook_status,
     inspect_git_commit,
+    inspect_git_head,
     install_git_hook,
     remove_git_hook,
+    resolve_comment_traceability_with_git,
     sync_repo_commits,
 )
 from itrack_core.mcp_server import get_mcp_tools_manifest
@@ -36,7 +38,7 @@ from itrack_core.models import (
     validate_enum,
     validate_optional_text,
 )
-from itrack_core.storage import DEFAULT_REPO_ROOT, IssueStore
+from itrack_core.storage import DEFAULT_REPO_ROOT, IssueStore, _UNSET as _STORE_UNSET
 from itrack_core.ui import render_spa_html
 
 _UNSET = object()
@@ -608,6 +610,10 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
     async def delete_relationship_endpoint(number: str, relationship_id: int) -> dict[str, Any]:
         return store.remove_relationship(number, relationship_id=relationship_id)
 
+    @app.get("/api/git-head")
+    async def git_head_endpoint(repo_path: str | None = Query(None)) -> dict[str, Any]:
+        return inspect_git_head(repo_path=repo_path)
+
     @app.get("/api/comments")
     async def list_all_comments_endpoint(
         page: str = Query("1"),
@@ -672,14 +678,44 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             "sort_order": "asc",
         }
 
+    def _extract_comment_traceability(payload: dict[str, Any], *, partial: bool = False) -> tuple[dict[str, Any], bool]:
+        auto_git = _opt_bool(payload, "auto_git", False)
+        repo_path = validate_optional_text(payload.get("repo_path"))
+        keys = ("commit_sha", "git_branch", "release_tag", "release_status", "commit_url", "release_url")
+        has_any = auto_git or any(k in payload for k in keys)
+        if partial and not has_any:
+            return {k: _STORE_UNSET for k in keys}, False
+        resolved = resolve_comment_traceability_with_git(
+            commit_sha=payload.get("commit_sha") if "commit_sha" in payload else None,
+            git_branch=payload.get("git_branch") if "git_branch" in payload else None,
+            release_tag=payload.get("release_tag") if "release_tag" in payload else None,
+            release_status=payload.get("release_status") if "release_status" in payload else None,
+            commit_url=payload.get("commit_url") if "commit_url" in payload else None,
+            release_url=payload.get("release_url") if "release_url" in payload else None,
+            auto_git=auto_git,
+            repo_path=repo_path,
+        )
+        if not partial:
+            return resolved, has_any
+        out: dict[str, Any] = {}
+        for k in keys:
+            if k in payload or (auto_git and resolved[k] is not None) or (
+                k in ("commit_url", "release_url") and resolved[k] is not None
+            ):
+                out[k] = resolved[k]
+            else:
+                out[k] = _STORE_UNSET
+        return out, has_any
+
     @app.post("/api/issues/{number}/comments", status_code=201)
     async def add_comment_endpoint(number: str, request: Request) -> dict[str, Any]:
         payload = await _read_json_dict(request)
         raw_status = payload.get("status")
         target_status = validate_enum(raw_status, VALID_STATUSES, "status") if raw_status is not None else None
         clean_author, eff_actor = _resolve_comment_actors(payload)
+        trace_kw, _ = _extract_comment_traceability(payload, partial=False)
         store.get_issue(number)
-        cmt = store.add_comment(number, payload.get("body"), author=clean_author)  # type: ignore[arg-type]
+        cmt = store.add_comment(number, payload.get("body"), author=clean_author, **trace_kw)  # type: ignore[arg-type]
         if target_status is not None:
             store.update_issue(number, status=target_status, actor=eff_actor)
         return cmt
@@ -691,6 +727,8 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         target_status = validate_enum(raw_status, VALID_STATUSES, "status") if raw_status is not None else None
         replace_latest = _opt_bool(payload, "replace_latest", False)
         _, eff_actor = _resolve_comment_actors(payload, author_first=True)
+        is_update_target = payload.get("comment_id") is not None or replace_latest
+        trace_kw, _ = _extract_comment_traceability(payload, partial=is_update_target)
         store.get_issue(number)
         cmt = store.sync_comment(
             number,
@@ -698,6 +736,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             comment_id=payload.get("comment_id"),
             replace_latest=replace_latest,
             author=eff_actor,
+            **trace_kw,
         )
         if target_status is not None:
             store.update_issue(number, status=target_status, actor=eff_actor)
@@ -713,6 +752,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         raw_status = payload.get("status")
         target_status = validate_enum(raw_status, VALID_STATUSES, "status") if raw_status is not None else None
         _, eff_actor = _resolve_comment_actors(payload)
+        trace_kw, has_trace = _extract_comment_traceability(payload, partial=True)
         if "body" in payload:
             if payload["body"] is None:
                 raise ValidationError("'body' cannot be null.")
@@ -721,10 +761,19 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
                 comment_id,
                 payload["body"],
                 actor=eff_actor,
+                **trace_kw,
+            )
+        elif has_trace:
+            cmt = store.update_comment(
+                number,
+                comment_id,
+                None,
+                actor=eff_actor,
+                **trace_kw,
             )
         else:
             if target_status is None:
-                raise ValidationError("Provide 'body' or 'status' to update comment.")
+                raise ValidationError("Provide 'body', traceability metadata, or 'status' to update comment.")
             cmt = store.get_comment(number, comment_id)
         if target_status is not None:
             store.update_issue(number, status=target_status, actor=eff_actor)
@@ -737,12 +786,14 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         target_status = validate_enum(raw_status, VALID_STATUSES, "status") if raw_status is not None else None
         as_sync = _opt_bool(payload, "as_sync_point", False)
         _, eff_actor = _resolve_comment_actors(payload)
+        trace_kw, _ = _extract_comment_traceability(payload, partial=True)
         cmt = store.append_comment(
             number,
             comment_id,
             payload.get("body"),  # type: ignore[arg-type]
             actor=eff_actor,
             as_sync_point=as_sync,
+            **trace_kw,
         )
         if target_status is not None:
             store.update_issue(number, status=target_status, actor=eff_actor)

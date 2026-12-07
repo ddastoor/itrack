@@ -267,8 +267,25 @@ def export_issues(
         if comments:
             lines.append(f"### Comments ({len(comments)})")
             for c in comments:
+                c_uid = c.get("display_id") or f"C-{c['id']}"
                 edited_tag = f" *(edited {c['updated_at']})*" if c.get("is_edited") else ""
-                lines.append(f"- **Comment #{c['id']}** by **{c['author']}** at {c['created_at']}{edited_tag}:")
+                lines.append(f"- **[{c_uid}] Comment #{c['id']}** by **{c['author']}** at {c['created_at']}{edited_tag}:")
+                trace_bits: list[str] = []
+                if c.get("commit_sha"):
+                    sha_part = f"[`{c['commit_sha']}`]({c['commit_url']})" if c.get("commit_url") else f"`{c['commit_sha']}`"
+                    if c.get("git_branch"):
+                        sha_part += f" (`{c['git_branch']}`)"
+                    trace_bits.append(f"Commit: {sha_part}")
+                if c.get("release_tag") or c.get("release_status"):
+                    tag_str = c.get("release_tag") or ""
+                    if tag_str and c.get("release_url"):
+                        tag_str = f"[`{tag_str}`]({c['release_url']})"
+                    elif tag_str:
+                        tag_str = f"`{tag_str}`"
+                    st_str = f"[{c['release_status']}]" if c.get("release_status") else ""
+                    trace_bits.append(f"Release: {' '.join(p for p in (tag_str, st_str) if p)}")
+                if trace_bits:
+                    lines.append(f"  - Traceability: {' | '.join(trace_bits)}")
                 lines.append("")
                 lines.append(render_rich_html_for_cli(c.get("body", "")))
                 lines.append("")

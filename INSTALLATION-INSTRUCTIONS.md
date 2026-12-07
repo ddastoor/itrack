@@ -1,6 +1,6 @@
-# iTrack v1.4.0 — Installation & Agent Bootstrap Instructions
+# iTrack v1.5.0 — Installation & Agent Bootstrap Instructions
 
-This bundle (`itrack-v1.4.0.zip`) provides a self-contained, local-first issue tracker (**iTrack**) with 100% feature parity between its headless CLI (`itrack.py`) and optional Web UI (`itrack-server.py`).
+This bundle (`itrack-v1.5.0.zip`) provides a self-contained, local-first issue tracker (**iTrack**) with 100% feature parity between its headless CLI (`itrack.py`) and optional Web UI (`itrack-server.py`).
 
 If you are an **AI agent** setting up iTrack in another project, follow Steps 1–5 below in order. You do **not** need external databases, cloud APIs, or pre-existing documentation—iTrack teaches you its full command set via `itrack.py --self-learn`.
 
@@ -20,7 +20,7 @@ If you are an **AI agent** setting up iTrack in another project, follow Steps 1�
 
 ## Prerequisites
 
-- **Python `3.10`–`3.13`** (with standard-library `sqlite3` / FTS5 enabled). The bundle ships a precompiled `.egg` (`itrack_core-1.4.0-py3.12.egg` / matching host Python tag) **plus** an embedded `EGG-INFO/universal_core.zlib` fallback loader (`_UniversalEggFinder`), so `itrack.py` and `itrack-server.py` run seamlessly across Python `3.10`, `3.11`, `3.12`, and `3.13` on **Linux, macOS, and Windows**.
+- **Python `3.10`–`3.13`** (with standard-library `sqlite3` / FTS5 enabled). The bundle ships a precompiled `.egg` (`itrack_core-1.5.0-py3.12.egg` / matching host Python tag) **plus** an embedded `EGG-INFO/universal_core.zlib` fallback loader (`_UniversalEggFinder`), so `itrack.py` and `itrack-server.py` run seamlessly across Python `3.10`, `3.11`, `3.12`, and `3.13` on **Linux, macOS, and Windows**.
 - Zero external databases, cloud credentials, or network access required.
 
 ---
@@ -28,10 +28,10 @@ If you are an **AI agent** setting up iTrack in another project, follow Steps 1�
 ## Agent & Human Bootstrap Procedure (5 Steps)
 
 ### Step 1 — Unpack Into the Target Project
-Extract `itrack-v1.4.0.zip` in the target project's root directory (this creates `./itrack/`):
+Extract `itrack-v1.5.0.zip` in the target project's root directory (this creates `./itrack/`):
 
 ```bash
-unzip itrack-v1.4.0.zip
+unzip itrack-v1.5.0.zip
 ```
 
 *(Optional)* If you do not want generated issue data or the vendored `itrack/` folder tracked in the target project's Git repository, add `itrack-issues/` (and optionally `itrack/` and `.venv-itrack/`) to `.gitignore` or `.git/info/exclude`.
@@ -140,15 +140,17 @@ Use `--port 0` on `server start` to automatically bind an available ephemeral po
 ### AI Agent Operating Protocol (Mandatory Single Source of Truth Going Forward)
 
 1. **All Project Work Lives in iTrack Going Forward (No Parallel Trackers):** Once bootstrapped, **ALL** work in the host project—every to-do item (`todo`), bug fix/hotfix/regression (`bug`), epic (`epic`), user story (`story`), subtask (`subtask`), feature (`feature`), improvement (`improvement`), engineering task (`task`), acceptance checklist, dependency, and agent-discovered follow-up—MUST be tracked, updated, and closed in iTrack. Do **not** maintain parallel `TODO.md`, `TASKS.md`, `ROADMAP.md`, or chat-only task lists.
-2. **Serve as the Human's Conversational Interface & Display Results Clearly on Screen:** When the human asks natural-language questions or gives instructions (e.g., *"List out the open issues"*, *"Add this as a new issue"*, *"Show me #5"*, *"List all comments"*, *"Show comment C-4"*, *"Mark #3 as resolved"*, *"What's next?"*), always run the corresponding `itrack.py ... --json` command(s) live (never answer from memory or ask the human to run CLI commands) and display clean, human-readable tables, lists (always including the issue `Status` column even on status-filtered lists, and unique `C-<ID>` badges on comments), or confirmations directly on screen.
-3. **Check Existing Issues & Update Status Lifecycle First:** Whenever the user asks for any work—starting new work, planning/breaking down epics/stories/subtasks, or continuing existing work—or when you discover a bug/follow-up mid-task, search and list existing issues first (`find`, `search`, `list`, `todo list`, `next`) and **first appropriately update the issue tracker status lifecycle**:
-   - **New work:** First create the appropriate issue type (`epic`, `story`, `subtask`, `bug`, `feature`, `improvement`, `task`, or `todo`) in `open` (decomposing epics into stories/subtasks with `subissue add` / `--parent` and `checklist add`), then move active work to `in_progress` (`itrack.py status <N> in_progress --json`, `claim <N>`, or `comment add ... --status in_progress`) when starting execution.
+2. **Triage First & Wait for Explicit User Go-Ahead:** Whenever the user submits a new change request, modifies an existing change, or adds a follow-up to an existing issue, FIRST create or update the matching issue(s) in iTrack (leaving queued work in `open` or updated), clearly report on screen which issue(s) were added or updated (with `#N`, type, status, priority, second-precision timestamp, and summary), and **pause to ask the user for go-ahead BEFORE starting implementation**. Once the user approves, move the issue(s) to `in_progress`, execute the work, record progress, and close them.
+3. **Serve as the Human's Conversational Interface & Display Results Clearly on Screen:** When the human asks natural-language questions or gives instructions (e.g., *"List out the open issues"*, *"Add this as a new issue"*, *"Show me #5"*, *"List all comments"*, *"Show comment C-4"*, *"Mark #3 as resolved"*, *"What's next?"*), always run the corresponding `itrack.py ... --json` command(s) live (never answer from memory or ask the human to run CLI commands) and display clean, human-readable tables, lists (always including the issue `Status` column even on status-filtered lists, second-precision timestamps, and unique `C-<ID>` badges on comments), or confirmations directly on screen.
+4. **Check Existing Issues & Update Status Lifecycle First:** Whenever the user asks for any work—starting new work, planning/breaking down epics/stories/subtasks, or continuing existing work—or when you discover a bug/follow-up mid-task, search and list existing issues first (`find`, `search`, `list`, `todo list`, `next`) and **first appropriately update the issue tracker status lifecycle**:
+   - **New work:** First create the appropriate issue type (`epic`, `story`, `subtask`, `bug`, `feature`, `improvement`, `task`, or `todo`) in `open` (decomposing epics into stories/subtasks with `subissue add` / `--parent` and `checklist add`), then once the user gives the go-ahead move active work to `in_progress` (`itrack.py status <N> in_progress --json`, `claim <N>`, or `comment add ... --status in_progress`).
    - **Continuing work:** Load the connected issue (`context <N>` / `show <N>`) and transition its lifecycle status to `in_progress` (`itrack.py status <N> in_progress --json`, reopening with `reopen <N>` if closed, or passing `--status in_progress` on `comment add`/`comment append`) before performing work.
-4. **Mandatory Creation Fields:** Issue numbers (`#1`, `#2`, ...) are always self-generated. A single-line `--summary` is mandatory and `--description` must be non-blank (or include an embedded `--image` / `--image-url`).
-5. **Update Progress via Comments, Checklists, Commits & Ticket Lifecycle Status:** Keep every active ticket accurate by checking off `checklist` items, linking Git commits (`Refs #N` / `Fixes #N` / `Closes #N` + `git-sync`), adding/editing/appending progress comments (`comment add`, `comment edit`, `comment append`) with logs, screenshots, or files (`--attach`, `--image`, `attachment add`) as needed, AND transitioning the ticket's lifecycle status (`open`, `in_progress`, `in_review`, `blocked`, `on_hold`, `resolved`, `closed`, `canceled`) via `status`, `close`, `reopen`, or `--status`.
-6. **Respect Disk Space Constraints & Exercise Proper Discretion:** Do **not** go overboard adding excessive progress comments, screenshots, or attachments that consume unnecessary disk space. Exercise proper discretion on when to add a new comment vs. edit/append an existing comment vs. skip commenting, when to upload screenshots or attachments, and which issue type best fits the work.
-7. **Maintain `[SYNC-POINT]` Handoff Comments & Cross-Session Continuity:** Add or update `[SYNC-POINT]` comments (`comment sync`, `comment add --sync-point`, or `comment edit --sync-point`) capturing current state and exact next steps so another agent can automatically read issues (`context` / `show`) and resume seamlessly. When onboarding iTrack into a host project (with user alignment), record a standing note in the host project's agent instructions (e.g., `AGENTS.md` / `CLAUDE.md`) directing future sessions to bootstrap via `itrack.py --self-learn` and track all work exclusively in iTrack.
-8. **Do NOT Modify iTrack Source Code At All:** Never change, edit, patch, or touch any source code, entrypoints (`itrack.py`, `itrack-server.py`), or packaged `itrack_core` files of this iTrack system at all—treat iTrack strictly as an immutable tool and interact with it only via `itrack.py` CLI commands.
+5. **Mandatory Creation Fields:** Issue numbers (`#1`, `#2`, ...) are always self-generated. A single-line `--summary` is mandatory and `--description` must be non-blank (or include an embedded `--image` / `--image-url`).
+6. **Update Progress via Comments, Checklists, Commits & Ticket Lifecycle Status:** Keep every active ticket accurate by checking off `checklist` items, linking Git commits (`Refs #N` / `Fixes #N` / `Closes #N` + `git-sync`), adding/editing/appending progress comments (`comment add`, `comment edit`, `comment append`) with logs, screenshots, or files (`--attach`, `--image`, `attachment add`) as needed, AND transitioning the ticket's lifecycle status (`open`, `in_progress`, `in_review`, `blocked`, `on_hold`, `resolved`, `closed`, `canceled`) via `status`, `close`, `reopen`, or `--status`.
+7. **Respect Disk Space Constraints & Exercise Proper Discretion:** Do **not** go overboard adding excessive progress comments, screenshots, or attachments that consume unnecessary disk space. Exercise proper discretion on when to add a new comment vs. edit/append an existing comment vs. skip commenting, when to upload screenshots or attachments, and which issue type best fits the work.
+8. **Chronological `[SYNC-POINT]`, Exact Git Commit Hash & GitHub Release Traceability on Comments:** Whenever a change finishes or a meaningful sync point is reached, post a new chronological comment (preserving older checkpoints) combining a clear plain-English repo state summary with the exact full 40-char commit SHA, branch, and GitHub release tag/status (`comment add|sync ... --auto-git --release-tag vX.Y.Z --release-status released`) so another agent can automatically read issues (`context` / `show`) and resume seamlessly. When onboarding iTrack into a host project (with user alignment), record a standing note in `AGENTS.md` / `CLAUDE.md` directing future sessions to bootstrap via `itrack.py --self-learn` and track all work exclusively in iTrack.
+9. **Host-Project Testing Tooling:** When onboarding onto a host project, detect its stack (Web/browser, Android, Python, Node/TS, etc.), identify missing unit/UI/platform testing tools, and prompt the user with a concise setup plan (or install automatically when pre-authorized / lightweight project-local dev deps), tracking the harness setup in iTrack.
+10. **Do NOT Modify iTrack Source Code At All:** Never change, edit, patch, or touch any source code, entrypoints (`itrack.py`, `itrack-server.py`), or packaged `itrack_core` files of this iTrack system at all—treat iTrack strictly as an immutable tool and interact with it only via `itrack.py` CLI commands.
 
 ---
 
@@ -158,6 +160,6 @@ To regenerate the compiled `.egg` release archive from the source repository:
 
 ```bash
 python3 scripts/build_release.py
-# Outputs dist/itrack-v1.4.0.zip with itrack_core compiled to sourceless .pyc inside itrack_core-1.4.0-py3.12.egg
+# Outputs dist/itrack-v1.5.0.zip with itrack_core compiled to sourceless .pyc inside itrack_core-1.5.0-py3.12.egg
 # Pass --publish --repo ddastoor/itrack to upload to GitHub Releases.
 ```

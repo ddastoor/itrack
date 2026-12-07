@@ -448,16 +448,14 @@ A self-contained, drop-in issue tracker designed for **both AI agents and humans
    ```
 
 ### What's New in v{version}
-- **Paginated Comments & Globally Unique Comment Identifiers (`C-<ID>`) with 100% CLI <-> Web UI Parity (Fixes #7):**
-  - Every comment now carries a globally unique human-readable `display_id` (`C-<ID>`) and deep-link `permalink` (`#/issues/<N>#comment-<ID>`), and `parse_comment_id()` accepts `42`, `#42`, `C-42`, `c42`, `comment-42`, or `#5#c42` everywhere across CLI, REST API, storage, and MCP.
-  - Added workspace-wide and per-issue paginated comment listing (`GET /api/comments`, `GET /api/comments/{{comment_id}}`, paginated `GET /api/issues/{{number}}/comments`, CLI `comment list [<N>|--all] [--page N] [--per-page N] [--author U] [--search Q] [--sort-order asc|desc]`, direct 1-arg `comment show <C-ID>`, and MCP tools `itrack_list_comments` & `itrack_get_comment`).
-  - Added a dedicated top-bar **Comments** tab (`#/comments`) in the Web UI with pagination, filters, and direct `C-<ID>` lookup, plus per-issue comment pagination controls, prominent `C-<ID>` badges, Copy ID buttons, deep-link highlight/scroll (`#/issues/<N>#comment-<ID>`), and `C-<ID>` jump support in the header jump box.
-- **Always Include Issue Status During Any Listing (Fixes #6):**
-  - Updated CLI Kanban board output, `--self-learn`, and `INSTALLATION-INSTRUCTIONS.md` so every issue listing (including status-filtered listings like *"List out the open issues"*) always displays each issue's `Status` explicitly alongside `#N`, Type, Priority, and Summary.
-- **Dogfooding Polish (Fixes #3, Fixes #4) & Standing Parity/Discretion Rules:**
-  - Expanded AI coding-agent actor heuristics in `itrack_core/analytics.py` (`antigravity`, `windsurf`, `aider`, `cline`, `roo`, `jules`, `opencode`, `qwen`, `deepseek`).
-  - Updated `install_git_hook()` in `itrack_core/git_tracker.py` to pass `--actor git-hook` so auto-linked commits are attributed cleanly to `git-hook` instead of `anonymous`.
-  - Clarified disk-space discretion for progress comments & screenshots in `--self-learn`, and added a standing **100% CLI <-> Web UI Feature Parity** invariant to `AGENTS.md`.
+- **Commit & GitHub Release Traceability on Comments with 100% CLI <-> Web UI Parity (Fixes #10):**
+  - Added optional structured traceability columns to comments (`commit_sha`, `git_branch`, `release_tag`, `release_status` in `local_only|pushed|tagged|released`, `commit_url`, `release_url`) with automatic SQLite migration, FTS5/comment search indexing, and lossless JSON/Markdown export & import.
+  - Added `inspect_git_head()`, `parse_github_repo_url()`, and `derive_github_traceability_urls()` in `itrack_core/git_tracker.py` (auto-deriving GitHub commit & release URLs when `origin` is GitHub and falling back cleanly for local-only repos).
+  - Exposed `--auto-git`, `--repo`, `--commit-sha`, `--git-branch`, `--release-tag`, `--release-status`, `--commit-url`, `--release-url` across CLI `comment add|edit|append|sync`, REST API (`GET /api/git-head` + comment endpoints), MCP (`itrack_git_head`, `itrack_add_comment`, `itrack_sync_comment`), and Web UI (`"Fill from Git"` button, traceability inputs in composer & edit boxes, and compact traceability badge row with copyable full SHA & clickable GitHub links in both Issue Detail and All Comments views).
+- **Second-Precision Timestamps Everywhere Across CLI & Web UI (Fixes #8):**
+  - Added canonical second-precision UTC display formatting (`YYYY-MM-DD HH:MM:SS UTC`) via `format_timestamp_seconds()` (Python) and `fmtTsSec()` (Web UI) across issues, comments, checklists (added/completed), attachments, relationships, git commits, activity history, and workspace events, while preserving full ISO-8601 UTC timestamps in JSON/API/SQLite.
+- **Triage-First & Wait-for-Go-Ahead + Host-Project Testing Setup in `--self-learn` (Fixes #9, Fixes #11):**
+  - Updated `itrack.py --self-learn`, `INSTALLATION-INSTRUCTIONS.md`, and `AGENTS.md` to require updating iTrack first, reporting added/updated issues on screen, and pausing for explicit user go-ahead before starting implementation; preserving chronological commit/release milestone comments with plain-English repo state; and inspecting/setting up host-project unit, UI, and platform testing tools (prompting before heavy browsers/SDKs/emulators or auto-installing when pre-authorized).
 
 ### Highlights
 - **Precompiled `.egg` Core:** `itrack_core` is compiled to sourceless `.pyc` bytecode inside `{egg_filename}` and loaded automatically by `itrack.py` and `itrack-server.py` via `zipimport`.

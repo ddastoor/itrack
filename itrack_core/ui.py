@@ -437,6 +437,22 @@ _SPA_HTML = r"""<!DOCTYPE html>
     color: var(--primary);
     border: 1px solid var(--border);
   }
+  .trace-row {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    flex-wrap: wrap;
+    margin: 6px 0 8px;
+    padding: 5px 8px;
+    border-radius: 5px;
+    background: var(--surface-muted);
+    border: 1px solid var(--border);
+    font-size: 12px;
+  }
+  .trace-status-released { background: #dcfce7; color: #166534; }
+  .trace-status-tagged { background: #dbeafe; color: #1e40af; }
+  .trace-status-pushed { background: #ede9fe; color: #5b21b6; }
+  .trace-status-local_only { background: #f3f4f6; color: #374151; }
   .sync-banner {
     background: #fffbeb;
     border: 1px solid #f59e0b;
@@ -1215,6 +1231,24 @@ _SPA_HTML = r"""<!DOCTYPE html>
             <input type="file" multiple data-testid="comment-attachments-input" />
             <div data-testid="comment-attachments-staged" style="margin-top:6px;"></div>
           </div>
+          <div style="margin-top:8px; padding:8px; border:1px solid var(--border); border-radius:6px; background:var(--surface);" data-testid="comment-traceability-inputs">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:6px;">
+              <strong style="font-size:12px; color:var(--muted);">Git Commit &amp; Release Traceability (optional)</strong>
+              <button type="button" class="btn btn-sm" data-testid="btn-comment-fill-git">Fill from Git</button>
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+              <input type="text" data-testid="comment-commit-sha-input" placeholder="Commit SHA (7-40 hex)" aria-label="Comment commit SHA" style="width:190px;" />
+              <input type="text" data-testid="comment-git-branch-input" placeholder="Branch (e.g. main)" aria-label="Comment git branch" style="width:130px;" />
+              <input type="text" data-testid="comment-release-tag-input" placeholder="Release tag (e.g. v1.5.0)" aria-label="Comment release tag" style="width:150px;" />
+              <select data-testid="comment-release-status-select" aria-label="Comment release status" style="width:auto;">
+                <option value="">Release status (none)</option>
+                <option value="local_only">local_only</option>
+                <option value="pushed">pushed</option>
+                <option value="tagged">tagged</option>
+                <option value="released">released</option>
+              </select>
+            </div>
+          </div>
           <div class="error-banner hidden" data-testid="comment-validation-error" style="margin-top:8px;"></div>
           <div style="margin-top:10px; display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
             <button class="btn btn-primary" data-testid="btn-add-comment">Post Comment</button>
@@ -1545,6 +1579,42 @@ _SPA_HTML = r"""<!DOCTYPE html>
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
+  }
+
+  function fmtTsSec(ts) {
+    if (!ts) return "-";
+    const s = String(ts).trim();
+    if (!s) return "-";
+    const m = s.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})/);
+    if (m) return `${m[1]} ${m[2]} UTC`;
+    return s;
+  }
+
+  function renderCommentTraceabilityHtml(c, prefix = "comment") {
+    const hasAny = Boolean(c.commit_sha || c.git_branch || c.release_tag || c.release_status || c.commit_url || c.release_url);
+    if (!hasAny) return "";
+    const parts = [];
+    if (c.commit_sha) {
+      const shortSha = String(c.commit_sha).slice(0, 10);
+      const shaEl = c.commit_url
+        ? `<a class="clickable-link mono" href="${esc(c.commit_url)}" target="_blank" rel="noopener noreferrer" data-testid="${prefix}-trace-sha-${c.id}" title="${esc(c.commit_sha)}">${esc(shortSha)}</a>`
+        : `<code class="mono" data-testid="${prefix}-trace-sha-${c.id}" title="${esc(c.commit_sha)}">${esc(shortSha)}</code>`;
+      parts.push(`<span>Commit: ${shaEl}</span>`);
+      parts.push(`<button type="button" class="btn btn-sm" data-testid="btn-copy-${prefix}-sha-${c.id}" title="Copy full commit SHA">Copy SHA</button>`);
+    }
+    if (c.git_branch) {
+      parts.push(`<span class="badge" data-testid="${prefix}-trace-branch-${c.id}">branch: ${esc(c.git_branch)}</span>`);
+    }
+    if (c.release_tag) {
+      const tagEl = c.release_url
+        ? `<a class="clickable-link" href="${esc(c.release_url)}" target="_blank" rel="noopener noreferrer" data-testid="${prefix}-trace-tag-${c.id}">${esc(c.release_tag)}</a>`
+        : `<span class="badge" data-testid="${prefix}-trace-tag-${c.id}">${esc(c.release_tag)}</span>`;
+      parts.push(`<span>Release: ${tagEl}</span>`);
+    }
+    if (c.release_status) {
+      parts.push(`<span class="badge trace-status-${esc(c.release_status)}" data-testid="${prefix}-trace-status-${c.id}">${esc(c.release_status)}</span>`);
+    }
+    return `<div class="trace-row" data-testid="${prefix}-traceability-${c.id}">${parts.join(" ")}</div>`;
   }
 
   function showGlobalError(msg) {
@@ -2518,7 +2588,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
             <td data-testid="issue-assignee-${item.number}">${esc(item.assignee || "-")}</td>
             <td data-testid="issue-comments-count-${item.number}">${item.comment_count}</td>
             <td data-testid="issue-attachments-count-${item.number}">${item.attachment_count ?? 0}</td>
-            <td class="mono" data-testid="issue-updated-${item.number}">${esc(item.updated_at)}</td>
+            <td class="mono" data-testid="issue-updated-${item.number}" title="Created: ${esc(item.created_at)} | Updated: ${esc(item.updated_at)}">${esc(fmtTsSec(item.updated_at))}</td>
           `;
           byTestId(`issue-checkbox-${item.number}`, tr).addEventListener("change", (e) => {
             if (e.target.checked) state.selectedNumbers.add(item.number);
@@ -2687,15 +2757,16 @@ _SPA_HTML = r"""<!DOCTYPE html>
               <span class="badge status-${esc(c.issue_status || "open")}" data-testid="all-comment-issue-status-${c.id}">${esc(c.issue_status || "open")}</span>
               <span style="font-size:13px; color:var(--muted);">${esc(c.issue_summary || "")}</span>
               &bull; <strong data-testid="all-comment-author-${c.id}">${esc(c.author)}</strong>
-              &bull; <span class="mono" style="font-size:12px;">${esc(c.created_at)}</span>
+              &bull; <span class="mono" style="font-size:12px;" data-testid="all-comment-created-at-${c.id}" title="${esc(c.created_at)}">${esc(fmtTsSec(c.created_at))}</span>
               ${isSync ? `<span class="badge badge-sync">[SYNC-POINT]</span>` : ""}
-              ${c.is_edited ? `<span class="badge">edited</span>` : ""}
+              ${c.is_edited ? `<span class="badge" title="${esc(c.updated_at)}">edited ${esc(fmtTsSec(c.updated_at))}</span>` : ""}
             </div>
             <div style="display:flex; gap:6px;">
               <button type="button" class="btn btn-sm" data-testid="btn-copy-all-comment-id-${c.id}">Copy ID</button>
               <button type="button" class="btn btn-sm btn-primary" data-testid="btn-open-all-comment-${c.id}">Open</button>
             </div>
           </div>
+          ${renderCommentTraceabilityHtml(c, "all-comment")}
           <div class="rich-rendered" data-testid="all-comment-body-${c.id}">${sanitizeClientHtml(c.body || "")}</div>
         `;
         const openHandler = () => openIssueDetail(c.issue_number, { highlightCommentId: c.id });
@@ -2703,6 +2774,10 @@ _SPA_HTML = r"""<!DOCTYPE html>
         byTestId(`btn-open-all-comment-${c.id}`, card).addEventListener("click", openHandler);
         const copyBtn = byTestId(`btn-copy-all-comment-id-${c.id}`, card);
         copyBtn.addEventListener("click", () => copyCommentUidToClipboard(uid, copyBtn));
+        const copyShaBtn = byTestId(`btn-copy-all-comment-sha-${c.id}`, card);
+        if (copyShaBtn && c.commit_sha) {
+          copyShaBtn.addEventListener("click", () => copyCommentUidToClipboard(c.commit_sha, copyShaBtn));
+        }
         host.appendChild(card);
       }
       byTestId("comments-all-page-info").textContent =
@@ -2841,11 +2916,15 @@ _SPA_HTML = r"""<!DOCTYPE html>
     byTestId("detail-reporter").textContent = issue.reporter || "unknown";
     byTestId("detail-milestone").textContent = issue.milestone || "none";
     byTestId("detail-due-date").textContent = issue.due_date || "none";
-    byTestId("detail-created-at").textContent = issue.created_at;
-    byTestId("detail-updated-at").textContent = issue.updated_at;
-    byTestId("detail-closed-at").textContent = issue.closed_at || "-";
+    byTestId("detail-created-at").textContent = fmtTsSec(issue.created_at);
+    byTestId("detail-created-at").title = issue.created_at || "";
+    byTestId("detail-updated-at").textContent = fmtTsSec(issue.updated_at);
+    byTestId("detail-updated-at").title = issue.updated_at || "";
+    byTestId("detail-closed-at").textContent = issue.closed_at ? fmtTsSec(issue.closed_at) : "-";
+    byTestId("detail-closed-at").title = issue.closed_at || "";
     byTestId("detail-claimed-by").textContent = issue.claimed_by || "-";
-    byTestId("detail-claimed-at").textContent = issue.claimed_at || "-";
+    byTestId("detail-claimed-at").textContent = issue.claimed_at ? fmtTsSec(issue.claimed_at) : "-";
+    byTestId("detail-claimed-at").title = issue.claimed_at || "";
     byTestId("detail-status-select").value = issue.status;
     byTestId("detail-type-select").value = issue.issue_type;
 
@@ -2882,7 +2961,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
     });
     if (syncPoints.length > 0) {
       const latestSync = syncPoints[syncPoints.length - 1];
-      byTestId("detail-sync-point-meta").textContent = `Comment #${latestSync.id} by ${latestSync.author} (${latestSync.updated_at || latestSync.created_at})`;
+      byTestId("detail-sync-point-meta").textContent = `Comment #${latestSync.id} by ${latestSync.author} (${fmtTsSec(latestSync.updated_at || latestSync.created_at)})`;
       byTestId("detail-sync-point-body").innerHTML = sanitizeClientHtml(latestSync.body || "");
       syncBanner.classList.remove("hidden");
     } else {
@@ -2920,7 +2999,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
             <span>
               <strong data-testid="attachment-name-${att.id}">${esc(att.filename)}</strong>
               <span data-testid="attachment-meta-${att.id}" style="font-size:12px; color:var(--muted); margin-left:6px;">
-                ${esc(att.size_bytes)} bytes &bull; ${esc(att.mime_type)}${descPart}${commentBadge}
+                ${esc(att.size_bytes)} bytes &bull; ${esc(att.mime_type)} &bull; <span class="mono" data-testid="attachment-ts-${att.id}" title="${esc(att.created_at || "")}">${esc(fmtTsSec(att.created_at))}</span>${descPart}${commentBadge}
               </span>
             </span>
           </span>
@@ -2977,6 +3056,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <strong>${esc(rel.relation_type)}</strong>
           <a class="clickable-link" data-testid="relationship-target-${rel.id}">${esc(rel.target_display_id)}</a>
           &mdash; ${esc(rel.target_summary)} <span class="badge status-${esc(rel.target_status)}">${esc(rel.target_status)}</span>
+          <span class="mono" style="font-size:11px; color:var(--muted); margin-left:6px;" data-testid="relationship-ts-${rel.id}" title="${esc(rel.created_at || "")}">${esc(fmtTsSec(rel.created_at))}</span>
         </span>
         <button type="button" class="btn btn-sm" data-testid="btn-remove-relationship-${rel.id}">Remove</button>
       `;
@@ -3099,9 +3179,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
             <span class="badge comment-uid-badge" data-testid="comment-uid-${c.id}" title="Globally unique comment ID">${esc(uid)}</span>
             <strong data-testid="comment-author-${c.id}">${esc(c.author)}</strong>
-            &bull; <span class="mono" data-testid="comment-created-at-${c.id}">${esc(c.created_at)}</span>
+            &bull; <span class="mono" data-testid="comment-created-at-${c.id}" title="${esc(c.created_at)}">${esc(fmtTsSec(c.created_at))}</span>
             ${isSync ? `<span class="badge badge-sync" data-testid="comment-sync-badge-${c.id}">[SYNC-POINT]</span>` : ""}
-            ${c.is_edited ? `<span class="badge" data-testid="comment-edited-indicator-${c.id}">edited ${esc(c.updated_at)}</span>` : ""}
+            ${c.is_edited ? `<span class="badge" data-testid="comment-edited-indicator-${c.id}" title="${esc(c.updated_at)}">edited ${esc(fmtTsSec(c.updated_at))}</span>` : ""}
           </div>
           <div style="display:flex; gap:6px; flex-wrap:wrap;">
             <button type="button" class="btn btn-sm" data-testid="btn-copy-comment-id-${c.id}" title="Copy unique comment ID">Copy ID</button>
@@ -3110,6 +3190,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
             <button type="button" class="btn btn-danger btn-sm" data-testid="btn-delete-comment-${c.id}">Delete</button>
           </div>
         </div>
+        <div class="${isEditing ? "hidden" : ""}">${renderCommentTraceabilityHtml(c, "comment")}</div>
         <div class="rich-rendered ${isEditing ? "hidden" : ""}" data-testid="comment-body-${c.id}">${sanitizeClientHtml(c.body || "")}</div>
         <div class="${isEditing ? "hidden" : ""}" data-testid="comment-attachments-${c.id}" style="margin-top:8px;"></div>
         <div class="edit-comment-box ${isEditing ? "" : "hidden"}" id="edit-comment-box-${c.id}">
@@ -3117,6 +3198,19 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <div data-testid="edit-comment-attachments-list-${c.id}" style="margin-top:8px;"></div>
           <div style="margin-top:6px;">
             <input type="file" multiple data-testid="edit-comment-attachments-input-${c.id}" />
+          </div>
+          <div style="margin-top:6px; display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+            <input type="text" data-testid="edit-comment-commit-sha-${c.id}" value="${esc(c.commit_sha || "")}" placeholder="Commit SHA" aria-label="Edit comment commit SHA" style="width:170px;" />
+            <input type="text" data-testid="edit-comment-git-branch-${c.id}" value="${esc(c.git_branch || "")}" placeholder="Branch" aria-label="Edit comment branch" style="width:110px;" />
+            <input type="text" data-testid="edit-comment-release-tag-${c.id}" value="${esc(c.release_tag || "")}" placeholder="Release tag" aria-label="Edit comment release tag" style="width:120px;" />
+            <select data-testid="edit-comment-release-status-${c.id}" aria-label="Edit comment release status" style="width:auto;">
+              <option value="" ${!c.release_status ? "selected" : ""}>Release status (none)</option>
+              <option value="local_only" ${c.release_status === "local_only" ? "selected" : ""}>local_only</option>
+              <option value="pushed" ${c.release_status === "pushed" ? "selected" : ""}>pushed</option>
+              <option value="tagged" ${c.release_status === "tagged" ? "selected" : ""}>tagged</option>
+              <option value="released" ${c.release_status === "released" ? "selected" : ""}>released</option>
+            </select>
+            <button type="button" class="btn btn-sm" data-testid="btn-edit-comment-fill-git-${c.id}">Fill from Git</button>
           </div>
           <div style="margin-top:6px; display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
             <label style="display:inline-flex; align-items:center; gap:6px; font-weight:normal;">
@@ -3173,6 +3267,28 @@ _SPA_HTML = r"""<!DOCTYPE html>
       if (cCopyBtn) {
         cCopyBtn.addEventListener("click", () => copyCommentUidToClipboard(uid, cCopyBtn));
       }
+      const cCopyShaBtn = byTestId(`btn-copy-comment-sha-${c.id}`, card);
+      if (cCopyShaBtn && c.commit_sha) {
+        cCopyShaBtn.addEventListener("click", () => copyCommentUidToClipboard(c.commit_sha, cCopyShaBtn));
+      }
+      const cEditFillGitBtn = byTestId(`btn-edit-comment-fill-git-${c.id}`, card);
+      if (cEditFillGitBtn) {
+        cEditFillGitBtn.addEventListener("click", async () => {
+          try {
+            const head = await apiFetch("/api/git-head");
+            if (!head.available) {
+              showGlobalError(head.reason || "No git repository available.");
+              return;
+            }
+            if (head.commit_sha) byTestId(`edit-comment-commit-sha-${c.id}`, card).value = head.commit_sha;
+            if (head.git_branch) byTestId(`edit-comment-git-branch-${c.id}`, card).value = head.git_branch;
+            if (head.release_tag) byTestId(`edit-comment-release-tag-${c.id}`, card).value = head.release_tag;
+            if (head.release_status) byTestId(`edit-comment-release-status-${c.id}`, card).value = head.release_status;
+          } catch (err) {
+            showGlobalError(err.message);
+          }
+        });
+      }
 
       const cAttHost = byTestId(`comment-attachments-${c.id}`, card);
       for (const att of cAtts) {
@@ -3180,7 +3296,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         aRow.className = "rel-row";
         aRow.setAttribute("data-testid", `comment-attachment-item-${att.id}`);
         aRow.innerHTML = `
-          <span><strong>${esc(att.filename)}</strong> <span style="color:var(--muted); font-size:12px;">(${esc(att.size_bytes)} bytes &bull; ${esc(att.mime_type)})</span></span>
+          <span><strong>${esc(att.filename)}</strong> <span style="color:var(--muted); font-size:12px;">(${esc(att.size_bytes)} bytes &bull; ${esc(att.mime_type)} &bull; <span class="mono" data-testid="comment-attachment-ts-${att.id}" title="${esc(att.created_at || "")}">${esc(fmtTsSec(att.created_at))}</span>)</span></span>
           <span style="display:flex; gap:6px;">
             <a class="btn btn-sm" data-testid="btn-download-comment-attachment-${att.id}" href="${esc(att.download_url)}" download="${esc(att.filename)}">Download</a>
             <button type="button" class="btn btn-danger btn-sm" data-testid="btn-remove-comment-attachment-${att.id}">Remove</button>
@@ -3318,6 +3434,10 @@ _SPA_HTML = r"""<!DOCTYPE html>
         const wantSync = Boolean(syncEditCb && syncEditCb.checked);
         const editStatusSel = byTestId(`edit-comment-status-select-${c.id}`, card);
         const targetStatus = editStatusSel && editStatusSel.value ? editStatusSel.value : undefined;
+        const editSha = (byTestId(`edit-comment-commit-sha-${c.id}`, card) || {}).value ?? "";
+        const editBranch = (byTestId(`edit-comment-git-branch-${c.id}`, card) || {}).value ?? "";
+        const editTag = (byTestId(`edit-comment-release-tag-${c.id}`, card) || {}).value ?? "";
+        const editRelStatus = (byTestId(`edit-comment-release-status-${c.id}`, card) || {}).value ?? "";
         const editAttInput = byTestId(`edit-comment-attachments-input-${c.id}`, card);
         const newFiles = Array.from((editAttInput && editAttInput.files) || []);
         if (newFiles.some((f) => f.size === 0)) {
@@ -3327,8 +3447,14 @@ _SPA_HTML = r"""<!DOCTYPE html>
         }
         let commentPatchDone = false;
         try {
+          const tracePatch = {
+            commit_sha: editSha.trim(),
+            git_branch: editBranch.trim(),
+            release_tag: editTag.trim(),
+            release_status: editRelStatus.trim(),
+          };
           if (wantSync) {
-            const syncPayload = { comment_id: c.id, body: bodyVal };
+            const syncPayload = { comment_id: c.id, body: bodyVal, ...tracePatch };
             if (targetStatus) syncPayload.status = targetStatus;
             await apiFetch(`/api/issues/${issue.number}/comments/sync`, {
               method: "POST",
@@ -3336,7 +3462,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
               body: JSON.stringify(syncPayload),
             });
           } else {
-            const patchPayload = { body: bodyVal };
+            const patchPayload = { body: bodyVal, ...tracePatch };
             if (targetStatus) patchPayload.status = targetStatus;
             await apiFetch(`/api/issues/${issue.number}/comments/${c.id}`, {
               method: "PATCH",
@@ -3407,7 +3533,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         .map((ch) => `${ch.field}: ${JSON.stringify(ch.old)} -> ${JSON.stringify(ch.new)}`)
         .join("; ");
       row.innerHTML = `
-        <span class="mono">${esc(ev.created_at)}</span> &bull;
+        <span class="mono" data-testid="activity-ts-${ev.id}" title="${esc(ev.created_at)}">${esc(fmtTsSec(ev.created_at))}</span> &bull;
         <strong>${esc(ev.event_type)}</strong> by <em>${esc(ev.actor)}</em> &mdash; ${esc(ev.summary)}
         ${changesText ? `<span style="color:var(--muted);"> (${esc(changesText)})</span>` : ""}
       `;
@@ -3426,10 +3552,14 @@ _SPA_HTML = r"""<!DOCTYPE html>
       const row = document.createElement("div");
       row.className = "rel-row";
       row.setAttribute("data-testid", `checklist-item-${item.id}`);
+      const clTsLabel = item.completed && item.completed_at
+        ? `completed ${fmtTsSec(item.completed_at)}`
+        : `added ${fmtTsSec(item.created_at)}`;
       row.innerHTML = `
         <span style="display:flex; align-items:center; gap:8px; flex:1; flex-wrap:wrap;">
           <input type="checkbox" data-testid="checklist-checkbox-${item.id}" ${item.completed ? "checked" : ""} />
           <span data-testid="checklist-title-${item.id}" style="${item.completed ? "text-decoration:line-through; color:var(--muted);" : ""}">${esc(item.title)}</span>
+          <span class="mono" style="font-size:11px; color:var(--muted);" data-testid="checklist-ts-${item.id}" title="${esc(item.completed_at || item.created_at || "")}">${esc(clTsLabel)}</span>
           <input type="text" class="hidden" data-testid="checklist-edit-input-${item.id}" value="${esc(item.title)}" style="max-width:260px;" />
         </span>
         <span style="display:flex; gap:6px; align-items:center;">
@@ -3507,12 +3637,14 @@ _SPA_HTML = r"""<!DOCTYPE html>
       const row = document.createElement("div");
       row.className = "rel-row";
       row.setAttribute("data-testid", `commit-item-${cm.id}`);
+      const cmTsRaw = cm.committed_at || cm.created_at || "";
       row.innerHTML = `
         <span>
           <code class="mono">${esc(cm.short_sha)}</code>
           <span class="badge">${esc(cm.link_kind)}</span>
           <strong>${esc(cm.subject)}</strong>
           <span style="color:var(--muted); font-size:12px;">(${esc(cm.author || "unknown")})</span>
+          <span class="mono" style="color:var(--muted); font-size:11px; margin-left:6px;" data-testid="commit-ts-${cm.id}" title="${esc(cmTsRaw)}">${esc(fmtTsSec(cmTsRaw))}</span>
         </span>
         <button type="button" class="btn btn-sm btn-danger" data-testid="btn-unlink-commit-${cm.id}">Unlink</button>
       `;
@@ -5116,6 +5248,22 @@ _SPA_HTML = r"""<!DOCTYPE html>
       const syncCb = byTestId("comment-sync-point-checkbox");
       if (syncCb) syncCb.checked = true;
     });
+    byTestId("btn-comment-fill-git").addEventListener("click", async () => {
+      clearGlobalError();
+      try {
+        const head = await apiFetch("/api/git-head");
+        if (!head.available) {
+          showGlobalError(head.reason || "No git repository available.");
+          return;
+        }
+        if (head.commit_sha) byTestId("comment-commit-sha-input").value = head.commit_sha;
+        if (head.git_branch) byTestId("comment-git-branch-input").value = head.git_branch;
+        if (head.release_tag) byTestId("comment-release-tag-input").value = head.release_tag;
+        if (head.release_status) byTestId("comment-release-status-select").value = head.release_status;
+      } catch (err) {
+        showGlobalError(err.message);
+      }
+    });
     byTestId("btn-add-comment").addEventListener("click", async () => {
       if (!state.currentIssue) return;
       const errBox = byTestId("comment-validation-error");
@@ -5131,6 +5279,16 @@ _SPA_HTML = r"""<!DOCTYPE html>
       const isSyncPoint = Boolean(syncCb && syncCb.checked);
       const statusSel = byTestId("comment-status-select");
       const targetStatus = statusSel && statusSel.value ? statusSel.value : undefined;
+      const shaInp = byTestId("comment-commit-sha-input");
+      const branchInp = byTestId("comment-git-branch-input");
+      const tagInp = byTestId("comment-release-tag-input");
+      const relSel = byTestId("comment-release-status-select");
+      const clearTraceInputs = () => {
+        if (shaInp) shaInp.value = "";
+        if (branchInp) branchInp.value = "";
+        if (tagInp) tagInp.value = "";
+        if (relSel) relSel.value = "";
+      };
       const endpoint = isSyncPoint
         ? `/api/issues/${state.currentIssue.number}/comments/sync`
         : `/api/issues/${state.currentIssue.number}/comments`;
@@ -5138,6 +5296,10 @@ _SPA_HTML = r"""<!DOCTYPE html>
       try {
         const postPayload = { body, author };
         if (targetStatus) postPayload.status = targetStatus;
+        if (shaInp && shaInp.value.trim()) postPayload.commit_sha = shaInp.value.trim();
+        if (branchInp && branchInp.value.trim()) postPayload.git_branch = branchInp.value.trim();
+        if (tagInp && tagInp.value.trim()) postPayload.release_tag = tagInp.value.trim();
+        if (relSel && relSel.value.trim()) postPayload.release_status = relSel.value.trim();
         createdComment = await apiFetch(endpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -5157,6 +5319,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           "comment-staged-attachment"
         );
         editors["new-comment"].clear();
+        clearTraceInputs();
         if (syncCb) syncCb.checked = false;
         if (statusSel) statusSel.value = "";
         await openIssueDetail(state.currentIssue.number, { highlightCommentId: createdComment.id });
@@ -5170,6 +5333,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
             "comment-staged-attachment"
           );
           editors["new-comment"].clear();
+          clearTraceInputs();
           if (syncCb) syncCb.checked = false;
           if (statusSel) statusSel.value = "";
           await openIssueDetail(state.currentIssue.number);

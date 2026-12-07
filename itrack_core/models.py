@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-VERSION: str = "1.4.0"
+VERSION: str = "1.5.0"
 MAX_SQLITE_INT: int = (1 << 63) - 1
 
 VALID_STATUSES: tuple[str, ...] = (
@@ -81,6 +81,7 @@ VALID_ATTACHMENT_SCOPES: tuple[str, ...] = ("issue", "comment")
 VALID_VIEW_MODES: tuple[str, ...] = ("table", "board")
 VALID_BOARD_GROUP_BY: tuple[str, ...] = ("priority", "milestone", "assignee")
 VALID_COMMIT_LINK_KINDS: tuple[str, ...] = ("refs", "fixes", "closes")
+VALID_RELEASE_STATUSES: tuple[str, ...] = ("local_only", "pushed", "tagged", "released")
 VALID_EVENT_TYPES: tuple[str, ...] = (
     "issue_created",
     "issue_updated",
@@ -263,6 +264,44 @@ def validate_iso_date(raw: str | None, field_name: str = "due_date") -> str | No
         dt.date.fromisoformat(cleaned)
     except ValueError as exc:
         raise ValidationError(f"Invalid {field_name} '{raw}': {exc}") from exc
+    return cleaned
+
+
+def format_timestamp_seconds(raw: str | None) -> str:
+    """Format an ISO-8601 timestamp to human-readable UTC second precision ('YYYY-MM-DD HH:MM:SS UTC')."""
+    if raw is None or not isinstance(raw, str):
+        return "-"
+    cleaned = raw.strip()
+    if not cleaned:
+        return "-"
+    iso_candidate = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
+    try:
+        parsed = dt.datetime.fromisoformat(iso_candidate)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        else:
+            parsed = parsed.astimezone(dt.timezone.utc)
+        return parsed.strftime("%Y-%m-%d %H:%M:%S UTC")
+    except (ValueError, OverflowError):
+        return cleaned
+
+
+def validate_optional_url(raw: Any, field_name: str = "url") -> str | None:
+    """Validate an optional http(s) URL (single-line, safe scheme) or return None when blank."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValidationError(f"Invalid {field_name}: must be a string URL.")
+    if "\n" in raw or "\r" in raw:
+        raise ValidationError(f"Invalid {field_name}: newlines are not allowed.")
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    low = cleaned.lower()
+    if not (low.startswith("https://") or low.startswith("http://")):
+        raise ValidationError(f"Invalid {field_name} '{raw}': must start with http:// or https://.")
+    if len(cleaned) > 2048:
+        raise ValidationError(f"Invalid {field_name}: URL exceeds maximum length (2048).")
     return cleaned
 
 
@@ -555,16 +594,16 @@ FEATURES_CATALOG: list[dict[str, str]] = [
     },
     {
         "slug": "rich-text-comments",
-        "title": "Rich-Text Comments (Paginated Views, Unique C-IDs, Add, Edit, Append, Sync & Delete)",
-        "description": "Adds, paginates (per-issue and workspace-wide), uniquely identifies (`C-<ID>` + deep-link permalink), looks up directly by ID, edits (with edited indicator and timestamp), appends logs/progress, marks [SYNC-POINT] handoff comments, optionally transitions status, supports opt-in --editor in CLI, and deletes rich-text comments.",
-        "ui_location": "Top bar -> Comments tab (nav-comments) & Issue Detail -> Paginated Comments thread with C-<ID> badges",
-        "cli_command": "itrack.py comment list [<N>|--all] [--page N] [--per-page N] | comment show [<N>] <C-ID> | comment add|edit|append|sync|delete <N> ... [--editor]",
+        "title": "Rich-Text Comments (Paginated Views, Unique C-IDs, Commit/Release Traceability, Add, Edit, Append, Sync & Delete)",
+        "description": "Adds, paginates (per-issue and workspace-wide), uniquely identifies (`C-<ID>` + deep-link permalink), attaches optional Git commit SHA/branch and GitHub release tag/status/URLs (`--auto-git` / Fill from Git), looks up directly by ID, edits (with second-precision timestamps), appends logs/progress, marks [SYNC-POINT] handoff comments, optionally transitions status, supports opt-in --editor in CLI, and deletes rich-text comments.",
+        "ui_location": "Top bar -> Comments tab (nav-comments) & Issue Detail -> Paginated Comments thread with C-<ID> & commit/release badges",
+        "cli_command": "itrack.py comment list [<N>|--all] [--page N] [--per-page N] | comment show [<N>] <C-ID> | comment add|edit|append|sync|delete <N> [--auto-git|--commit-sha|--release-tag|--release-status] ... [--editor]",
     },
     {
         "slug": "activity-audit-log",
-        "title": "Per-Issue Activity Audit, Git Commits, Stats & Live SSE Events",
-        "description": "Automatically records activity audit history, links Git commits (Refs/Fixes/Closes #N) with post-commit hook sync, computes lead/cycle-time & actor throughput analytics, and streams workspace events via SSE.",
-        "ui_location": "Issue Detail -> Activity History & Git Commits (Sync & Hook controls), Header Live Sync badge, Stats tab (nav-stats)",
+        "title": "Per-Issue Activity Audit (Second-Precision Timestamps), Git Commits, Stats & Live SSE Events",
+        "description": "Automatically records second-precision UTC timestamps across every action (issues, comments, checklists, attachments, relationships, commits, and activity log), links Git commits (Refs/Fixes/Closes #N) with post-commit hook sync, computes lead/cycle-time & actor throughput analytics, and streams workspace events via SSE.",
+        "ui_location": "Issue Detail -> Activity History, Metadata, Checklists, Attachments, Relationships & Git Commits, Header Live Sync badge, Stats tab (nav-stats)",
         "cli_command": "itrack.py history <N> | git-sync | git-hook install|status|remove | commit list|link|unlink | events | stats",
     },
     {
