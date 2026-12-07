@@ -341,9 +341,17 @@ def install_git_hook(
             "--stage-ledger",
         ]
         if data_dir is not None:
-            pre_cmd_parts.extend(["--data-dir", shlex.quote(str(Path(data_dir).expanduser().resolve()))])
+            resolved_dd = Path(data_dir).expanduser().resolve()
+            pre_cmd_parts.extend(["--data-dir", shlex.quote(str(resolved_dd))])
+            try:
+                rel_dd = resolved_dd.relative_to(repo_root.resolve()).as_posix().rstrip("/")
+            except ValueError:
+                rel_dd = resolved_dd.name
+        else:
+            rel_dd = "itrack-issues"
+        match_prefix = f"{rel_dd}/"
         pre_lines = [
-            'if git diff --cached --name-only 2>/dev/null | grep -q "itrack-issues/"; then',
+            f"if git diff --cached --name-only 2>/dev/null | grep -Fq {shlex.quote(match_prefix)}; then",
             f"  {' '.join(pre_cmd_parts)}",
             "fi",
         ]
@@ -403,13 +411,17 @@ def run_pre_commit_check(
     integrity_ok = ic_rows == ["ok"]
 
     ledger_res = sync_ledger(store, actor="pre-commit-hook")
+    # Re-checkpoint after sync_ledger so any workspace_events row is flushed into itrack.db
+    store.checkpoint()
     staged_ledger = False
+    staged_db = False
     if stage_ledger:
         try:
             repo_root, _ = _resolve_repo_paths(repo_path)
+            repo_resolved = repo_root.resolve()
             ledger_p = Path(ledger_res["ledger_path"]).resolve()
             try:
-                rel_ledger = ledger_p.relative_to(repo_root.resolve()).as_posix()
+                rel_ledger = ledger_p.relative_to(repo_resolved).as_posix()
                 proc = subprocess.run(
                     ["git", "-C", str(repo_root), "add", "--", rel_ledger],
                     capture_output=True,
@@ -420,6 +432,20 @@ def run_pre_commit_check(
                 staged_ledger = proc.returncode == 0
             except ValueError:
                 staged_ledger = False
+            db_p = Path(store.db_path).resolve()
+            if db_p.is_file():
+                try:
+                    rel_db = db_p.relative_to(repo_resolved).as_posix()
+                    db_proc = subprocess.run(
+                        ["git", "-C", str(repo_root), "add", "--", rel_db],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        check=False,
+                    )
+                    staged_db = db_proc.returncode == 0
+                except ValueError:
+                    staged_db = False
         except Exception:
             staged_ledger = False
 
@@ -442,6 +468,7 @@ def run_pre_commit_check(
         "ledger_synced": True,
         "ledger_records": ledger_res.get("records", 0),
         "ledger_staged": staged_ledger,
+        "db_staged": staged_db,
         "secrets_clean": bool(secrets_res.get("clean", True)),
         "secret_finding_count": int(secrets_res.get("finding_count", 0)),
         "secret_findings": secrets_res.get("findings", []),
@@ -452,13 +479,16 @@ def run_pre_commit_check(
 
 _GITHUB_HTTPS_RE = re.compile(r"^https?://(?:[^@/]+@)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", re.IGNORECASE)
 _GITHUB_SSH_RE = re.compile(r"^(?:ssh://)?git@github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", re.IGNORECASE)
-_VCS_HTTPS_RE = re.compile(r"^https?://(?:[^@/]+@)?([A-Za-z0-9.-]+(?::\d+)?)/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+?)(?:\.git)?/?$", re.IGNORECASE)
-_VCS_SSH_RE = re.compile(r"^(?:ssh://)?(?:[^@/]+@)?([A-Za-z0-9.-]+)(?::(?!/)|\:\d+/|/)([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+?)(?:\.git)?/?$", re.IGNORECASE)
+_VCS_HTTPS_RE = re.compile(r"^https?://(?:[^@/]+@)?([A-Za-z0-9.-]+(?::\d+)?)/+([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+?)(?:\.git)?/?$", re.IGNORECASE)
+_VCS_SSH_SCHEME_RE = re.compile(r"^ssh://(?:[^@/]+@)?([A-Za-z0-9.-]+)(?::\d+)?/+([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+?)(?:\.git)?/?$", re.IGNORECASE)
+_VCS_SCP_SSH_RE = re.compile(r"^(?:[^@/]+@)?([A-Za-z0-9.-]+):/?([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+?)(?:\.git)?/?$", re.IGNORECASE)
 
 
 def _classify_vcs_host(host_raw: str) -> tuple[str | None, str]:
     host_l = host_raw.strip().lower()
     host_no_port = host_l.split(":", 1)[0]
+    if host_no_port == "ssh.github.com":
+        return "github", "github.com"
     if host_no_port == "github.com" or host_no_port.startswith("github.") or host_no_port.endswith(".github.com"):
         return "github", host_l
     if host_no_port == "gitlab.com" or host_no_port.startswith("gitlab.") or ".gitlab." in host_no_port:
@@ -487,8 +517,10 @@ def parse_vcs_repo_url(remote_url: str | None) -> tuple[str | None, str | None]:
     if not cleaned:
         return None, None
     m = _VCS_HTTPS_RE.match(cleaned)
-    if m is None and ("@" in cleaned or cleaned.lower().startswith("ssh://")):
-        m = _VCS_SSH_RE.match(cleaned)
+    if m is None and cleaned.lower().startswith("ssh://"):
+        m = _VCS_SSH_SCHEME_RE.match(cleaned)
+    if m is None and "@" in cleaned and not cleaned.lower().startswith(("http://", "https://", "ssh://")):
+        m = _VCS_SCP_SSH_RE.match(cleaned)
     if not m:
         return None, None
     host_raw, slug_raw = m.group(1), m.group(2).strip("/")
@@ -780,9 +812,12 @@ def inspect_git_diff_stat(
     source = "head_commit"
     numstat_raw = ""
     if base_ref:
-        source = f"range:{base_ref}..HEAD"
+        clean_base = str(base_ref).strip()
+        if not clean_base or clean_base.startswith("-") or any(c.isspace() for c in clean_base):
+            raise ValidationError(f"Invalid git base ref '{base_ref}'.")
+        source = f"range:{clean_base}..HEAD"
         proc = subprocess.run(
-            ["git", "diff", "--numstat", f"{base_ref}..HEAD"],
+            ["git", "diff", "--numstat", f"{clean_base}..HEAD", "--"],
             cwd=str(repo_root),
             capture_output=True,
             text=True,
@@ -791,9 +826,12 @@ def inspect_git_diff_stat(
         if proc.returncode == 0:
             numstat_raw = proc.stdout or ""
     elif commit_sha:
-        source = f"commit:{commit_sha[:7]}"
+        clean_sha = str(commit_sha).strip()
+        if not clean_sha or clean_sha.startswith("-") or any(c.isspace() for c in clean_sha):
+            raise ValidationError(f"Invalid git commit ref '{commit_sha}'.")
+        source = f"commit:{clean_sha[:7]}"
         proc = subprocess.run(
-            ["git", "show", "--numstat", "--format=", commit_sha],
+            ["git", "show", "--numstat", "--format=", clean_sha, "--"],
             cwd=str(repo_root),
             capture_output=True,
             text=True,
@@ -803,7 +841,7 @@ def inspect_git_diff_stat(
             numstat_raw = proc.stdout or ""
     else:
         wt_proc = subprocess.run(
-            ["git", "diff", "--numstat", "HEAD"],
+            ["git", "diff", "--numstat", "HEAD", "--"],
             cwd=str(repo_root),
             capture_output=True,
             text=True,
@@ -814,7 +852,7 @@ def inspect_git_diff_stat(
             numstat_raw = wt_proc.stdout
         else:
             head_proc = subprocess.run(
-                ["git", "show", "--numstat", "--format=", "HEAD"],
+                ["git", "show", "--numstat", "--format=", "HEAD", "--"],
                 cwd=str(repo_root),
                 capture_output=True,
                 text=True,
@@ -870,14 +908,14 @@ def format_diff_stat_html(stat: dict[str, Any]) -> str:
 def resolve_git_ref_timestamp(ref: str, repo_path: str | Path | None = None) -> str | None:
     """Resolve a Git tag/branch/commit ref to its UTC ISO-8601 committer timestamp, or None."""
     cleaned = (ref or "").strip()
-    if not cleaned:
+    if not cleaned or cleaned.startswith("-") or any(c.isspace() for c in cleaned):
         return None
     try:
         repo_root, _ = _resolve_repo_paths(repo_path)
     except ValidationError:
         return None
     proc = subprocess.run(
-        ["git", "show", "-s", "--format=%cI", cleaned],
+        ["git", "show", "-s", "--format=%cI", cleaned, "--"],
         cwd=str(repo_root),
         capture_output=True,
         text=True,

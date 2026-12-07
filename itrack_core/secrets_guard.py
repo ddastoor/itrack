@@ -24,7 +24,10 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
     (
         "private_key_pem",
-        re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----"),
+        re.compile(
+            r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----"
+            r"(?:[\s\S]*?-----END (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----)?",
+        ),
     ),
     (
         "database_url_password",
@@ -129,7 +132,12 @@ def enforce_secrets_policy(
 def scan_workspace_for_secrets(store: Any) -> dict[str, Any]:
     """Audit all existing issues, comments, checklists, verifications, reviews, and text attachments for secrets."""
     findings: list[dict[str, Any]] = []
-    scanned_entities = 0
+    issue_count = 0
+    comment_count = 0
+    checklist_count = 0
+    verification_count = 0
+    review_count = 0
+    attachment_count = 0
 
     with store._lock:
         cur = store._conn.cursor()
@@ -137,31 +145,42 @@ def scan_workspace_for_secrets(store: Any) -> dict[str, Any]:
         for row in cur.execute(
             "SELECT number, summary, description, description_text FROM issues ORDER BY number ASC;"
         ).fetchall():
-            scanned_entities += 1
+            issue_count += 1
             num = int(row["number"])
-            for fld in ("summary", "description_text"):
+            seen_issue_tokens: set[tuple[str, str]] = set()
+            for fld in ("summary", "description_text", "description"):
                 for f in scan_text_for_secrets(str(row[fld] or ""), field=fld):
+                    sig = (str(f["kind"]), str(f["masked"]))
+                    if fld == "description" and sig in seen_issue_tokens:
+                        continue
+                    seen_issue_tokens.add(sig)
                     findings.append({"entity": "issue", "issue_number": num, "display_id": f"#{num}", **f})
 
         for row in cur.execute(
-            "SELECT id, issue_number, body_text FROM comments ORDER BY id ASC;"
+            "SELECT id, issue_number, body, body_text FROM comments ORDER BY id ASC;"
         ).fetchall():
-            scanned_entities += 1
-            for f in scan_text_for_secrets(str(row["body_text"] or ""), field="comment"):
-                findings.append(
-                    {
-                        "entity": "comment",
-                        "issue_number": int(row["issue_number"]),
-                        "comment_id": int(row["id"]),
-                        "display_id": f"#{int(row['issue_number'])} C-{int(row['id'])}",
-                        **f,
-                    }
-                )
+            comment_count += 1
+            seen_cmt_tokens: set[tuple[str, str]] = set()
+            for fld, label_fld in (("body_text", "comment"), ("body", "comment.html")):
+                for f in scan_text_for_secrets(str(row[fld] or ""), field=label_fld):
+                    sig = (str(f["kind"]), str(f["masked"]))
+                    if fld == "body" and sig in seen_cmt_tokens:
+                        continue
+                    seen_cmt_tokens.add(sig)
+                    findings.append(
+                        {
+                            "entity": "comment",
+                            "issue_number": int(row["issue_number"]),
+                            "comment_id": int(row["id"]),
+                            "display_id": f"#{int(row['issue_number'])} C-{int(row['id'])}",
+                            **f,
+                        }
+                    )
 
         for row in cur.execute(
             "SELECT id, issue_number, title FROM issue_checklists ORDER BY id ASC;"
         ).fetchall():
-            scanned_entities += 1
+            checklist_count += 1
             for f in scan_text_for_secrets(str(row["title"] or ""), field="checklist"):
                 findings.append(
                     {
@@ -175,7 +194,7 @@ def scan_workspace_for_secrets(store: Any) -> dict[str, Any]:
         for row in cur.execute(
             "SELECT id, issue_number, command, excerpt FROM issue_verifications ORDER BY id ASC;"
         ).fetchall():
-            scanned_entities += 1
+            verification_count += 1
             for fld in ("command", "excerpt"):
                 for f in scan_text_for_secrets(str(row[fld] or ""), field=f"verification.{fld}"):
                     findings.append(
@@ -190,7 +209,7 @@ def scan_workspace_for_secrets(store: Any) -> dict[str, Any]:
         for row in cur.execute(
             "SELECT id, issue_number, note FROM issue_reviews ORDER BY id ASC;"
         ).fetchall():
-            scanned_entities += 1
+            review_count += 1
             for f in scan_text_for_secrets(str(row["note"] or ""), field="review"):
                 findings.append(
                     {
@@ -205,7 +224,7 @@ def scan_workspace_for_secrets(store: Any) -> dict[str, Any]:
             "SELECT ia.id, ia.issue_number, ia.filename, ia.description, ia.asset_id, a.mime_type "
             "FROM issue_attachments ia JOIN assets a ON a.asset_id = ia.asset_id ORDER BY ia.id ASC;"
         ).fetchall():
-            scanned_entities += 1
+            attachment_count += 1
             for f in scan_text_for_secrets(str(row["description"] or ""), field="attachment.description"):
                 findings.append(
                     {
@@ -235,6 +254,9 @@ def scan_workspace_for_secrets(store: Any) -> dict[str, Any]:
                     except (OSError, UnicodeDecodeError):
                         pass
 
+    scanned_entities = (
+        issue_count + comment_count + checklist_count + verification_count + review_count + attachment_count
+    )
     return {
         "ok": True,
         "clean": len(findings) == 0,
@@ -242,9 +264,12 @@ def scan_workspace_for_secrets(store: Any) -> dict[str, Any]:
         "findings_count": len(findings),
         "scanned_entities": scanned_entities,
         "scanned": {
-            "issues": scanned_entities,
-            "comments": scanned_entities,
-            "verifications": scanned_entities,
+            "issues": issue_count,
+            "comments": comment_count,
+            "checklists": checklist_count,
+            "verifications": verification_count,
+            "reviews": review_count,
+            "attachments": attachment_count,
             "total": scanned_entities,
         },
         "findings": findings,

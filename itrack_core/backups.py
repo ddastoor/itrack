@@ -195,15 +195,34 @@ def restore_backup(
     if target is None:
         raise NotFoundError(f"Backup '{ref}' not found.", code="backup_not_found")
 
-    src_path = Path(target["path"])
+    src_path = Path(target["path"]).resolve()
     if not src_path.is_file():
         raise NotFoundError(f"Backup database file '{src_path}' is missing.", code="backup_not_found")
 
-    # Safety snapshot before overwriting live DB
-    pre_snap = create_backup(store, reason="pre-restore", keep=DEFAULT_BACKUP_KEEP + 5, actor=actor)
+    # Verify target backup integrity in strict read-only mode BEFORE creating pre-restore snapshot
+    src_uri = f"file:{src_path.as_posix()}?mode=ro"
+    try:
+        verify_conn = sqlite3.connect(src_uri, uri=True)
+        try:
+            chk = verify_conn.execute("PRAGMA integrity_check;").fetchone()
+            if not chk or str(chk[0]).lower() != "ok":
+                raise ValidationError(f"Backup '{target['backup_id']}' failed SQLite integrity_check.")
+        finally:
+            verify_conn.close()
+    except sqlite3.DatabaseError as exc:
+        raise ValidationError(
+            f"Backup '{target['backup_id']}' is corrupted or not a valid SQLite database: {exc}"
+        ) from exc
+
+    # Safety snapshot before overwriting live DB (never prune the target backup we are about to restore!)
+    safe_keep = max(DEFAULT_BACKUP_KEEP + 5, len(items) + 5)
+    pre_snap = create_backup(store, reason="pre-restore", keep=safe_keep, actor=actor)
+
+    if not src_path.is_file():
+        raise NotFoundError(f"Backup database file '{src_path}' is missing.", code="backup_not_found")
 
     with store._lock:
-        src_conn = sqlite3.connect(str(src_path))
+        src_conn = sqlite3.connect(src_uri, uri=True)
         try:
             chk = src_conn.execute("PRAGMA integrity_check;").fetchone()
             if not chk or str(chk[0]).lower() != "ok":

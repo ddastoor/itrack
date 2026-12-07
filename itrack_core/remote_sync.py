@@ -143,13 +143,23 @@ def pull_remote_issues(
     created: list[dict[str, Any]] = []
     updated: list[dict[str, Any]] = []
     for item in remote_items:
-        r_num = int(item["number"] if clean_prov == "github" else item["iid"])
+        raw_num = item.get("number") if clean_prov == "github" else item.get("iid")
+        if raw_num is None or isinstance(raw_num, bool):
+            raise ValidationError(f"Malformed {clean_prov} issue payload: missing numeric issue identifier.")
+        try:
+            r_num = int(raw_num)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError(f"Malformed {clean_prov} issue identifier '{raw_num}'.") from exc
         r_title = str(item.get("title") or f"Remote issue #{r_num}").replace("\n", " ").strip()
         r_body = str(item.get("body" if clean_prov == "github" else "description") or "").strip() or f"Mirrored from {clean_prov} {clean_repo}#{r_num}."
         r_url = str(item.get("html_url" if clean_prov == "github" else "web_url") or "")
         r_state_raw = str(item.get("state") or "open").lower()
-        local_status = "closed" if r_state_raw in ("closed",) else "open"
+        remote_closed = r_state_raw in ("closed",)
+        local_status = "closed" if remote_closed else "open"
+        has_labels_field = "labels" in item
         raw_labels = item.get("labels") or []
+        if not isinstance(raw_labels, list):
+            raw_labels = []
         r_labels = [
             str(lb["name"] if isinstance(lb, dict) else lb).strip()
             for lb in raw_labels
@@ -186,15 +196,23 @@ def pull_remote_issues(
                     }
                 )
         else:
+            # Preserve active local workflow statuses (in_progress, in_review, blocked, on_hold, resolved)
+            # when remote issue is still open; only reopen locally if it was closed/canceled.
+            if remote_closed:
+                target_status = "closed"
+            elif existing["status"] in ("closed", "canceled"):
+                target_status = "open"
+            else:
+                target_status = existing["status"]
             if dry_run:
-                updated.append({"number": existing["number"], "remote_issue_number": r_num, "summary": r_title, "status": local_status})
+                updated.append({"number": existing["number"], "remote_issue_number": r_num, "summary": r_title, "status": target_status})
             else:
                 upd = store.update_issue(
                     existing["number"],
                     summary=r_title,
                     description=r_body,
-                    status=local_status,
-                    set_labels=r_labels if r_labels else None,
+                    status=target_status,
+                    set_labels=r_labels if has_labels_field else None,
                     actor=actor or f"{clean_prov}-sync",
                 )
                 store.set_remote_link(
@@ -287,7 +305,12 @@ def push_remote_issue(
         else:
             resp = call("POST", f"{base}/repos/{clean_repo}/issues", headers, payload)
             action = "created"
-        new_r_num = int(resp["number"])
+        if not isinstance(resp, dict) or resp.get("number") is None:
+            raise ValidationError("Unexpected GitHub push response: missing 'number'.")
+        try:
+            new_r_num = int(resp["number"])
+        except (TypeError, ValueError) as exc:
+            raise ValidationError(f"Invalid GitHub issue number in response: {resp.get('number')!r}") from exc
         new_r_url = str(resp.get("html_url") or "")
     else:
         base = (api_base or "https://gitlab.com/api/v4").rstrip("/")
@@ -304,7 +327,12 @@ def push_remote_issue(
         else:
             resp = call("POST", f"{base}/projects/{enc_repo}/issues", headers, payload)
             action = "created"
-        new_r_num = int(resp["iid"])
+        if not isinstance(resp, dict) or resp.get("iid") is None:
+            raise ValidationError("Unexpected GitLab push response: missing 'iid'.")
+        try:
+            new_r_num = int(resp["iid"])
+        except (TypeError, ValueError) as exc:
+            raise ValidationError(f"Invalid GitLab issue iid in response: {resp.get('iid')!r}") from exc
         new_r_url = str(resp.get("web_url") or "")
 
     updated = store.set_remote_link(

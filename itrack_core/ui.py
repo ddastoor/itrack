@@ -2164,6 +2164,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
     editMarkedRemoveAttachmentIds: new Set(),
     editCommentMarkedRemoveIds: new Set(),
     editExpectedUpdatedAt: null,
+    compactModalSource: "issue",
     inboxActor: "",
     draggedBoardIssue: null,
     inlineEditInFlight: false,
@@ -2219,8 +2220,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
     }
     if (c.commit_sha) {
       const shortSha = String(c.commit_sha).slice(0, 10);
-      const shaEl = c.commit_url
-        ? `<a class="clickable-link mono" href="${esc(c.commit_url)}" target="_blank" rel="noopener noreferrer" data-testid="${prefix}-trace-sha-${c.id}" title="${esc(c.commit_sha)}">${esc(shortSha)}</a>`
+      const safeCommitUrl = isSafeClientHref(c.commit_url);
+      const shaEl = safeCommitUrl
+        ? `<a class="clickable-link mono" href="${esc(safeCommitUrl)}" target="_blank" rel="noopener noreferrer" data-testid="${prefix}-trace-sha-${c.id}" title="${esc(c.commit_sha)}">${esc(shortSha)}</a>`
         : `<code class="mono" data-testid="${prefix}-trace-sha-${c.id}" title="${esc(c.commit_sha)}">${esc(shortSha)}</code>`;
       parts.push(`<span>Commit: ${shaEl}</span>`);
       parts.push(`<button type="button" class="btn btn-sm" data-testid="btn-copy-${prefix}-sha-${c.id}" title="Copy full commit SHA">Copy SHA</button>`);
@@ -2229,8 +2231,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
       parts.push(`<span class="badge" data-testid="${prefix}-trace-branch-${c.id}">branch: ${esc(c.git_branch)}</span>`);
     }
     if (c.release_tag) {
-      const tagEl = c.release_url
-        ? `<a class="clickable-link" href="${esc(c.release_url)}" target="_blank" rel="noopener noreferrer" data-testid="${prefix}-trace-tag-${c.id}">${esc(c.release_tag)}</a>`
+      const safeReleaseUrl = isSafeClientHref(c.release_url);
+      const tagEl = safeReleaseUrl
+        ? `<a class="clickable-link" href="${esc(safeReleaseUrl)}" target="_blank" rel="noopener noreferrer" data-testid="${prefix}-trace-tag-${c.id}">${esc(c.release_tag)}</a>`
         : `<span class="badge" data-testid="${prefix}-trace-tag-${c.id}">${esc(c.release_tag)}</span>`;
       parts.push(`<span>Release: ${tagEl}</span>`);
     }
@@ -2313,6 +2316,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
 
   function resetDetailTransientState(clearComposer = true) {
     byTestId("edit-issue-form").classList.add("hidden");
+    const conflictBanner = byTestId("edit-conflict-banner");
+    if (conflictBanner) conflictBanner.classList.add("hidden");
+    state.editExpectedUpdatedAt = null;
     const editErr = byTestId("edit-validation-error");
     editErr.textContent = "";
     editErr.classList.add("hidden");
@@ -2361,6 +2367,23 @@ _SPA_HTML = r"""<!DOCTYPE html>
       if (syncCb) syncCb.checked = false;
       const statusSel = byTestId("comment-status-select");
       if (statusSel) statusSel.value = "";
+      [
+        "comment-commit-sha-input",
+        "comment-git-branch-input",
+        "comment-release-tag-input",
+        "comment-release-status-select",
+        "comment-commit-url-input",
+        "comment-release-url-input",
+      ].forEach((tid) => {
+        const el = byTestId(tid);
+        if (el) el.value = "";
+      });
+      const diffStatCb = byTestId("comment-diff-stat-checkbox");
+      if (diffStatCb) diffStatCb.checked = false;
+      document.querySelectorAll(".comment-tag-cb").forEach((cb) => { cb.checked = false; });
+      state.issueCommentsTag = "";
+      const tagFilterSel = byTestId("issue-comments-tag-filter");
+      if (tagFilterSel) tagFilterSel.value = "";
       const cmtErr = byTestId("comment-validation-error");
       cmtErr.textContent = "";
       cmtErr.classList.add("hidden");
@@ -3153,15 +3176,16 @@ _SPA_HTML = r"""<!DOCTYPE html>
     else bar.classList.add("hidden");
 
     const selectAll = byTestId("select-all-issues");
-    if (state.currentItems.length > 0 && state.currentItems.every((it) => state.selectedNumbers.has(it.number))) {
+    const selectableItems = state.currentItems.filter((it) => it.issue_type !== "repo");
+    if (selectableItems.length > 0 && selectableItems.every((it) => state.selectedNumbers.has(it.number))) {
       selectAll.checked = true;
     } else {
       selectAll.checked = false;
     }
   }
 
-  async function loadIssues() {
-    clearGlobalError();
+  async function loadIssues(opts = {}) {
+    if (!opts.preserveError) clearGlobalError();
     const seq = ++state.listReqSeq;
     const params = buildFilterQueryParams(true);
     try {
@@ -3171,6 +3195,11 @@ _SPA_HTML = r"""<!DOCTYPE html>
       state.currentItems = data.items || [];
       if (data.total === 0) {
         state.selectedNumbers.clear();
+      } else if ((data.total_pages || 1) <= 1) {
+        const visibleNums = new Set(state.currentItems.map((it) => it.number));
+        for (const selNum of Array.from(state.selectedNumbers)) {
+          if (!visibleNums.has(selNum)) state.selectedNumbers.delete(selNum);
+        }
       }
       const tbody = qs("#issue-table-body");
       tbody.innerHTML = "";
@@ -3183,7 +3212,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
         for (const item of state.currentItems) {
           const tr = document.createElement("tr");
           tr.setAttribute("data-testid", `issue-row-${item.number}`);
-          const checked = state.selectedNumbers.has(item.number) ? "checked" : "";
+          const isRepoRow = item.issue_type === "repo";
+          if (isRepoRow) state.selectedNumbers.delete(item.number);
+          const checked = !isRepoRow && state.selectedNumbers.has(item.number) ? "checked" : "";
           const labelsHtml = (item.labels || [])
             .map((l) => `<span class="label-chip">${esc(l)}</span>`)
             .join("");
@@ -3207,7 +3238,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
             : "";
           const inlinePrioritySelectHtml = `<select class="inline-quick-select" data-testid="inline-priority-${item.number}" aria-label="Quick change priority for #${item.number}">${INLINE_PRIORITIES.map((p) => `<option value="${p}" ${p === item.priority ? "selected" : ""}>${p}</option>`).join("")}</select>`;
           tr.innerHTML = `
-            <td><input type="checkbox" data-testid="issue-checkbox-${item.number}" aria-label="Select issue #${item.number}" ${checked} /></td>
+            <td><input type="checkbox" data-testid="issue-checkbox-${item.number}" aria-label="Select issue #${item.number}" ${checked} ${isRepoRow ? 'disabled title="Singleton repo ticket cannot be bulk-modified"' : ""} /></td>
             <td><a class="clickable-link" data-testid="issue-number-${item.number}">${esc(item.display_id)}</a></td>
             <td><a class="clickable-link" data-testid="issue-summary-${item.number}">${esc(item.summary)}</a>${item.archived ? ' <span class="badge">archived</span>' : ''}${readyBadge}${clBadge}${parentBadge}${claimBtn}</td>
             <td><div class="inline-cell-wrap"><span class="badge status-${esc(item.status)}" data-testid="issue-status-${item.number}">${esc(item.status)}</span>${inlineStatusSelectHtml}</div></td>
@@ -3255,7 +3286,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
                 refreshInboxBadge();
               } catch (err) {
                 showGlobalError(err.message);
-                await loadIssues();
+                await loadIssues({ preserveError: true });
               } finally {
                 state.inlineEditInFlight = false;
               }
@@ -3289,7 +3320,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
                 }
               } catch (err) {
                 showGlobalError(err.message);
-                await loadIssues();
+                await loadIssues({ preserveError: true });
               } finally {
                 state.inlineEditInFlight = false;
               }
@@ -3337,7 +3368,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
                   }
                 } catch (err) {
                   showGlobalError(err.message);
-                  await loadIssues();
+                  await loadIssues({ preserveError: true });
                 } finally {
                   state.inlineEditInFlight = false;
                 }
@@ -4309,13 +4340,20 @@ _SPA_HTML = r"""<!DOCTYPE html>
     }
   }
 
-  function syncOpenEditForm(iss) {
+  function syncOpenEditForm(iss, opts = {}) {
     const form = byTestId("edit-issue-form");
     if (!form || form.classList.contains("hidden")) return;
-    if (iss && iss.updated_at) state.editExpectedUpdatedAt = iss.updated_at;
-    byTestId("edit-status-select").value = iss.status;
-    byTestId("edit-type-select").value = iss.issue_type;
-    byTestId("edit-labels-input").value = (iss.labels || []).join(", ");
+    if (opts.forceTimestamp && iss && iss.updated_at) {
+      state.editExpectedUpdatedAt = iss.updated_at;
+    }
+    if (opts.syncFields !== false) {
+      const stEl = byTestId("edit-status-select");
+      const tpEl = byTestId("edit-type-select");
+      const lbEl = byTestId("edit-labels-input");
+      if (stEl && document.activeElement !== stEl) stEl.value = iss.status;
+      if (tpEl && document.activeElement !== tpEl) tpEl.value = iss.issue_type;
+      if (lbEl && document.activeElement !== lbEl) lbEl.value = (iss.labels || []).join(", ");
+    }
     renderEditFormAttachments(iss);
   }
 
@@ -4370,7 +4408,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
       }
       renderIssueDetail(issue);
       if (!isDifferentIssue) {
-        syncOpenEditForm(issue);
+        syncOpenEditForm(issue, { forceTimestamp: false, syncFields: !opts.preserveTransient });
       }
       state.activeView = "detail";
       showOnlySection("#detail-view");
@@ -4429,20 +4467,37 @@ _SPA_HTML = r"""<!DOCTYPE html>
       const rl = issue.remote_link;
       if (rl && rl.provider && rl.repo) {
         const lbl = `${rl.provider}:${rl.repo}#${rl.number || ""}`;
-        remEl.innerHTML = rl.url
-          ? `<a class="clickable-link" href="${esc(rl.url)}" target="_blank" rel="noopener noreferrer">${esc(lbl)}</a>`
+        const safeRemoteUrl = isSafeClientHref(rl.url);
+        remEl.innerHTML = safeRemoteUrl
+          ? `<a class="clickable-link" href="${esc(safeRemoteUrl)}" target="_blank" rel="noopener noreferrer">${esc(lbl)}</a>`
           : esc(lbl);
       } else {
         remEl.textContent = "-";
       }
     }
     const isRepoSingleton = issue.issue_type === "repo";
-    ["btn-close-issue", "btn-archive-issue", "btn-delete-issue"].forEach((tid) => {
+    [
+      "btn-claim-issue",
+      "btn-clone-issue",
+      "btn-close-issue",
+      "btn-archive-issue",
+      "btn-delete-issue",
+      "btn-review-request",
+      "btn-review-approve",
+      "btn-review-changes",
+    ].forEach((tid) => {
       const b = byTestId(tid);
       if (b) b.disabled = isRepoSingleton;
     });
     const hbBtn = byTestId("btn-heartbeat-issue");
-    if (hbBtn) hbBtn.disabled = issue.status !== "in_progress";
+    if (hbBtn) hbBtn.disabled = isRepoSingleton || issue.status !== "in_progress";
+    ["detail-status-select", "edit-status-select"].forEach((tid) => {
+      const sel = byTestId(tid);
+      if (!sel) return;
+      Array.from(sel.options).forEach((opt) => {
+        opt.disabled = isRepoSingleton && !["open", "in_progress"].includes(opt.value);
+      });
+    });
     const scopesHost = byTestId("detail-scopes-list");
     const scopesInp = byTestId("detail-scopes-input");
     const scopesBadge = byTestId("detail-scopes-conflict-badge");
@@ -4452,7 +4507,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         ? scopesArr.map((s) => `<span class="scope-pill">${esc(s)}</span>`).join("")
         : `<span style="color:var(--muted); font-size:12px;">none</span>`;
     }
-    if (scopesInp) scopesInp.value = scopesArr.join(", ");
+    if (scopesInp && document.activeElement !== scopesInp) scopesInp.value = scopesArr.join(", ");
     if (scopesBadge) scopesBadge.classList.add("hidden");
     if (scopesArr.length && scopesBadge) {
       apiFetch(`/api/issues/${issue.number}/scope-conflicts`).then((cf) => {
@@ -4509,7 +4564,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
     else readyBadge.classList.add("hidden");
     const claimBtn = byTestId("btn-claim-issue");
     if (claimBtn) {
-      claimBtn.disabled = issue.status !== "open" || Boolean(issue.archived);
+      claimBtn.disabled = isRepoSingleton || issue.status !== "open" || Boolean(issue.archived);
     }
 
     const archBadge = byTestId("detail-archived-badge");
@@ -4598,7 +4653,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
             body: JSON.stringify({ remove_labels: [lbl] }),
           });
           renderIssueDetail(updated);
-          syncOpenEditForm(updated);
+          syncOpenEditForm(updated, { forceTimestamp: true });
         } catch (err) {
           showGlobalError(err.message);
         }
@@ -4652,6 +4707,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
     let preservedCommentSync = null;
     let preservedCommentStatus = "";
     let preservedCommentError = null;
+    let preservedCommentTrace = null;
     if (state.editingCommentId !== null) {
       const activeEd = editors[`edit-comment-${state.editingCommentId}`];
       if (activeEd) preservedCommentDraft = activeEd.getValue();
@@ -4662,6 +4718,17 @@ _SPA_HTML = r"""<!DOCTYPE html>
       const activeErrBox = byTestId(`edit-comment-error-${state.editingCommentId}`);
       if (activeErrBox && !activeErrBox.classList.contains("hidden") && activeErrBox.textContent) {
         preservedCommentError = activeErrBox.textContent;
+      }
+      const cid = state.editingCommentId;
+      if (byTestId(`edit-comment-commit-sha-${cid}`)) {
+        preservedCommentTrace = {
+          commit_sha: (byTestId(`edit-comment-commit-sha-${cid}`) || {}).value ?? "",
+          git_branch: (byTestId(`edit-comment-git-branch-${cid}`) || {}).value ?? "",
+          release_tag: (byTestId(`edit-comment-release-tag-${cid}`) || {}).value ?? "",
+          release_status: (byTestId(`edit-comment-release-status-${cid}`) || {}).value ?? "",
+          commit_url: (byTestId(`edit-comment-commit-url-${cid}`) || {}).value ?? "",
+          release_url: (byTestId(`edit-comment-release-url-${cid}`) || {}).value ?? "",
+        };
       }
     }
     let preservedAppendDraft = null;
@@ -4768,21 +4835,26 @@ _SPA_HTML = r"""<!DOCTYPE html>
             <input type="file" multiple data-testid="edit-comment-attachments-input-${c.id}" aria-label="Attach files to edited comment C-${c.id}" />
           </div>
           <div style="margin-top:6px; display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
-            <input type="text" data-testid="edit-comment-commit-sha-${c.id}" value="${esc(c.commit_sha || "")}" placeholder="Commit SHA" aria-label="Edit comment commit SHA" style="width:170px;" />
-            <input type="text" data-testid="edit-comment-git-branch-${c.id}" value="${esc(c.git_branch || "")}" placeholder="Branch" aria-label="Edit comment branch" style="width:110px;" />
-            <input type="text" data-testid="edit-comment-release-tag-${c.id}" value="${esc(c.release_tag || "")}" placeholder="Release tag" aria-label="Edit comment release tag" style="width:120px;" />
+            <input type="text" data-testid="edit-comment-commit-sha-${c.id}" value="${esc((isEditing && preservedCommentTrace) ? preservedCommentTrace.commit_sha : (c.commit_sha || ""))}" placeholder="Commit SHA" aria-label="Edit comment commit SHA" style="width:170px;" />
+            <input type="text" data-testid="edit-comment-git-branch-${c.id}" value="${esc((isEditing && preservedCommentTrace) ? preservedCommentTrace.git_branch : (c.git_branch || ""))}" placeholder="Branch" aria-label="Edit comment branch" style="width:110px;" />
+            <input type="text" data-testid="edit-comment-release-tag-${c.id}" value="${esc((isEditing && preservedCommentTrace) ? preservedCommentTrace.release_tag : (c.release_tag || ""))}" placeholder="Release tag" aria-label="Edit comment release tag" style="width:120px;" />
             <select data-testid="edit-comment-release-status-${c.id}" aria-label="Edit comment release status" style="width:auto;">
-              <option value="" ${!c.release_status ? "selected" : ""}>Release status (none)</option>
-              <option value="local_only" ${c.release_status === "local_only" ? "selected" : ""}>local_only</option>
-              <option value="pushed" ${c.release_status === "pushed" ? "selected" : ""}>pushed</option>
-              <option value="tagged" ${c.release_status === "tagged" ? "selected" : ""}>tagged</option>
-              <option value="released" ${c.release_status === "released" ? "selected" : ""}>released</option>
+              ${(() => {
+                const effRs = (isEditing && preservedCommentTrace) ? preservedCommentTrace.release_status : (c.release_status || "");
+                return `
+                  <option value="" ${!effRs ? "selected" : ""}>Release status (none)</option>
+                  <option value="local_only" ${effRs === "local_only" ? "selected" : ""}>local_only</option>
+                  <option value="pushed" ${effRs === "pushed" ? "selected" : ""}>pushed</option>
+                  <option value="tagged" ${effRs === "tagged" ? "selected" : ""}>tagged</option>
+                  <option value="released" ${effRs === "released" ? "selected" : ""}>released</option>
+                `;
+              })()}
             </select>
             <button type="button" class="btn btn-sm" data-testid="btn-edit-comment-fill-git-${c.id}">Fill from Git</button>
           </div>
           <div style="margin-top:6px; display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
-            <input type="url" data-testid="edit-comment-commit-url-${c.id}" value="${esc(c.commit_url || "")}" placeholder="Commit URL (GitHub / GitLab / VCS)" aria-label="Edit comment commit URL" style="flex:1; min-width:200px;" />
-            <input type="url" data-testid="edit-comment-release-url-${c.id}" value="${esc(c.release_url || "")}" placeholder="Release URL (GitHub / GitLab / etc.)" aria-label="Edit comment release URL" style="flex:1; min-width:200px;" />
+            <input type="url" data-testid="edit-comment-commit-url-${c.id}" value="${esc((isEditing && preservedCommentTrace) ? preservedCommentTrace.commit_url : (c.commit_url || ""))}" placeholder="Commit URL (GitHub / GitLab / VCS)" aria-label="Edit comment commit URL" style="flex:1; min-width:200px;" />
+            <input type="url" data-testid="edit-comment-release-url-${c.id}" value="${esc((isEditing && preservedCommentTrace) ? preservedCommentTrace.release_url : (c.release_url || ""))}" placeholder="Release URL (GitHub / GitLab / etc.)" aria-label="Edit comment release URL" style="flex:1; min-width:200px;" />
           </div>
           <div style="margin-top:6px; display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
             <label style="display:inline-flex; align-items:center; gap:6px; font-weight:normal;">
@@ -5028,9 +5100,11 @@ _SPA_HTML = r"""<!DOCTYPE html>
             git_branch: editBranch.trim(),
             release_tag: editTag.trim(),
             release_status: editRelStatus.trim(),
-            commit_url: editCommitUrl.trim(),
-            release_url: editReleaseUrl.trim(),
           };
+          if (editCommitUrl.trim()) tracePatch.commit_url = editCommitUrl.trim();
+          else if (!editSha.trim()) tracePatch.commit_url = "";
+          if (editReleaseUrl.trim()) tracePatch.release_url = editReleaseUrl.trim();
+          else if (!editTag.trim()) tracePatch.release_url = "";
           if (wantSync) {
             const syncPayload = { comment_id: c.id, body: bodyVal, ...tracePatch };
             if (targetStatus) syncPayload.status = targetStatus;
@@ -5439,6 +5513,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
       byTestId("sort-by-select").value = v.sort_by || "number";
       byTestId("sort-order-select").value = v.sort_order || "asc";
       state.page = 1;
+      state.selectedNumbers.clear();
+      updateBulkBar();
       syncStateFromFilterInputs();
       if (v.view_mode === "board") {
         state.boardGroupBy = v.group_by || "none";
@@ -5494,7 +5570,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           refreshInboxBadge();
         } catch (err) {
           showGlobalError(err.message);
-          await loadBoard();
+          await loadBoard({ preserveError: true });
         }
       });
 
@@ -5561,7 +5637,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
             refreshInboxBadge();
           } catch (err) {
             showGlobalError(err.message);
-            await loadBoard();
+            await loadBoard({ preserveError: true });
           }
         });
         byTestId(`board-card-priority-select-${item.number}`, card).addEventListener("change", async (e) => {
@@ -5574,7 +5650,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
             await loadBoard();
           } catch (err) {
             showGlobalError(err.message);
-            await loadBoard();
+            await loadBoard({ preserveError: true });
           }
         });
         col.appendChild(card);
@@ -5584,8 +5660,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
     hostEl.appendChild(grid);
   }
 
-  async function loadBoard() {
-    clearGlobalError();
+  async function loadBoard(opts = {}) {
+    if (!opts.preserveError) clearGlobalError();
     const params = buildFilterQueryParams(false);
     if (state.boardGroupBy && state.boardGroupBy !== "none") {
       params.set("group_by", state.boardGroupBy);
@@ -5704,7 +5780,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         row.setAttribute("data-testid", `stats-milestone-row-${m.milestone}`);
         const mcp = m.critical_path || { length: 0, nodes: [] };
         const mcpText = mcp.length > 0
-          ? ` &bull; critical path (${mcp.length}): ${(mcp.nodes || []).map((n) => `#${n.number}`).join(" -> ")}`
+          ? ` \u2022 critical path (${mcp.length}): ${(mcp.nodes || []).map((n) => `#${n.number}`).join(" -> ")}`
           : "";
         row.innerHTML = `
           <span><strong>${esc(m.milestone)}</strong> (${m.completed_issues}/${m.total} done &bull; ${m.completion_pct}% &bull; ready: ${m.ready}${esc(mcpText)})</span>
@@ -5941,6 +6017,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
   }
 
   async function openCompactContextModal(issueNumber) {
+    state.compactModalSource = "issue";
     const modal = byTestId("compact-context-modal");
     const maxInp = byTestId("compact-context-max-tokens");
     const maxTokens = Math.max(100, Math.min(32000, Number(maxInp && maxInp.value) || 1500));
@@ -5950,6 +6027,25 @@ _SPA_HTML = r"""<!DOCTYPE html>
       byTestId("compact-context-stats").textContent = `Estimated tokens: ${data.estimated_tokens} / ${data.max_tokens} | Truncated: ${data.truncated ? "yes" : "no"}`;
       byTestId("compact-context-body").textContent = data.markdown || "";
       if (modal) modal.classList.remove("hidden");
+    } catch (err) {
+      showGlobalError(err.message);
+    }
+  }
+
+  async function openCompactSearchModal() {
+    state.compactModalSource = "search";
+    const modal = byTestId("compact-context-modal");
+    const maxInp = byTestId("compact-context-max-tokens");
+    const maxTokens = Math.max(100, Math.min(32000, Number(maxInp && maxInp.value) || 1500));
+    try {
+      const params = buildUnifiedSearchParams({ compact: true, maxTokens, recordHistory: false });
+      const data = await apiFetch(`/api/search?${params.toString()}`);
+      if (modal) {
+        byTestId("compact-context-title").textContent = `Compact Search Pack — ${data.query || "(all)"}`;
+        byTestId("compact-context-stats").textContent = `Estimated tokens: ${data.estimated_tokens} / ${data.max_tokens} | Results: ${data.total} | Truncated: ${data.truncated ? "yes" : "no"}`;
+        byTestId("compact-context-body").textContent = data.compact_text || "";
+        modal.classList.remove("hidden");
+      }
     } catch (err) {
       showGlobalError(err.message);
     }
@@ -6216,10 +6312,16 @@ _SPA_HTML = r"""<!DOCTYPE html>
         if (state.activeView === "list") {
           const recentSelf = (Date.now() - (state.lastSelfMutationAt || 0)) < 750;
           const inlineEditing = Boolean(recentSelf || state.inlineEditInFlight || qs('#issue-table-body input[data-testid^="inline-assignee-input-"]') || (document.activeElement && document.activeElement.classList && document.activeElement.classList.contains("inline-quick-select")));
-          if (!inlineEditing) loadIssues();
+          if (!inlineEditing) loadIssues({ preserveError: true });
         }
         else if (state.activeView === "inbox") loadInboxView();
-        else if (state.activeView === "board") loadBoard();
+        else if (state.activeView === "board") {
+          const boardBusy = Boolean(
+            state.draggedBoardIssue !== null
+            || (document.activeElement && document.activeElement.tagName === "SELECT" && document.activeElement.closest && document.activeElement.closest("#board-container"))
+          );
+          if (!boardBusy) loadBoard({ preserveError: true });
+        }
         else if (state.activeView === "comments") loadAllComments();
         else if (state.activeView === "resume") loadResumeView();
         else if (state.activeView === "stats") loadStats();
@@ -6234,7 +6336,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
     };
     [
       "issue_created", "issue_updated", "issue_closed", "issue_reopened",
-      "issue_claimed", "issue_cloned", "issue_archived", "issue_restored", "issue_deleted",
+      "issue_claimed", "issue_heartbeat", "issue_cloned", "issue_archived", "issue_restored", "issue_deleted",
       "comment_added", "comment_updated", "comment_deleted",
       "relationship_added", "relationship_removed",
       "checklist_added", "checklist_updated", "checklist_deleted",
@@ -6245,6 +6347,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
       "bulk_updated", "bulk_deleted", "imported",
       "review_requested", "review_approved", "review_changes_requested",
       "verification_recorded", "stale_claims_reaped",
+      "scopes_updated", "template_created", "template_deleted",
+      "remote_synced", "ledger_synced", "gc_completed",
     ].forEach((evtType) => es.addEventListener(evtType, scheduleRefresh));
   }
 
@@ -6576,21 +6680,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         showGlobalError(err.message);
       }
     });
-    byTestId("btn-search-compact-modal").addEventListener("click", async () => {
-      try {
-        const params = buildUnifiedSearchParams({ compact: true, maxTokens: 1500, recordHistory: false });
-        const data = await apiFetch(`/api/search?${params.toString()}`);
-        const modal = byTestId("compact-context-modal");
-        if (modal) {
-          byTestId("compact-context-title").textContent = `Compact Search Pack — ${data.query || "(all)"}`;
-          byTestId("compact-context-stats").textContent = `Estimated tokens: ${data.estimated_tokens} / ${data.max_tokens} | Results: ${data.total} | Truncated: ${data.truncated ? "yes" : "no"}`;
-          byTestId("compact-context-body").textContent = data.compact_text || "";
-          modal.classList.remove("hidden");
-        }
-      } catch (err) {
-        showGlobalError(err.message);
-      }
-    });
+    byTestId("btn-search-compact-modal").addEventListener("click", () => openCompactSearchModal());
     byTestId("btn-search-save-view").addEventListener("click", () => {
       byTestId("search-input").value = state.unifiedSearchQuery || "";
       state.search = state.unifiedSearchQuery || "";
@@ -6610,8 +6700,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
     });
     byTestId("btn-ops-doctor-fix").addEventListener("click", async () => {
       try {
-        renderOpsDoctor(await apiFetch("/api/doctor/fix", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) }));
+        const fixRes = await apiFetch("/api/doctor/fix", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) });
         await loadOpsView();
+        renderOpsDoctor(fixRes);
       } catch (err) { showGlobalError(err.message); }
     });
     byTestId("btn-ops-ledger-sync").addEventListener("click", async () => {
@@ -6810,7 +6901,11 @@ _SPA_HTML = r"""<!DOCTYPE html>
       if (state.currentIssue) openCompactContextModal(state.currentIssue.number);
     });
     byTestId("btn-compact-context-reload").addEventListener("click", () => {
-      if (state.currentIssue) openCompactContextModal(state.currentIssue.number);
+      if (state.compactModalSource === "search") {
+        openCompactSearchModal();
+      } else if (state.currentIssue) {
+        openCompactContextModal(state.currentIssue.number);
+      }
     });
     byTestId("btn-compact-context-copy").addEventListener("click", () => {
       copyCommentUidToClipboard(byTestId("compact-context-body").textContent || "", byTestId("btn-compact-context-copy"));
@@ -7299,6 +7394,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
     // Pagination
     byTestId("pagination-per-page").addEventListener("change", () => {
       state.page = 1;
+      state.selectedNumbers.clear();
+      updateBulkBar();
       syncStateFromFilterInputs();
       loadIssues();
     });
@@ -7311,10 +7408,14 @@ _SPA_HTML = r"""<!DOCTYPE html>
     byTestId("select-all-issues").addEventListener("change", (e) => {
       const checked = e.target.checked;
       state.currentItems.forEach((it) => {
+        if (it.issue_type === "repo") {
+          state.selectedNumbers.delete(it.number);
+          return;
+        }
         if (checked) state.selectedNumbers.add(it.number);
         else state.selectedNumbers.delete(it.number);
         const cb = byTestId(`issue-checkbox-${it.number}`);
-        if (cb) cb.checked = checked;
+        if (cb && !cb.disabled) cb.checked = checked;
       });
       updateBulkBar();
     });
@@ -7506,8 +7607,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
         await loadIssues();
         resetDetailTransientState(true);
         renderIssueDetail(created);
-        qs("#list-view").classList.add("hidden");
-        qs("#detail-view").classList.remove("hidden");
+        state.activeView = "detail";
+        showOnlySection("#detail-view");
+        setHashRoute(`#/issues/${created.number}`);
       } catch (err) {
         if (created !== null) {
           state.stagedCreateAttachments = [];
@@ -7515,8 +7617,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
           await loadIssues();
           resetDetailTransientState(true);
           renderIssueDetail(created);
-          qs("#list-view").classList.add("hidden");
-          qs("#detail-view").classList.remove("hidden");
+          state.activeView = "detail";
+          showOnlySection("#detail-view");
+          setHashRoute(`#/issues/${created.number}`);
           showModalError("attachment-upload-error", err.message);
         } else {
           errBox.textContent = err.message;
@@ -7531,7 +7634,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
       try {
         const updated = await apiFetch(`/api/issues/${state.currentIssue.number}/claim`, { method: "POST" });
         renderIssueDetail(updated);
-        syncOpenEditForm(updated);
+        syncOpenEditForm(updated, { forceTimestamp: true });
       } catch (err) {
         showGlobalError(err.message);
       }
@@ -7546,7 +7649,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           body: JSON.stringify({ status: byTestId("detail-status-select").value }),
         });
         renderIssueDetail(updated);
-        syncOpenEditForm(updated);
+        syncOpenEditForm(updated, { forceTimestamp: true });
       } catch (err) {
         byTestId("detail-status-select").value = prevStatus;
         showGlobalError(err.message);
@@ -7562,7 +7665,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           body: JSON.stringify({ issue_type: byTestId("detail-type-select").value }),
         });
         renderIssueDetail(updated);
-        syncOpenEditForm(updated);
+        syncOpenEditForm(updated, { forceTimestamp: true });
       } catch (err) {
         byTestId("detail-type-select").value = prevType;
         showGlobalError(err.message);
@@ -7584,7 +7687,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           }),
         });
         renderIssueDetail(updated);
-        syncOpenEditForm(updated);
+        syncOpenEditForm(updated, { forceTimestamp: true });
       } catch (err) {
         showGlobalError(err.message);
       }
@@ -7594,7 +7697,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
       try {
         const updated = await apiFetch(`/api/issues/${state.currentIssue.number}/reopen`, { method: "POST" });
         renderIssueDetail(updated);
-        syncOpenEditForm(updated);
+        syncOpenEditForm(updated, { forceTimestamp: true });
       } catch (err) {
         showGlobalError(err.message);
       }
@@ -7605,6 +7708,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
         const cloned = await apiFetch(`/api/issues/${state.currentIssue.number}/clone`, { method: "POST" });
         resetDetailTransientState(true);
         renderIssueDetail(cloned);
+        state.activeView = "detail";
+        showOnlySection("#detail-view");
+        setHashRoute(`#/issues/${cloned.number}`);
       } catch (err) {
         showGlobalError(err.message);
       }
@@ -7617,7 +7723,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           state.selectedNumbers.delete(updated.number);
         }
         renderIssueDetail(updated);
-        syncOpenEditForm(updated);
+        syncOpenEditForm(updated, { forceTimestamp: true });
       } catch (err) {
         showGlobalError(err.message);
       }
@@ -7630,7 +7736,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           state.selectedNumbers.delete(updated.number);
         }
         renderIssueDetail(updated);
-        syncOpenEditForm(updated);
+        syncOpenEditForm(updated, { forceTimestamp: true });
       } catch (err) {
         showGlobalError(err.message);
       }
@@ -7658,7 +7764,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         });
         byTestId("detail-add-label-input").value = "";
         renderIssueDetail(updated);
-        syncOpenEditForm(updated);
+        syncOpenEditForm(updated, { forceTimestamp: true });
       } catch (err) {
         showGlobalError(err.message);
       }
@@ -7772,7 +7878,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
           try {
             const refreshed = await apiFetch(`/api/issues/${state.currentIssue.number}`);
             renderIssueDetail(refreshed);
-            syncOpenEditForm(refreshed);
+            syncOpenEditForm(refreshed, { forceTimestamp: true });
           } catch (_) {}
         }
         errBox.textContent = err.message;
@@ -7787,6 +7893,12 @@ _SPA_HTML = r"""<!DOCTYPE html>
         const refreshed = await apiFetch(`/api/issues/${state.currentIssue.number}`);
         renderIssueDetail(refreshed);
         state.editExpectedUpdatedAt = refreshed.updated_at || null;
+        state.editMarkedRemoveAttachmentIds.clear();
+        const editAttInp = byTestId("edit-attachments-input");
+        if (editAttInp) editAttInp.value = "";
+        const editErrEl = byTestId("edit-validation-error");
+        if (editErrEl) { editErrEl.textContent = ""; editErrEl.classList.add("hidden"); }
+        if (editors["edit-desc"]) editors["edit-desc"].discardUploads();
         byTestId("edit-summary-input").value = refreshed.summary || "";
         byTestId("edit-status-select").value = refreshed.status;
         byTestId("edit-priority-select").value = refreshed.priority;
@@ -8157,10 +8269,12 @@ _SPA_HTML = r"""<!DOCTYPE html>
       const subject = byTestId("commit-subject-input").value.trim();
       const linkKind = byTestId("commit-kind-select").value;
       try {
+        const commitPayload = { sha, link_kind: linkKind };
+        if (subject) commitPayload.subject = subject;
         await apiFetch(`/api/issues/${state.currentIssue.number}/commits`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ sha, subject, link_kind: linkKind }),
+          body: JSON.stringify(commitPayload),
         });
         byTestId("commit-sha-input").value = "";
         byTestId("commit-subject-input").value = "";

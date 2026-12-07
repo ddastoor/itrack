@@ -1378,6 +1378,7 @@ class IssueStore:
                 (r.source_number = ? AND r.relation_type = 'blocked_by')
                 OR (r.target_number = ? AND r.relation_type = 'blocks')
             )
+            AND b.archived = 0
             AND b.status NOT IN ('resolved', 'closed', 'canceled')
             LIMIT 1;
             """,
@@ -1648,18 +1649,30 @@ class IssueStore:
     def _cleanup_candidate_assets(self, cur: sqlite3.Cursor, candidate_ids: set[str]) -> list[Path]:
         if not candidate_ids:
             return []
+        # Match only local root-relative `/api/assets/<id>` refs (never `https://evil.com/api/assets/<id>`).
+        asset_ref_re = re.compile(r'(?:^|["\'\s(=])/api/assets/([A-Za-z0-9._-]+)')
         still_referenced: set[str] = set()
-        for row in cur.execute("SELECT description_images_json FROM issues;").fetchall():
+        for row in cur.execute("SELECT description, description_images_json FROM issues;").fetchall():
             for img in json.loads(row["description_images_json"] or "[]"):
                 if img.get("asset_id"):
                     still_referenced.add(str(img["asset_id"]))
-        for row in cur.execute("SELECT images_json FROM comments;").fetchall():
+            for m in asset_ref_re.findall(str(row["description"] or "")):
+                still_referenced.add(m)
+        for row in cur.execute("SELECT body, images_json FROM comments;").fetchall():
             for img in json.loads(row["images_json"] or "[]"):
                 if img.get("asset_id"):
                     still_referenced.add(str(img["asset_id"]))
+            for m in asset_ref_re.findall(str(row["body"] or "")):
+                still_referenced.add(m)
         for row in cur.execute("SELECT asset_id FROM issue_attachments;").fetchall():
             if row["asset_id"]:
                 still_referenced.add(str(row["asset_id"]))
+        try:
+            for row in cur.execute("SELECT body_template FROM issue_templates;").fetchall():
+                for m in asset_ref_re.findall(str(row["body_template"] or "")):
+                    still_referenced.add(m)
+        except sqlite3.Error:
+            pass
         to_delete = candidate_ids - still_referenced
         paths_to_unlink: list[Path] = []
         for aid in to_delete:
@@ -2090,20 +2103,38 @@ class IssueStore:
             "alt": alt or "",
         }
 
-    def delete_orphan_assets(self, asset_ids: Sequence[str]) -> None:
+    def delete_orphan_assets(self, asset_ids: Sequence[str]) -> list[str]:
         ids = {str(aid).strip() for aid in asset_ids if aid}
         if not ids:
-            return
+            return []
         paths_to_unlink: list[Path] = []
+        deleted_ids: list[str] = []
         with self._lock:
             cur = self._begin_immediate()
             try:
+                ph = ", ".join("?" for _ in ids)
+                existing_before = {
+                    str(r["asset_id"])
+                    for r in cur.execute(
+                        f"SELECT asset_id FROM assets WHERE asset_id IN ({ph});",
+                        list(ids),
+                    ).fetchall()
+                }
                 paths_to_unlink = self._cleanup_candidate_assets(cur, ids)
+                existing_after = {
+                    str(r["asset_id"])
+                    for r in cur.execute(
+                        f"SELECT asset_id FROM assets WHERE asset_id IN ({ph});",
+                        list(ids),
+                    ).fetchall()
+                }
+                deleted_ids = sorted(existing_before - existing_after)
                 cur.execute("COMMIT;")
             except Exception:
                 cur.execute("ROLLBACK;")
                 raise
         self._unlink_paths(paths_to_unlink)
+        return deleted_ids
 
     def add_attachment(
         self,
@@ -2960,7 +2991,7 @@ class IssueStore:
                 "JOIN issues b ON b.number = (CASE WHEN r.relation_type = 'blocked_by' THEN r.target_number ELSE r.source_number END) "
                 "WHERE ((r.source_number = i.number AND r.relation_type = 'blocked_by') "
                 "OR (r.target_number = i.number AND r.relation_type = 'blocks')) "
-                "AND b.status NOT IN ('resolved', 'closed', 'canceled'))"
+                "AND b.archived = 0 AND b.status NOT IN ('resolved', 'closed', 'canceled'))"
             )
 
         if clean_parent is not None:
@@ -3051,6 +3082,8 @@ class IssueStore:
                     w_clean_num = w[1:] if w.startswith("#") else w
                     is_pure_word = bool(re.fullmatch(r"[^\W_]+", w))
                     att_clause = (
+                        "EXISTS (SELECT 1 FROM issue_labels il2 WHERE il2.issue_number = i.number "
+                        "AND il2.label_name LIKE ? ESCAPE '\\') OR "
                         "EXISTS (SELECT 1 FROM issue_attachments ia WHERE ia.issue_number = i.number "
                         "AND (ia.filename LIKE ? ESCAPE '\\' OR ia.description LIKE ? ESCAPE '\\')) OR "
                         "EXISTS (SELECT 1 FROM assets a WHERE (instr(i.description_images_json, a.asset_id) > 0 "
@@ -3063,14 +3096,14 @@ class IssueStore:
                             f"EXISTS (SELECT 1 FROM comments c WHERE c.issue_number = i.number AND c.body_text LIKE ? ESCAPE '\\') OR "
                             f"{att_clause})"
                         )
-                        clause_params: list[Any] = [int(w_clean_num), like_pat, like_pat, like_pat, like_pat, like_pat, like_pat]
+                        clause_params: list[Any] = [int(w_clean_num), like_pat, like_pat, like_pat, like_pat, like_pat, like_pat, like_pat]
                     else:
                         clause = (
                             f"(i.summary LIKE ? ESCAPE '\\' OR i.description_text LIKE ? ESCAPE '\\' OR "
                             f"EXISTS (SELECT 1 FROM comments c WHERE c.issue_number = i.number AND c.body_text LIKE ? ESCAPE '\\') OR "
                             f"{att_clause})"
                         )
-                        clause_params = [like_pat, like_pat, like_pat, like_pat, like_pat, like_pat]
+                        clause_params = [like_pat, like_pat, like_pat, like_pat, like_pat, like_pat, like_pat]
                     word_ands.append(clause)
                     params.extend(clause_params)
                     if not is_pure_word:
@@ -3189,14 +3222,42 @@ class IssueStore:
             cur = self._begin_immediate()
             try:
                 existing = self._ensure_issue_exists(cur, num)
-                if expected_updated_at is not None and str(expected_updated_at).strip():
-                    exp_clean = str(expected_updated_at).strip().strip('"').removeprefix("W/").strip('"')
-                    actual_upd = str(existing["updated_at"])
-                    if exp_clean != actual_upd:
-                        raise ConflictError(
-                            f"Issue #{num} was modified concurrently (expected updated_at='{exp_clean}', actual='{actual_upd}'). Reload latest state and retry.",
-                            code="stale_version",
-                        )
+                if expected_updated_at is not None:
+                    raw_exp = str(expected_updated_at).strip()
+                    if not raw_exp:
+                        raise ValidationError("expected_updated_at cannot be empty or whitespace-only.")
+                    if raw_exp != "*":
+                        actual_upd = str(existing["updated_at"])
+                        try:
+                            actual_norm = normalize_timestamp_utc(actual_upd, "updated_at")
+                        except ValidationError:
+                            actual_norm = actual_upd
+                        matched_any = False
+                        first_clean = raw_exp
+                        for tok in raw_exp.split(","):
+                            t = tok.strip()
+                            if not t:
+                                continue
+                            if t == "*":
+                                matched_any = True
+                                break
+                            if len(t) >= 2 and t[:2].lower() == "w/":
+                                t = t[2:].strip()
+                            t = t.strip('"')
+                            if first_clean == raw_exp:
+                                first_clean = t
+                            try:
+                                t_norm = normalize_timestamp_utc(t, "expected_updated_at")
+                            except ValidationError:
+                                t_norm = t
+                            if t == actual_upd or t_norm == actual_norm:
+                                matched_any = True
+                                break
+                        if not matched_any:
+                            raise ConflictError(
+                                f"Issue #{num} was modified concurrently (expected updated_at='{first_clean}', actual='{actual_upd}'). Reload latest state and retry.",
+                                code="stale_version",
+                            )
                 now = utc_now_iso()
                 changes: list[dict[str, Any]] = []
                 updates: dict[str, Any] = {}
@@ -3271,6 +3332,11 @@ class IssueStore:
 
                 if issue_type is not None:
                     new_type = validate_enum(issue_type, VALID_ISSUE_TYPES, "issue_type")
+                    if existing["issue_type"] == SINGLETON_REPO_TYPE and new_type != SINGLETON_REPO_TYPE:
+                        raise ConflictError(
+                            f"Issue #{num} is the protected ever-open singleton 'repo' ticket and cannot change type to '{new_type}'.",
+                            code="repo_issue_protected",
+                        )
                     if new_type == SINGLETON_REPO_TYPE and existing["issue_type"] != SINGLETON_REPO_TYPE:
                         self._assert_singleton_repo_available_cur(cur, exclude_number=num)
                         eff_st = updates.get("status", existing["status"])
@@ -3440,7 +3506,9 @@ class IssueStore:
                 )
                 now = utc_now_iso()
                 prev_status = existing["status"]
+                did_close = False
                 if prev_status != "closed" or existing["closed_at"] is None:
+                    did_close = True
                     closed_at = existing["closed_at"] or now
                     cur.execute(
                         "UPDATE issues SET status = 'closed', closed_at = ?, updated_at = ? WHERE number = ?;",
@@ -3455,6 +3523,7 @@ class IssueStore:
                         [{"field": "status", "old": prev_status, "new": "closed"}],
                         created_at=now,
                     )
+                    self._sync_fts(cur, num)
                     self._record_workspace_event(
                         cur,
                         "issue_closed",
@@ -3467,10 +3536,18 @@ class IssueStore:
                 row = self._ensure_issue_exists(cur, num)
                 result = self._build_issue_detail(cur, row)
                 cur.execute("COMMIT;")
-                return result
             except Exception:
                 cur.execute("ROLLBACK;")
                 raise
+        if did_close:
+            self._dispatch_local_hooks_safe(
+                "issue_closed",
+                issue_number=num,
+                actor=actor_clean,
+                summary=f"Issue #{num} closed: {result['summary']}",
+                payload={"status": "closed", "old_status": prev_status},
+            )
+        return result
 
     def reopen_issue(self, number: int | str, *, actor: str | None = None) -> dict[str, Any]:
         num = parse_issue_number(number)
@@ -3495,6 +3572,7 @@ class IssueStore:
                         [{"field": "status", "old": prev_status, "new": "open"}],
                         created_at=now,
                     )
+                    self._sync_fts(cur, num)
                     self._record_workspace_event(
                         cur,
                         "issue_reopened",
@@ -3525,6 +3603,7 @@ class IssueStore:
             cur = self._begin_immediate()
             try:
                 src = self._ensure_issue_exists(cur, num)
+                self._assert_not_protected_repo_cur(src, "cloned")
                 new_summary = (
                     validate_summary(summary)
                     if summary is not None
@@ -4159,6 +4238,17 @@ class IssueStore:
                             raise ConflictError("Cannot bulk-assign multiple issues to singleton 'repo' type.", code="duplicate_repo_issue")
                         if existing["issue_type"] != SINGLETON_REPO_TYPE:
                             self._assert_singleton_repo_available_cur(cur, exclude_number=num)
+                            eff_st = clean_status if clean_status is not None else existing["status"]
+                            if eff_st not in ("open", "in_progress"):
+                                raise ValidationError(
+                                    f"Cannot convert #{num} to singleton 'repo' while status is '{eff_st}' (must be open/in_progress).",
+                                    code="repo_issue_protected",
+                                )
+                            if bool(existing["archived"]):
+                                raise ValidationError(
+                                    f"Cannot convert archived issue #{num} to singleton 'repo'.",
+                                    code="repo_issue_protected",
+                                )
                     changes: list[dict[str, Any]] = []
                     updates: dict[str, Any] = {}
 
@@ -4223,6 +4313,7 @@ class IssueStore:
                             changes,
                             created_at=now,
                         )
+                        self._sync_fts(cur, num)
                 self._record_workspace_event(
                     cur,
                     "bulk_updated",
@@ -5208,7 +5299,7 @@ class IssueStore:
                 "JOIN issues b ON b.number = (CASE WHEN r.relation_type = 'blocked_by' THEN r.target_number ELSE r.source_number END) "
                 "WHERE ((r.source_number = i.number AND r.relation_type = 'blocked_by') "
                 "OR (r.target_number = i.number AND r.relation_type = 'blocks')) "
-                "AND b.status NOT IN ('resolved', 'closed', 'canceled'))"
+                "AND b.archived = 0 AND b.status NOT IN ('resolved', 'closed', 'canceled'))"
             ),
         ]
         params: list[Any] = []
@@ -5436,6 +5527,7 @@ class IssueStore:
             changes,
             created_at=now,
         )
+        self._sync_fts(cur, num)
         self._record_workspace_event(
             cur,
             "issue_claimed",
@@ -5809,6 +5901,13 @@ class IssueStore:
         milestone: str | None = None,
         search: str | None = None,
         ready_only: bool = False,
+        parent_number: int | str | None = None,
+        created_from: str | None = None,
+        created_to: str | None = None,
+        updated_from: str | None = None,
+        updated_to: str | None = None,
+        sort_by: str = "number",
+        sort_order: str = "asc",
         include_archived: bool = False,
         archived_only: bool = False,
     ) -> dict[str, Any]:
@@ -5831,11 +5930,16 @@ class IssueStore:
                 reporter=reporter,
                 milestone=milestone,
                 search=search,
-                sort_by="number",
-                sort_order="asc",
+                sort_by=sort_by,
+                sort_order=sort_order,
                 include_archived=include_archived,
                 archived_only=archived_only,
                 ready_only=ready_only,
+                parent_number=parent_number,
+                created_from=created_from,
+                created_to=created_to,
+                updated_from=updated_from,
+                updated_to=updated_to,
             )
             all_items.extend(res["items"])
             if not res["has_next"]:
@@ -6666,6 +6770,7 @@ class IssueStore:
         clean_priority = validate_enum(DEFAULT_PRIORITY if raw_priority is None else raw_priority, VALID_PRIORITIES, "priority")
         clean_type = validate_enum(DEFAULT_ISSUE_TYPE if raw_type is None else raw_type, VALID_ISSUE_TYPES, "issue_type")
         clean_labels = normalize_label_list(item.get("labels"))
+        clean_scopes = normalize_file_scopes(item.get("file_scopes"))
         clean_assignee = validate_optional_text(item.get("assignee"))
         clean_reporter = validate_optional_text(item.get("reporter")) or validate_optional_text(actor)
         clean_milestone = validate_optional_text(item.get("milestone"))
@@ -6677,12 +6782,81 @@ class IssueStore:
             if raw_claimed_at is not None and str(raw_claimed_at).strip()
             else None
         )
+        raw_claim_exp = item.get("claim_expires_at")
+        clean_claim_exp = (
+            normalize_timestamp_utc(raw_claim_exp, "claim_expires_at")
+            if raw_claim_exp is not None and str(raw_claim_exp).strip()
+            else None
+        )
+        raw_claim_hb = item.get("claim_heartbeat_at")
+        clean_claim_hb = (
+            normalize_timestamp_utc(raw_claim_hb, "claim_heartbeat_at")
+            if raw_claim_hb is not None and str(raw_claim_hb).strip()
+            else None
+        )
+        raw_rev_state = item.get("review_state")
+        clean_rev_state = (
+            validate_enum(raw_rev_state, VALID_REVIEW_STATES, "review_state")
+            if raw_rev_state is not None and str(raw_rev_state).strip()
+            else None
+        )
+        clean_rev_req_by = validate_optional_text(item.get("review_requested_by"))
+        raw_rev_req_at = item.get("review_requested_at")
+        clean_rev_req_at = (
+            normalize_timestamp_utc(raw_rev_req_at, "review_requested_at")
+            if raw_rev_req_at is not None and str(raw_rev_req_at).strip()
+            else None
+        )
+        clean_reviewed_by = validate_optional_text(item.get("reviewed_by"))
+        raw_reviewed_at = item.get("reviewed_at")
+        clean_reviewed_at = (
+            normalize_timestamp_utc(raw_reviewed_at, "reviewed_at")
+            if raw_reviewed_at is not None and str(raw_reviewed_at).strip()
+            else None
+        )
+        clean_review_note = validate_optional_text(item.get("review_note"))
+        raw_rl = item.get("remote_link")
+        if raw_rl is not None and not isinstance(raw_rl, dict):
+            raise ValidationError("Imported issue 'remote_link' must be an object or null.")
+        raw_rl_prov = raw_rl.get("provider") if raw_rl else None
+        clean_rl_provider = (
+            validate_enum(str(raw_rl_prov), VALID_REMOTE_PROVIDERS, "remote_provider")
+            if raw_rl_prov is not None and str(raw_rl_prov).strip()
+            else None
+        )
+        clean_rl_repo = validate_optional_text(raw_rl.get("repo")) if raw_rl else None
+        raw_rl_num = (
+            raw_rl.get("number")
+            if (raw_rl and raw_rl.get("number") is not None)
+            else (raw_rl.get("remote_issue_number") if raw_rl else None)
+        )
+        clean_rl_num = parse_positive_int(raw_rl_num, "remote_issue_number") if raw_rl_num is not None else None
+        clean_rl_url = validate_optional_text(raw_rl.get("url")) if raw_rl else None
+        raw_rl_synced = raw_rl.get("synced_at") if raw_rl else None
+        clean_rl_synced = (
+            normalize_timestamp_utc(raw_rl_synced, "remote_synced_at")
+            if raw_rl_synced is not None and str(raw_rl_synced).strip()
+            else None
+        )
         actor_clean = _clean_actor(actor, default=clean_reporter or "anonymous")
 
         raw_archived = item.get("archived", False)
         if raw_archived is not None and not isinstance(raw_archived, bool):
             raise ValidationError("Imported issue 'archived' must be a boolean.")
         archived_flag = 1 if raw_archived else 0
+
+        if clean_type == SINGLETON_REPO_TYPE:
+            self._assert_singleton_repo_available_cur(cur)
+            if clean_status not in ("open", "in_progress"):
+                raise ValidationError(
+                    f"Imported singleton 'repo' issue cannot have status '{clean_status}' (must be open or in_progress).",
+                    code="repo_issue_protected",
+                )
+            if archived_flag:
+                raise ValidationError(
+                    "Imported singleton 'repo' issue cannot be archived.",
+                    code="repo_issue_protected",
+                )
 
         now = utc_now_iso()
         created_at = normalize_timestamp_utc(item.get("created_at"), "created_at", default=now)
@@ -6787,8 +6961,11 @@ class IssueStore:
                 number, summary, description, description_text, description_images_json,
                 status, priority, issue_type, assignee, reporter, milestone, due_date,
                 archived, cloned_from, parent_number, claimed_by, claimed_at,
+                claim_expires_at, claim_heartbeat_at, file_scopes_json,
+                review_state, review_requested_by, review_requested_at, reviewed_by, reviewed_at, review_note,
+                remote_provider, remote_repo, remote_issue_number, remote_url, remote_synced_at,
                 created_at, updated_at, closed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """,
             (
                 next_num,
@@ -6808,6 +6985,20 @@ class IssueStore:
                 parent_number_mapped,
                 clean_claimed_by,
                 clean_claimed_at,
+                clean_claim_exp,
+                clean_claim_hb,
+                json.dumps(clean_scopes),
+                clean_rev_state,
+                clean_rev_req_by,
+                clean_rev_req_at,
+                clean_reviewed_by,
+                clean_reviewed_at,
+                clean_review_note,
+                clean_rl_provider,
+                clean_rl_repo,
+                clean_rl_num,
+                clean_rl_url,
+                clean_rl_synced,
                 created_at,
                 updated_at,
                 closed_at,
@@ -6815,6 +7006,57 @@ class IssueStore:
         )
         if clean_labels:
             self._set_issue_labels(cur, next_num, clean_labels, created_at)
+
+        raw_reviews = item.get("reviews")
+        if raw_reviews is not None and not isinstance(raw_reviews, list):
+            raise ValidationError("Imported issue 'reviews' must be a list.")
+        for rev_obj in raw_reviews or []:
+            if not isinstance(rev_obj, dict):
+                raise ValidationError("Each imported review must be an object.")
+            r_action = validate_optional_text(rev_obj.get("action")) or "requested"
+            r_actor = validate_optional_text(rev_obj.get("actor")) or actor_clean
+            r_note = str(rev_obj.get("note") or "")
+            r_created = normalize_timestamp_utc(rev_obj.get("created_at"), "review.created_at", default=created_at)
+            cur.execute(
+                """
+                INSERT INTO issue_reviews (issue_number, action, actor, note, created_at)
+                VALUES (?, ?, ?, ?, ?);
+                """,
+                (next_num, r_action, r_actor, r_note, r_created),
+            )
+
+        raw_verifs = item.get("verifications")
+        if raw_verifs is not None and not isinstance(raw_verifs, list):
+            raise ValidationError("Imported issue 'verifications' must be a list.")
+        for ver_obj in raw_verifs or []:
+            if not isinstance(ver_obj, dict):
+                raise ValidationError("Each imported verification must be an object.")
+            v_cmd = validate_optional_text(ver_obj.get("command"))
+            if not v_cmd:
+                raise ValidationError("Imported verification 'command' cannot be empty.")
+            v_exit = int(ver_obj.get("exit_code", 0))
+            v_status = validate_enum(
+                ver_obj.get("status") or ("passed" if v_exit == 0 else "failed"),
+                VALID_VERIFICATION_STATUSES,
+                "verification.status",
+            )
+            v_passed = ver_obj.get("passed_count")
+            v_failed = ver_obj.get("failed_count")
+            v_skipped = ver_obj.get("skipped_count")
+            v_dur = ver_obj.get("duration_ms")
+            v_sha = validate_git_sha(ver_obj["commit_sha"]) if ver_obj.get("commit_sha") else None
+            v_excerpt = str(ver_obj.get("excerpt") or "")
+            v_actor = validate_optional_text(ver_obj.get("actor")) or actor_clean
+            v_created = normalize_timestamp_utc(ver_obj.get("created_at"), "verification.created_at", default=created_at)
+            cur.execute(
+                """
+                INSERT INTO issue_verifications (
+                    issue_number, command, status, exit_code, passed_count, failed_count, skipped_count,
+                    duration_ms, commit_sha, excerpt, actor, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (next_num, v_cmd, v_status, v_exit, v_passed, v_failed, v_skipped, v_dur, v_sha, v_excerpt, v_actor, v_created),
+            )
 
         for cl in validated_checklist:
             cur.execute(
@@ -6875,14 +7117,15 @@ class IssueStore:
                 commit_url=c_obj.get("commit_url"),
                 release_url=c_obj.get("release_url"),
             )
+            c_tags = normalize_comment_tags(c_obj.get("tags"))
             cur.execute(
                 """
                 INSERT INTO comments (
-                    issue_number, author, body, body_text, images_json, is_edited,
+                    issue_number, author, body, body_text, images_json, tags_json, is_edited,
                     commit_sha, git_branch, release_tag, release_status, commit_url, release_url,
                     created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     next_num,
@@ -6890,6 +7133,7 @@ class IssueStore:
                     c_html,
                     c_text,
                     json.dumps(c_imgs),
+                    json.dumps(c_tags),
                     c_edited,
                     c_trace["commit_sha"],
                     c_trace["git_branch"],
@@ -7290,6 +7534,7 @@ class IssueStore:
                 for new_num, old_parent in pending_parent_number:
                     mapped_parent = old_to_new_number.get(old_parent)
                     if mapped_parent is not None and mapped_parent != new_num:
+                        self._validate_parent_assignment_cur(cur, new_num, mapped_parent)
                         cur.execute(
                             "UPDATE issues SET parent_number = ? WHERE number = ?;",
                             (mapped_parent, new_num),
@@ -7298,6 +7543,10 @@ class IssueStore:
                 for src_new, rt, old_tgt, rel_created_at in pending_relationships:
                     tgt_new = old_to_new_number.get(old_tgt)
                     if tgt_new and tgt_new != src_new:
+                        if rt == "blocks":
+                            self._check_blocking_cycle_cur(cur, src_new, tgt_new)
+                        elif rt == "blocked_by":
+                            self._check_blocking_cycle_cur(cur, tgt_new, src_new)
                         self._restore_imported_relationship_cur(
                             cur,
                             src_new,
@@ -7315,6 +7564,10 @@ class IssueStore:
                     sv_name = validate_view_name(sv.get("name"))
                     sv_desc = validate_optional_text(sv.get("description")) or ""
                     sv_filters = self._normalize_view_filters(sv.get("filters"))
+                    if sv_filters.get("parent_number") is not None:
+                        old_p = int(sv_filters["parent_number"])
+                        if old_p in old_to_new_number:
+                            sv_filters["parent_number"] = old_to_new_number[old_p]
                     sv_sort_by = validate_sort_by(sv.get("sort_by"))
                     sv_sort_order = validate_sort_order(sv.get("sort_order"))
                     sv_mode = validate_enum(sv.get("view_mode") or "table", VALID_VIEW_MODES, "view_mode")
@@ -7404,16 +7657,23 @@ class IssueStore:
             "<p>Permanent ever-open repository status log. Agents record major releases (version, tag, release URL, "
             "commit SHA), Bootstrap migration summaries, cross-cutting architectural decisions, and repo-wide caveats here.</p>"
         )
-        created = self.create_issue(
-            eff_summary,
-            eff_desc,
-            status="open",
-            priority="medium",
-            issue_type=SINGLETON_REPO_TYPE,
-            labels=["repo"],
-            actor=actor,
-        )
-        return {"created": True, "issue": created}
+        try:
+            created = self.create_issue(
+                eff_summary,
+                eff_desc,
+                status="open",
+                priority="medium",
+                issue_type=SINGLETON_REPO_TYPE,
+                labels=["repo"],
+                actor=actor,
+            )
+            return {"created": True, "issue": created}
+        except ConflictError as exc:
+            if exc.code == "duplicate_repo_issue":
+                existing_race = self.get_repo_issue()
+                if existing_race is not None:
+                    return {"created": False, "issue": existing_race}
+            raise
 
     # ------------------------------------------------------------------
     # Timed Claim Leases, Heartbeats & Stale-Claim Recovery (#4)
@@ -7439,6 +7699,7 @@ class IssueStore:
             cur = self._begin_immediate()
             try:
                 existing = self._ensure_issue_exists(cur, num)
+                self._assert_not_protected_repo_cur(existing, "leased/heartbeated")
                 if existing["status"] != "in_progress":
                     raise ConflictError(
                         f"Issue #{num} is '{existing['status']}' (expected 'in_progress' to heartbeat).",
@@ -7512,11 +7773,11 @@ class IssueStore:
                 rows = cur.execute(
                     """
                     SELECT * FROM issues
-                    WHERE archived = 0 AND status = 'in_progress'
+                    WHERE archived = 0 AND issue_type != ? AND status = 'in_progress'
                       AND claim_expires_at IS NOT NULL AND claim_expires_at <= ?
                     ORDER BY claim_expires_at ASC, number ASC;
                     """,
-                    (now,),
+                    (SINGLETON_REPO_TYPE, now),
                 ).fetchall()
                 reaped: list[dict[str, Any]] = []
                 for r in rows:
@@ -7553,6 +7814,7 @@ class IssueStore:
                             ],
                             created_at=now,
                         )
+                        self._sync_fts(cur, num)
                 if not dry_run and reaped:
                     self._record_workspace_event(
                         cur,

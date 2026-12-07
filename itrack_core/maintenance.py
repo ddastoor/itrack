@@ -17,32 +17,62 @@ from itrack_core.storage import (
     ensure_data_dir_gitignore,
 )
 
-_INTERNAL_ASSET_REF_RE = re.compile(r"/api/assets/([A-Za-z0-9._-]+)")
+_INTERNAL_ASSET_REF_RE = re.compile(r'(?:^|["\'\s(=])/api/assets/([A-Za-z0-9._-]+)')
+_SAFE_ASSET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,180}$")
+
+
+def _safe_asset_path(assets_dir: Path, name: str) -> Path | None:
+    if not name or not _SAFE_ASSET_NAME_RE.match(name) or ".." in name or "/" in name or "\\" in name:
+        return None
+    base = assets_dir.resolve()
+    cand = (base / name).resolve()
+    if not cand.is_relative_to(base):
+        return None
+    return cand
+
+
+def _collect_asset_references_cur(cur: Any) -> tuple[dict[str, set[int]], set[str]]:
+    """Collect asset references using an existing cursor (safe inside active lock/tx)."""
+    by_asset: dict[str, set[int]] = {}
+    all_refs: set[str] = set()
+    for r in cur.execute("SELECT number, description, description_images_json FROM issues;").fetchall():
+        num = int(r["number"])
+        for img in json.loads(r["description_images_json"] or "[]"):
+            if img.get("asset_id"):
+                aid = str(img["asset_id"])
+                by_asset.setdefault(aid, set()).add(num)
+                all_refs.add(aid)
+        for m in _INTERNAL_ASSET_REF_RE.findall(str(r["description"] or "")):
+            by_asset.setdefault(m, set()).add(num)
+            all_refs.add(m)
+    for r in cur.execute("SELECT issue_number, body, images_json FROM comments;").fetchall():
+        num = int(r["issue_number"])
+        for img in json.loads(r["images_json"] or "[]"):
+            if img.get("asset_id"):
+                aid = str(img["asset_id"])
+                by_asset.setdefault(aid, set()).add(num)
+                all_refs.add(aid)
+        for m in _INTERNAL_ASSET_REF_RE.findall(str(r["body"] or "")):
+            by_asset.setdefault(m, set()).add(num)
+            all_refs.add(m)
+    for r in cur.execute("SELECT issue_number, asset_id FROM issue_attachments;").fetchall():
+        if r["asset_id"]:
+            aid = str(r["asset_id"])
+            by_asset.setdefault(aid, set()).add(int(r["issue_number"]))
+            all_refs.add(aid)
+    try:
+        for r in cur.execute("SELECT body_template FROM issue_templates;").fetchall():
+            for m in _INTERNAL_ASSET_REF_RE.findall(str(r["body_template"] or "")):
+                all_refs.add(m)
+    except Exception:
+        pass
+    return by_asset, all_refs
 
 
 def _collect_asset_references(store: IssueStore) -> tuple[dict[str, set[int]], set[str]]:
     """Return `(asset_id -> set(issue_numbers), all_referenced_asset_ids)`."""
-    by_asset: dict[str, set[int]] = {}
     with store._lock:
-        cur = store._conn.cursor()
-        for r in cur.execute("SELECT number, description, description_images_json FROM issues;").fetchall():
-            num = int(r["number"])
-            for img in json.loads(r["description_images_json"] or "[]"):
-                if img.get("asset_id"):
-                    by_asset.setdefault(str(img["asset_id"]), set()).add(num)
-            for m in _INTERNAL_ASSET_REF_RE.findall(str(r["description"] or "")):
-                by_asset.setdefault(m, set()).add(num)
-        for r in cur.execute("SELECT issue_number, body, images_json FROM comments;").fetchall():
-            num = int(r["issue_number"])
-            for img in json.loads(r["images_json"] or "[]"):
-                if img.get("asset_id"):
-                    by_asset.setdefault(str(img["asset_id"]), set()).add(num)
-            for m in _INTERNAL_ASSET_REF_RE.findall(str(r["body"] or "")):
-                by_asset.setdefault(m, set()).add(num)
-        for r in cur.execute("SELECT issue_number, asset_id FROM issue_attachments;").fetchall():
-            if r["asset_id"]:
-                by_asset.setdefault(str(r["asset_id"]), set()).add(int(r["issue_number"]))
-    return by_asset, set(by_asset.keys())
+        return _collect_asset_references_cur(store._conn.cursor())
 
 
 def inspect_gc_report(store: IssueStore, *, budget_mb: float | None = None) -> dict[str, Any]:
@@ -84,8 +114,17 @@ def inspect_gc_report(store: IssueStore, *, budget_mb: float | None = None) -> d
     reclaimable_dup_bytes = 0
     for (sha, ext), entries in by_sig.items():
         if len(entries) > 1:
-            canonical = entries[0]["asset_id"]
-            dups = [e for e in entries[1:]]
+            # Prefer a canonical copy that exists on disk AND is currently referenced (avoid picking missing or orphan copy)
+            ranked = sorted(
+                entries,
+                key=lambda e: (
+                    0 if e["exists_on_disk"] else 1,
+                    0 if e["asset_id"] in referenced else 1,
+                ),
+            )
+            canonical_entry = ranked[0]
+            canonical = canonical_entry["asset_id"]
+            dups = [e for e in ranked[1:]]
             saved = sum(int(e["size_bytes"]) for e in dups if e["exists_on_disk"])
             reclaimable_dup_bytes += saved
             duplicate_groups.append(
@@ -189,6 +228,19 @@ def _rewrite_asset_id_in_store(store: IssueStore, old_id: str, new_id: str) -> N
             (new_body, json.dumps(imgs), int(r["id"])),
         )
 
+    # Rewrite issue_templates
+    try:
+        for r in cur.execute(
+            "SELECT id, body_template FROM issue_templates WHERE instr(body_template, ?) > 0;",
+            (old_id,),
+        ).fetchall():
+            new_tpl = str(r["body_template"]).replace(old_url, new_url).replace(
+                f'data-asset-id="{old_id}"', f'data-asset-id="{new_id}"'
+            )
+            cur.execute("UPDATE issue_templates SET body_template = ? WHERE id = ?;", (new_tpl, int(r["id"])))
+    except Exception:
+        pass
+
     # Rewrite issue_attachments
     cur.execute("UPDATE issue_attachments SET asset_id = ? WHERE asset_id = ?;", (new_id, old_id))
     cur.execute("DELETE FROM assets WHERE asset_id = ?;", (old_id,))
@@ -221,20 +273,52 @@ def run_workspace_gc(
         with store._lock:
             cur = store._begin_immediate()
             try:
-                if dedupe and before["duplicate_groups"]:
-                    for grp in before["duplicate_groups"]:
-                        canonical = grp["canonical_asset_id"]
-                        for dup_id in grp["duplicate_asset_ids"]:
-                            _rewrite_asset_id_in_store(store, dup_id, canonical)
-                            deduped_ids.append(dup_id)
-                            paths_to_unlink.append(store.assets_dir / dup_id)
+                # Recompute live references & asset inventory INSIDE the write transaction to prevent TOCTOU races
+                _, live_refs = _collect_asset_references_cur(cur)
+                disk_names = (
+                    {p.name for p in store.assets_dir.iterdir() if p.is_file()}
+                    if store.assets_dir.is_dir()
+                    else set()
+                )
+                asset_rows = cur.execute(
+                    "SELECT asset_id, sha256 FROM assets ORDER BY created_at ASC, asset_id ASC;"
+                ).fetchall()
+
+                if dedupe:
+                    by_sig: dict[tuple[str, str], list[str]] = {}
+                    for r in asset_rows:
+                        aid = str(r["asset_id"])
+                        by_sig.setdefault((str(r["sha256"]), Path(aid).suffix.lower()), []).append(aid)
+                    for aids in by_sig.values():
+                        if len(aids) > 1:
+                            ranked = sorted(
+                                aids,
+                                key=lambda a: (0 if a in disk_names else 1, 0 if a in live_refs else 1),
+                            )
+                            canonical = ranked[0]
+                            for dup_id in ranked[1:]:
+                                _rewrite_asset_id_in_store(store, dup_id, canonical)
+                                deduped_ids.append(dup_id)
+                                safe_p = _safe_asset_path(store.assets_dir, dup_id)
+                                if safe_p is not None:
+                                    paths_to_unlink.append(safe_p)
 
                 if prune_orphans:
-                    for aid in before["orphan_db_rows"]:
-                        cur.execute("DELETE FROM assets WHERE asset_id = ?;", (aid,))
-                    for fname in before["orphan_disk_files"]:
-                        pruned_files.append(fname)
-                        paths_to_unlink.append(store.assets_dir / fname)
+                    # Recompute live references AFTER dedup rewrites so canonical targets are NEVER pruned!
+                    _, post_dedup_refs = _collect_asset_references_cur(cur)
+                    remaining_db_ids = [
+                        str(r["asset_id"]) for r in cur.execute("SELECT asset_id FROM assets;").fetchall()
+                    ]
+                    for aid in remaining_db_ids:
+                        if aid not in post_dedup_refs:
+                            cur.execute("DELETE FROM assets WHERE asset_id = ?;", (aid,))
+                    deduped_set = set(deduped_ids)
+                    for fname in sorted(disk_names):
+                        if fname not in post_dedup_refs and fname not in deduped_set:
+                            safe_p = _safe_asset_path(store.assets_dir, fname)
+                            if safe_p is not None:
+                                pruned_files.append(fname)
+                                paths_to_unlink.append(safe_p)
 
                 store._record_workspace_event(
                     cur,
@@ -296,34 +380,47 @@ def run_workspace_doctor(
     else:
         _add("sqlite_integrity", "error", f"SQLite integrity check issues: {'; '.join(ic_rows)}", ic_rows)
 
-    # 2. WAL sidecar hygiene
+    # Pre-pass mutations when fix=True so reaping stale claims runs BEFORE ledger sync and final WAL checkpoint
+    if fix:
+        pre_stale = store.list_stale_claims()
+        if pre_stale:
+            store.reap_stale_claims(actor=actor or "doctor")
+            fixes_applied.append("Reaped expired stale claim leases")
+
+    # 2. WAL sidecar hygiene (preliminary check; re-checkpointed after ledger sync if fix=True)
     wal_path = store.data_dir / "itrack.db-wal"
     wal_size = wal_path.stat().st_size if wal_path.is_file() else 0
     if wal_size > 0 and fix:
         store.checkpoint()
         wal_size = wal_path.stat().st_size if wal_path.is_file() else 0
         fixes_applied.append("Checkpointed SQLite WAL into itrack.db")
-    if wal_size == 0:
-        _add("sqlite_wal", "ok", "No uncheckpointed WAL frames pending.")
-    else:
-        _add("sqlite_wal", "warn", f"Uncheckpointed WAL file ({wal_size} bytes); run `doctor --fix` before git commit.", {"wal_bytes": wal_size})
 
     # 3. itrack-issues/.gitignore
     gi_path = store.data_dir / DATA_DIR_GITIGNORE_FILENAME
     if not gi_path.is_file() and fix:
         ensure_data_dir_gitignore(store.data_dir)
         fixes_applied.append("Created Git-safe itrack-issues/.gitignore")
+
+    # 4. JSONL Ledger freshness (runs AFTER stale-claim reap, followed by WAL checkpoint)
+    ledger_st = get_ledger_status(store)
+    if not ledger_st["in_sync"] and fix:
+        sync_ledger(store, actor=actor or "doctor")
+        store.checkpoint()
+        ledger_st = get_ledger_status(store)
+        fixes_applied.append("Synced itrack-issues/ledger.jsonl")
+
+    # Re-read WAL size after all DB-mutating fixes
+    wal_size = wal_path.stat().st_size if wal_path.is_file() else 0
+    if wal_size == 0:
+        _add("sqlite_wal", "ok", "No uncheckpointed WAL frames pending.")
+    else:
+        _add("sqlite_wal", "warn", f"Uncheckpointed WAL file ({wal_size} bytes); run `doctor --fix` before git commit.", {"wal_bytes": wal_size})
+
     if gi_path.is_file():
         _add("data_dir_gitignore", "ok", f"Git-safe {DATA_DIR_GITIGNORE_FILENAME} present.")
     else:
         _add("data_dir_gitignore", "warn", f"Missing {gi_path}; run `doctor --fix` or `--init`.")
 
-    # 4. JSONL Ledger freshness
-    ledger_st = get_ledger_status(store)
-    if not ledger_st["in_sync"] and fix:
-        sync_ledger(store, actor=actor or "doctor")
-        ledger_st = get_ledger_status(store)
-        fixes_applied.append("Synced itrack-issues/ledger.jsonl")
     if ledger_st["in_sync"]:
         _add("jsonl_ledger", "ok", f"ledger.jsonl is in sync ({ledger_st['actual_records']} records).")
     else:
@@ -351,12 +448,8 @@ def run_workspace_doctor(
     else:
         _add("broken_asset_links", "ok", "Zero broken internal asset links.")
 
-    # 7. Stale Claim Leases
+    # 7. Stale Claim Leases (already reaped above when fix=True)
     stale = store.list_stale_claims()
-    if stale and fix:
-        store.reap_stale_claims(actor=actor or "doctor")
-        stale = store.list_stale_claims()
-        fixes_applied.append("Reaped expired stale claim leases")
     if not stale:
         _add("claim_leases", "ok", "No expired stale claim leases.")
     else:

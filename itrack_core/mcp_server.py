@@ -42,17 +42,21 @@ from itrack_core.secrets_guard import scan_workspace_for_secrets
 from itrack_core.similarity import find_similar_issues
 from itrack_core.models import (
     ITrackError,
+    SINGLETON_REPO_TYPE,
     VALID_BOARD_GROUP_BY,
+    VALID_COMMENT_TAGS,
     VALID_ISSUE_TYPES,
     VALID_PRIORITIES,
     VALID_RELATIONSHIP_TYPES,
     VALID_RELEASE_STATUSES,
     VALID_STATUSES,
+    VALID_TUI_VIEWS,
     VALID_VIEW_MODES,
     VERSION,
     ValidationError,
+    validate_enum,
 )
-from itrack_core.storage import IssueStore
+from itrack_core.storage import IssueStore, _UNSET as _STORE_UNSET
 from itrack_core.tui import render_tui_snapshot
 from itrack_core.upgrader import apply_upgrade, check_for_upgrade
 
@@ -132,6 +136,8 @@ MCP_TOOLS_CATALOG: list[dict[str, Any]] = [
                 "due_date": {"type": "string"},
                 "parent_number": {"type": "integer"},
                 "checklist": {"type": "array", "items": {"type": "string"}},
+                "allow_secrets": {"type": "boolean", "default": False},
+                "redact_secrets": {"type": "boolean", "default": False},
                 "actor": {"type": "string"},
             },
             "required": ["summary", "description"],
@@ -153,6 +159,12 @@ MCP_TOOLS_CATALOG: list[dict[str, Any]] = [
                 "milestone": {"type": "string"},
                 "due_date": {"type": "string"},
                 "parent_number": {"type": ["integer", "null"]},
+                "set_labels": {"type": "array", "items": {"type": "string"}},
+                "add_labels": {"type": "array", "items": {"type": "string"}},
+                "remove_labels": {"type": "array", "items": {"type": "string"}},
+                "expected_updated_at": {"type": "string"},
+                "allow_secrets": {"type": "boolean", "default": False},
+                "redact_secrets": {"type": "boolean", "default": False},
                 "actor": {"type": "string"},
             },
             "required": ["issue_number"],
@@ -196,6 +208,7 @@ MCP_TOOLS_CATALOG: list[dict[str, Any]] = [
                 "per_page": {"type": "integer", "default": 10},
                 "author": {"type": "string"},
                 "search": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "string", "enum": list(VALID_COMMENT_TAGS)}},
                 "sort_order": {"type": "string", "enum": ["asc", "desc"]},
                 "include_archived": {"type": "boolean", "default": False},
             },
@@ -463,11 +476,11 @@ MCP_TOOLS_CATALOG: list[dict[str, Any]] = [
     },
     {
         "name": "itrack_tui_snapshot",
-        "description": "Render a non-interactive snapshot of any iTrack Terminal TUI view (resume|issues|board|detail|comments|ops) plus keybindings.",
+        "description": "Render a non-interactive snapshot of any iTrack Terminal TUI view (resume|issues|board|detail|comments|ops|search|inbox) plus keybindings.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "view": {"type": "string", "enum": ["resume", "issues", "board", "detail", "comments", "ops"], "default": "resume"},
+                "view": {"type": "string", "enum": list(VALID_TUI_VIEWS), "default": "resume"},
                 "issue_number": {"type": ["integer", "string"]},
                 "width": {"type": "integer", "default": 120},
                 "height": {"type": "integer", "default": 36},
@@ -898,6 +911,12 @@ def _dispatch_tool(store: IssueStore, name: str, args: dict[str, Any]) -> Any:
             kwargs["due_date"] = args["due_date"]
         if "parent_number" in args:
             kwargs["parent_number"] = args["parent_number"]
+        if "set_labels" in args:
+            kwargs["set_labels"] = args["set_labels"]
+        if "add_labels" in args:
+            kwargs["add_labels"] = args["add_labels"]
+        if "remove_labels" in args:
+            kwargs["remove_labels"] = args["remove_labels"]
         return store.update_issue(args["issue_number"], **kwargs)
     if name == "itrack_claim_issue":
         return store.claim_issue(
@@ -929,6 +948,21 @@ def _dispatch_tool(store: IssueStore, name: str, args: dict[str, Any]) -> Any:
     if name == "itrack_git_head":
         return inspect_git_head(repo_path=args.get("repo_path"))
     if name == "itrack_add_comment":
+        target_status = (
+            validate_enum(args["status"], VALID_STATUSES, "status")
+            if args.get("status") is not None
+            else None
+        )
+        issue_obj = store.get_issue(args["issue_number"])
+        if (
+            target_status is not None
+            and issue_obj.get("issue_type") == SINGLETON_REPO_TYPE
+            and target_status not in ("open", "in_progress")
+        ):
+            raise ValidationError(
+                f"Issue #{issue_obj['number']} is the ever-open singleton 'repo' ticket and cannot be transitioned to '{target_status}'.",
+                code="repo_issue_protected",
+            )
         trace_kw = resolve_comment_traceability_with_git(
             commit_sha=args.get("commit_sha"),
             git_branch=args.get("git_branch"),
@@ -943,36 +977,77 @@ def _dispatch_tool(store: IssueStore, name: str, args: dict[str, Any]) -> Any:
             args["issue_number"],
             args["body"],
             author=args.get("author"),
+            tags=args.get("tags"),
             allow_secrets=bool(args.get("allow_secrets", False)),
             redact_secrets=bool(args.get("redact_secrets", False)),
             **trace_kw,
         )
-        if args.get("status") is not None:
-            store.update_issue(args["issue_number"], status=args["status"], actor=args.get("author"))
+        if target_status is not None:
+            store.update_issue(args["issue_number"], status=target_status, actor=args.get("author"))
         return cmt
     if name == "itrack_sync_comment":
-        trace_kw = resolve_comment_traceability_with_git(
-            commit_sha=args.get("commit_sha"),
-            git_branch=args.get("git_branch"),
-            release_tag=args.get("release_tag"),
-            release_status=args.get("release_status"),
-            commit_url=args.get("commit_url"),
-            release_url=args.get("release_url"),
-            auto_git=bool(args.get("auto_git", False)),
-            repo_path=args.get("repo_path"),
+        target_status = (
+            validate_enum(args["status"], VALID_STATUSES, "status")
+            if args.get("status") is not None
+            else None
         )
+        issue_obj = store.get_issue(args["issue_number"])
+        if (
+            target_status is not None
+            and issue_obj.get("issue_type") == SINGLETON_REPO_TYPE
+            and target_status not in ("open", "in_progress")
+        ):
+            raise ValidationError(
+                f"Issue #{issue_obj['number']} is the ever-open singleton 'repo' ticket and cannot be transitioned to '{target_status}'.",
+                code="repo_issue_protected",
+            )
+        auto_git_flag = bool(args.get("auto_git", False))
+        replace_latest_flag = bool(args.get("replace_latest", False))
+        is_update_target = args.get("comment_id") is not None or replace_latest_flag
+        trace_keys = ("commit_sha", "git_branch", "release_tag", "release_status", "commit_url", "release_url")
+        if is_update_target and not auto_git_flag:
+            provided = {k: args[k] for k in trace_keys if k in args}
+            if provided:
+                resolved_trace = resolve_comment_traceability_with_git(
+                    commit_sha=args.get("commit_sha"),
+                    git_branch=args.get("git_branch"),
+                    release_tag=args.get("release_tag"),
+                    release_status=args.get("release_status"),
+                    commit_url=args.get("commit_url"),
+                    release_url=args.get("release_url"),
+                    auto_git=False,
+                    repo_path=args.get("repo_path"),
+                )
+                sync_trace_kw: dict[str, Any] = {
+                    k: (resolved_trace[k] if k in provided or (k in ("commit_url", "release_url") and resolved_trace.get(k)) else _STORE_UNSET)
+                    for k in trace_keys
+                }
+            else:
+                sync_trace_kw = {k: _STORE_UNSET for k in trace_keys}
+        else:
+            sync_trace_kw = resolve_comment_traceability_with_git(
+                commit_sha=args.get("commit_sha"),
+                git_branch=args.get("git_branch"),
+                release_tag=args.get("release_tag"),
+                release_status=args.get("release_status"),
+                commit_url=args.get("commit_url"),
+                release_url=args.get("release_url"),
+                auto_git=auto_git_flag,
+                repo_path=args.get("repo_path"),
+            )
         cmt = store.sync_comment(
             args["issue_number"],
-            args["body"],
+            args.get("body"),
             comment_id=args.get("comment_id"),
-            replace_latest=bool(args.get("replace_latest", False)),
+            replace_latest=replace_latest_flag,
             author=args.get("author"),
+            tags=args.get("tags"),
             allow_secrets=bool(args.get("allow_secrets", False)),
             redact_secrets=bool(args.get("redact_secrets", False)),
-            **trace_kw,
+            **sync_trace_kw,
         )
-        if args.get("status") is not None:
-            store.update_issue(args["issue_number"], status=args["status"], actor=args.get("author"))
+        if target_status is not None:
+            store.update_issue(args["issue_number"], status=target_status, actor=args.get("author"))
         return cmt
     if name == "itrack_checklist_add":
         return store.add_checklist_item(
@@ -1329,17 +1404,42 @@ def _read_next_message(in_stream: BinaryIO) -> tuple[str, str] | None:
         line_str = raw_line.decode("utf-8", errors="replace").strip()
         if not line_str:
             continue
-        if line_str.lower().startswith("content-length:"):
-            try:
-                content_len = int(line_str.split(":", 1)[1].strip())
-            except ValueError:
-                return ("content-length", "{invalid_header")
-            while True:
-                hdr_line = in_stream.readline()
-                if not hdr_line or hdr_line in (b"\r\n", b"\n"):
-                    break
-            payload = in_stream.read(content_len)
-            return ("content-length", payload.decode("utf-8", errors="replace"))
+        if line_str.startswith("{") or line_str.startswith("["):
+            return ("ndjson", line_str)
+        if ":" in line_str:
+            hdr_name, hdr_val = line_str.split(":", 1)
+            hdr_key = hdr_name.strip().lower()
+            if hdr_key and all(ch.isalnum() or ch in ("-", "_") for ch in hdr_key):
+                headers: dict[str, str] = {hdr_key: hdr_val.strip()}
+                while True:
+                    hdr_line = in_stream.readline()
+                    if not hdr_line or hdr_line in (b"\r\n", b"\n"):
+                        break
+                    hline = hdr_line.decode("utf-8", errors="replace").strip()
+                    if not hline:
+                        break
+                    if ":" in hline:
+                        hk, hv = hline.split(":", 1)
+                        headers[hk.strip().lower()] = hv.strip()
+                cl_raw = headers.get("content-length")
+                if cl_raw is None:
+                    return ("content-length", "{invalid_header")
+                try:
+                    content_len = int(cl_raw)
+                except ValueError:
+                    return ("content-length", "{invalid_header")
+                if content_len < 0:
+                    return ("content-length", "{invalid_header")
+                chunks: list[bytes] = []
+                remaining = content_len
+                while remaining > 0:
+                    part = in_stream.read(remaining)
+                    if not part:
+                        break
+                    chunks.append(part)
+                    remaining -= len(part)
+                payload = b"".join(chunks)
+                return ("content-length", payload.decode("utf-8", errors="replace"))
         return ("ndjson", line_str)
 
 
@@ -1438,14 +1538,40 @@ def _handle_jsonrpc_request(store: IssueStore, req: dict[str, Any]) -> dict[str,
 class _TextToBinaryIn:
     def __init__(self, txt: io.TextIOBase | TextIO) -> None:
         self._txt = txt
+        self._buf = bytearray()
 
     def readline(self) -> bytes:
+        nl_idx = self._buf.find(b"\n")
+        if nl_idx != -1:
+            out = bytes(self._buf[: nl_idx + 1])
+            del self._buf[: nl_idx + 1]
+            return out
+        prefix = bytes(self._buf)
+        self._buf.clear()
         line = self._txt.readline()
-        return line.encode("utf-8") if isinstance(line, str) else line
+        raw = line.encode("utf-8") if isinstance(line, str) else line
+        return prefix + raw
 
     def read(self, n: int = -1) -> bytes:
-        data = self._txt.read(n)
-        return data.encode("utf-8") if isinstance(data, str) else data
+        if n < 0:
+            prefix = bytes(self._buf)
+            self._buf.clear()
+            data = self._txt.read()
+            raw = data.encode("utf-8") if isinstance(data, str) else data
+            return prefix + raw
+        if n == 0:
+            return b""
+        while len(self._buf) < n:
+            # Each UTF-8 codepoint is at most 4 bytes, so reading max(1, remaining // 4)
+            # characters never over-reads past the frame boundary when remaining >= 4.
+            step = max(1, (n - len(self._buf)) // 4)
+            chunk = self._txt.read(step)
+            if not chunk:
+                break
+            self._buf.extend(chunk.encode("utf-8") if isinstance(chunk, str) else chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
 
 
 class _TextToBinaryOut:

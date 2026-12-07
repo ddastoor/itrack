@@ -43,6 +43,7 @@ from .models import (
     VALID_VERIFICATION_STATUSES,
     ValidationError,
     file_scopes_overlap,
+    normalize_file_scopes,
     parse_duration_seconds,
     utc_now_iso,
     validate_enum,
@@ -170,7 +171,7 @@ _TOKEN_RE = re.compile(
     r"""
     (?P<neg_quote>-"[^"]+")
     |(?P<quote>"[^"]+")
-    |(?P<regex>/(?:\\/|[^/\s])+/i?)
+    |(?P<regex>(?<!\S)/(?:\\/|[^/\s])+/i?(?=\s|$))
     |(?P<qual_quote>-?[A-Za-z_]+:"[^"]+")
     |(?P<word>\S+)
     """,
@@ -256,7 +257,9 @@ class ParsedSearchQuery:
     tags: set[str] = field(default_factory=set)
     neg_tags: set[str] = field(default_factory=set)
     scopes: list[str] = field(default_factory=list)
+    neg_scopes: list[str] = field(default_factory=list)
     shas: list[str] = field(default_factory=list)
+    neg_shas: list[str] = field(default_factory=list)
     review_states: set[str] = field(default_factory=set)
     neg_review_states: set[str] = field(default_factory=set)
     verify_states: set[str] = field(default_factory=set)
@@ -304,7 +307,9 @@ class ParsedSearchQuery:
                     "tags": self.tags,
                     "neg_tags": self.neg_tags,
                     "scopes": self.scopes,
+                    "neg_scopes": self.neg_scopes,
                     "shas": self.shas,
+                    "neg_shas": self.neg_shas,
                     "review_states": self.review_states,
                     "verify_states": self.verify_states,
                     "has": self.has_flags,
@@ -491,7 +496,7 @@ def _apply_qualifier(
                 resolved = (actor or "anonymous").strip().lower()
                 (parsed.neg_assignees if negated else parsed.assignees).add(resolved)
             elif pl in ("none", "unassigned"):
-                (parsed.neg_is_flags if negated else parsed.is_flags).add("unassigned")
+                (parsed.neg_assignees if negated else parsed.assignees).add("none")
             else:
                 (parsed.neg_assignees if negated else parsed.assignees).add(pl)
         return
@@ -512,12 +517,18 @@ def _apply_qualifier(
                 parsed.warnings.append(f"Unknown tag qualifier value '{p}'.")
         return
     if key == "scope":
+        target_scopes = parsed.neg_scopes if negated else parsed.scopes
         for p in parts:
-            parsed.scopes.append(p)
+            try:
+                normed = normalize_file_scopes([p])
+            except ValidationError:
+                normed = [p]
+            target_scopes.extend(normed if normed else [p])
         return
     if key in ("sha", "commit"):
+        target_shas = parsed.neg_shas if negated else parsed.shas
         for p in parts:
-            parsed.shas.append(p.lower())
+            target_shas.append(p.lower())
         return
     if key == "review":
         for p in parts:
@@ -833,13 +844,17 @@ def _make_snippet(text: str, spans: Sequence[tuple[int, int, bool]], max_len: in
         if fl in seen_needles:
             continue
         seen_needles.add(fl)
-        pos = 0
-        while True:
-            idx = slice_lower.find(fl, pos)
-            if idx == -1:
-                break
-            rel_ranges.append((idx + len(prefix), idx + len(prefix) + len(frag)))
-            pos = idx + max(1, len(frag))
+        if re.fullmatch(r"#\d+", fl):
+            for mm in re.finditer(rf"(?<!\w){re.escape(fl)}(?!\d)", slice_lower):
+                rel_ranges.append((mm.start() + len(prefix), mm.end() + len(prefix)))
+        else:
+            pos = 0
+            while True:
+                idx = slice_lower.find(fl, pos)
+                if idx == -1:
+                    break
+                rel_ranges.append((idx + len(prefix), idx + len(prefix) + len(frag)))
+                pos = idx + max(1, len(frag))
 
     rel_ranges.sort()
     merged_rel: list[tuple[int, int]] = []
@@ -1059,7 +1074,13 @@ def execute_unified_search(
         for lb in labels:
             parsed.labels.add(str(lb).strip().lower())
     if assignee:
-        parsed.assignees.add(assignee.strip().lower())
+        asg_norm = assignee.strip().lower()
+        if asg_norm == "me":
+            parsed.assignees.add((actor or "anonymous").strip().lower())
+        elif asg_norm in ("none", "unassigned"):
+            parsed.assignees.add("none")
+        else:
+            parsed.assignees.add(asg_norm)
     if reporter:
         parsed.reporters.add(reporter.strip().lower())
     if milestone:
@@ -1089,6 +1110,7 @@ def execute_unified_search(
 
     explicit_entities = _normalize_csv_set(entities, _ENTITY_ALIASES, VALID_SEARCH_ENTITIES, "entity")
     explicit_fields = _normalize_csv_set(in_fields, _FIELD_ALIASES, VALID_SEARCH_FIELDS, "in_field")
+    has_explicit_field_filter = bool(explicit_fields or parsed.in_fields)
     eff_entities = explicit_entities or parsed.entities or set(VALID_SEARCH_ENTITIES)
     eff_fields = explicit_fields or parsed.in_fields or set(VALID_SEARCH_FIELDS)
 
@@ -1372,10 +1394,17 @@ def execute_unified_search(
                 continue
             if parsed.neg_labels and (parsed.neg_labels & lbls_lower):
                 continue
-            if parsed.assignees and asg_val not in parsed.assignees:
-                continue
-            if parsed.neg_assignees and asg_val in parsed.neg_assignees:
-                continue
+            if parsed.assignees:
+                if "none" in parsed.assignees:
+                    if asg_val and asg_val not in parsed.assignees:
+                        continue
+                elif asg_val not in parsed.assignees:
+                    continue
+            if parsed.neg_assignees:
+                if "none" in parsed.neg_assignees and not asg_val:
+                    continue
+                if asg_val and asg_val in parsed.neg_assignees:
+                    continue
             if parsed.reporters and rep_val not in parsed.reporters:
                 continue
             if parsed.neg_reporters and rep_val in parsed.neg_reporters:
@@ -1386,19 +1415,26 @@ def execute_unified_search(
                         continue
                 elif ms_val not in parsed.milestones:
                     continue
-            if parsed.neg_milestones and ms_val in parsed.neg_milestones:
-                continue
+            if parsed.neg_milestones:
+                if "none" in parsed.neg_milestones and not ms_val:
+                    continue
+                if ms_val and ms_val in parsed.neg_milestones:
+                    continue
             if parsed.tags and not (parsed.tags & cmt_tags):
                 continue
             if parsed.neg_tags and (parsed.neg_tags & cmt_tags):
                 continue
             if parsed.scopes and (not scopes_val or not file_scopes_overlap(scopes_val, parsed.scopes)):
                 continue
-            if parsed.shas:
+            if parsed.neg_scopes and scopes_val and file_scopes_overlap(scopes_val, parsed.neg_scopes):
+                continue
+            if parsed.shas or parsed.neg_shas:
                 all_shas = [c["sha"].lower() for c in cms] + [
                     str(c["commit_sha"]).lower() for c in cmts if c.get("commit_sha")
                 ] + [str(v["commit_sha"]).lower() for v in vers if v.get("commit_sha")]
-                if not any(s.startswith(q_sha) for q_sha in parsed.shas for s in all_shas):
+                if parsed.shas and not any(s.startswith(q_sha) for q_sha in parsed.shas for s in all_shas):
+                    continue
+                if parsed.neg_shas and any(s.startswith(q_sha) for q_sha in parsed.neg_shas for s in all_shas):
                     continue
             if parsed.review_states and rev_val not in parsed.review_states:
                 continue
@@ -1472,7 +1508,10 @@ def execute_unified_search(
                     return
                 if ent not in eff_entities:
                     return
-                if fld != "number" and fld not in eff_fields:
+                if fld == "number":
+                    if has_explicit_field_filter and "number" not in eff_fields:
+                        return
+                elif fld not in eff_fields:
                     return
                 _segs.append(
                     {
@@ -1880,12 +1919,28 @@ def execute_unified_search(
         return (iss["updated_at"], iss["number"])
 
     matched_issues.sort(key=_issue_sort_key, reverse=reverse)
-    all_flat_hits.sort(
-        key=lambda h: (h["score"], h["created_at"], h["issue_number"])
-        if eff_sort == "relevance"
-        else (h["created_at"], h["issue_number"]),
-        reverse=reverse,
-    )
+    issue_meta_by_num = {iss["number"]: iss for _, iss, _, _ in matched_issues}
+
+    def _hit_sort_key(h: dict[str, Any]) -> Any:
+        inum = h["issue_number"]
+        iss_meta = issue_meta_by_num.get(inum, {})
+        if eff_sort == "relevance":
+            return (h["score"], h["created_at"], inum)
+        if eff_sort == "priority":
+            return (PRIORITY_SORT_RANK.get(h["issue_priority"], 0), h["score"], inum)
+        if eff_sort == "status":
+            return (STATUS_SORT_RANK.get(h["issue_status"], 99), inum)
+        if eff_sort == "summary":
+            return ((h.get("issue_summary") or "").lower(), inum)
+        if eff_sort == "number":
+            return (inum, h["created_at"])
+        if eff_sort == "created_at":
+            return (h["created_at"], inum)
+        if eff_sort == "due_date":
+            return (iss_meta.get("due_date") or "9999-12-31", inum)
+        return (iss_meta.get("updated_at") or h["created_at"], inum)
+
+    all_flat_hits.sort(key=_hit_sort_key, reverse=reverse)
 
     if clean_mode == "hits":
         total_items = len(all_flat_hits)

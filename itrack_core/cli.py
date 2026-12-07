@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import math
 import os
 import shlex
 import shutil
@@ -71,6 +72,7 @@ from itrack_core.models import (
     FEATURES_CATALOG,
     ITrackError,
     NotFoundError,
+    SINGLETON_REPO_TYPE,
     ServerError,
     VALID_COMMENT_TAGS,
     VALID_DISPLAY_MODES,
@@ -1843,7 +1845,8 @@ def _print_issue_detail_human(
     if issue.get("file_scopes"):
         lines.append(f"File Scopes: {', '.join(issue['file_scopes'])}")
     if issue.get("review_state") and issue.get("review_state") != "none":
-        rev_by = f" by {issue['review_updated_by']}" if issue.get("review_updated_by") else ""
+        rev_actor = issue.get("reviewed_by") or issue.get("review_requested_by") or issue.get("review_updated_by")
+        rev_by = f" by {rev_actor}" if rev_actor else ""
         lines.append(f"Review State: {issue['review_state']}{rev_by}")
     latest_v = issue.get("latest_verification")
     if isinstance(latest_v, dict):
@@ -2095,6 +2098,24 @@ def _print_onboard_status_human(res: dict[str, Any]) -> None:
         sys.stdout.write(f"  File     : {f_info['file']} — {st}\n")
     for act in res.get("actions") or []:
         sys.stdout.write(f"  Action   : {act['file']} -> {act['action']}\n")
+
+
+def _prevalidate_cli_comment_status(
+    store: IssueStore,
+    issue_number: int | str,
+    target_status: str | None,
+) -> dict[str, Any]:
+    issue = store.get_issue(issue_number)
+    if (
+        target_status is not None
+        and issue.get("issue_type") == SINGLETON_REPO_TYPE
+        and target_status not in ("open", "in_progress")
+    ):
+        raise ValidationError(
+            f"Issue #{issue['number']} is the ever-open singleton 'repo' ticket and cannot be transitioned to '{target_status}'.",
+            code="repo_issue_protected",
+        )
+    return issue
 
 
 def _finalize_comment_attachments_and_status(
@@ -3045,10 +3066,34 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         sv_filters["issue_type"] = args.issue_type
                     if args.labels:
                         sv_filters["labels"] = args.labels
+                    if args.assignee:
+                        sv_filters["assignee"] = args.assignee
+                    if args.reporter:
+                        sv_filters["reporter"] = args.reporter
+                    if args.milestone:
+                        sv_filters["milestone"] = args.milestone
+                    if getattr(args, "ready_only", False):
+                        sv_filters["ready_only"] = True
+                    if getattr(args, "parent_number", None) is not None:
+                        sv_filters["parent_number"] = parse_issue_number(args.parent_number)
+                    if args.created_from:
+                        sv_filters["created_from"] = args.created_from
+                    if args.created_to:
+                        sv_filters["created_to"] = args.created_to
+                    if args.updated_from:
+                        sv_filters["updated_from"] = args.updated_from
+                    if args.updated_to:
+                        sv_filters["updated_to"] = args.updated_to
+                    if args.include_archived:
+                        sv_filters["include_archived"] = True
+                    if args.archived_only:
+                        sv_filters["archived_only"] = True
                     saved_v = store.create_saved_view(
                         save_view_name,
                         description=f"Saved search: {args.query or '(filtered)'}",
                         filters=sv_filters,
+                        sort_by=getattr(args, "sort_by", None) or "updated_at",
+                        sort_order=getattr(args, "sort_order", None) or "desc",
                         actor=actor,
                     )
                     s_res["saved_view"] = saved_v
@@ -3534,7 +3579,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 if body_sources > 1:
                     raise ValidationError("Specify only one comment body source (inline, file, stdin, or --editor).")
                 preloaded_atts = _validate_readable_files(args.attach, label="Attachment")
-                store.get_issue(args.issue_number)
+                _prevalidate_cli_comment_status(store, args.issue_number, target_status)
                 raw_body = _read_text_source(
                     args.body,
                     args.body_file,
@@ -3767,6 +3812,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         "Provide comment body, image, attachment changes, traceability metadata, sync-point, or status update."
                     )
                 existing_cmt = store.get_comment(args.issue_number, args.comment_id)
+                _prevalidate_cli_comment_status(store, args.issue_number, target_status)
                 existing_cmt_att_ids = {int(a["id"]) for a in existing_cmt.get("attachments", [])}
                 for att_id in rem_att_ids:
                     if att_id not in existing_cmt_att_ids:
@@ -3828,10 +3874,10 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                             cmt = store.update_comment(
                                 args.issue_number,
                                 args.comment_id,
-                                existing_cmt["body"],
+                                None if (has_trace or has_tags_change) else existing_cmt["body"],
                                 actor=eff_actor,
                                 tags=edit_tags_arg,
-                                allow_secrets=allow_sec,
+                                allow_secrets=allow_sec or not (has_trace or has_tags_change),
                                 redact_secrets=redact_sec,
                                 **trace_kw,
                             )
@@ -3854,10 +3900,10 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                                 cmt = store.update_comment(
                                     args.issue_number,
                                     args.comment_id,
-                                    existing_cmt["body"],
+                                    None if (has_trace or has_tags_change) else existing_cmt["body"],
                                     actor=eff_actor,
                                     tags=edit_tags_arg,
-                                    allow_secrets=allow_sec,
+                                    allow_secrets=allow_sec or not (has_trace or has_tags_change),
                                     redact_secrets=redact_sec,
                                     **trace_kw,
                                 )
@@ -3947,6 +3993,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         raise ValidationError(
                             "--remove-attachment with `comment sync` requires --comment-id or --replace-latest."
                         )
+                _prevalidate_cli_comment_status(store, args.issue_number, target_status)
                 if rem_att_ids and sync_existing_cmt is not None:
                     existing_sync_att_ids = {int(a["id"]) for a in sync_existing_cmt.get("attachments", [])}
                     for att_id in rem_att_ids:
@@ -3981,7 +4028,11 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         store, args.image, args.image_url, args.image_alt, uploaded_asset_ids=uploaded_assets
                     )
                     extra_html = "\n\n".join(x for x in (imgs_html, diff_html) if x)
-                    if args.comment_id is not None and raw_body is None and not extra_html:
+                    if (
+                        (args.comment_id is not None or (args.replace_latest and sync_existing_cmt is not None))
+                        and raw_body is None
+                        and not extra_html
+                    ):
                         sync_body: str | None = None
                     elif sync_existing_cmt is not None and raw_body is None and extra_html:
                         sync_body = f"{sync_existing_cmt['body']}\n\n{extra_html}"
@@ -3989,11 +4040,16 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         sync_body = _combine_rich_text_and_images(raw_body, extra_html)
                     allow_sec = bool(getattr(args, "allow_secrets", False))
                     redact_sec = bool(getattr(args, "redact_secrets", False))
+                    eff_sync_cid = (
+                        args.comment_id
+                        if args.comment_id is not None
+                        else (sync_existing_cmt["id"] if (args.replace_latest and sync_existing_cmt is not None and sync_body is None) else None)
+                    )
                     cmt = store.sync_comment(
                         args.issue_number,
                         sync_body,
-                        comment_id=args.comment_id,
-                        replace_latest=bool(args.replace_latest),
+                        comment_id=eff_sync_cid,
+                        replace_latest=bool(args.replace_latest) and eff_sync_cid is None,
                         author=eff_actor,
                         tags=sync_tags_arg,
                         allow_secrets=allow_sec,
@@ -4161,6 +4217,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     "updated_from": args.updated_from,
                     "updated_to": args.updated_to,
                     "search": args.search,
+                    "ready_only": bool(getattr(args, "ready_only", False)),
+                    "parent_number": getattr(args, "parent_number", None),
                     "sort_by": args.sort_by,
                     "sort_order": args.sort_order,
                 }
@@ -4427,13 +4485,19 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
 
             if handler == "review_status":
                 issue = store.get_issue(args.issue_number)
+                rev_actor = issue.get("reviewed_by") or issue.get("review_requested_by") or issue.get("review_updated_by")
+                rev_at = issue.get("reviewed_at") or issue.get("review_requested_at") or issue.get("review_updated_at")
                 rev_payload = {
                     "issue_number": issue["number"],
                     "display_id": issue["display_id"],
                     "status": issue["status"],
                     "review_state": issue.get("review_state", "none"),
-                    "review_updated_by": issue.get("review_updated_by"),
-                    "review_updated_at": issue.get("review_updated_at"),
+                    "reviewed_by": issue.get("reviewed_by"),
+                    "reviewed_at": issue.get("reviewed_at"),
+                    "review_requested_by": issue.get("review_requested_by"),
+                    "review_requested_at": issue.get("review_requested_at"),
+                    "review_updated_by": rev_actor,
+                    "review_updated_at": rev_at,
                     "review_note": issue.get("review_note") or "",
                     "reviews": issue.get("reviews") or [],
                 }
@@ -4457,9 +4521,10 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 else:
                     sys.stdout.write(f"Review Queue ({len(items)}):\n")
                     for it in items:
+                        it_actor = it.get("reviewed_by") or it.get("review_requested_by") or it.get("review_updated_by") or "-"
                         sys.stdout.write(
                             f"  {it['display_id']} [{it['review_state']}] ({it['status']}) {it['summary']} "
-                            f"— by {it.get('review_updated_by') or '-'}\n"
+                            f"— by {it_actor}\n"
                         )
                 return 0
 
@@ -4499,8 +4564,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     raise ValidationError(f"Invalid --cmd syntax: {exc}") from exc
                 if not cmd_argv:
                     raise ValidationError("--cmd cannot be empty.")
-                if args.timeout <= 0:
-                    raise ValidationError("--timeout must be > 0.")
+                if not math.isfinite(args.timeout) or args.timeout <= 0:
+                    raise ValidationError("--timeout must be a finite number > 0.")
                 t0 = time.monotonic()
                 try:
                     proc = subprocess.run(
@@ -4523,7 +4588,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 head_sha: str | None = None
                 try:
                     head_info = inspect_git_head()
-                    if head_info.get("is_git_repo") and head_info.get("commit_sha"):
+                    if head_info.get("available") and head_info.get("commit_sha"):
                         head_sha = str(head_info["commit_sha"])
                 except Exception:
                     head_sha = None
@@ -4609,11 +4674,16 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     repo_path=args.repo,
                 )
                 if args.output is not None:
+                    if not str(args.output).strip():
+                        raise ValidationError("--output path cannot be empty or whitespace-only.")
                     out_p = Path(args.output)
-                    if out_p.exists() and out_p.is_dir():
-                        raise ValidationError(f"Output path is an existing directory: {out_p}")
-                    out_p.parent.mkdir(parents=True, exist_ok=True)
-                    out_p.write_text(res["markdown"], encoding="utf-8")
+                    try:
+                        if out_p.exists() and out_p.is_dir():
+                            raise ValidationError(f"Output path is an existing directory: {out_p}")
+                        out_p.parent.mkdir(parents=True, exist_ok=True)
+                        out_p.write_text(res["markdown"], encoding="utf-8")
+                    except OSError as exc:
+                        raise ValidationError(f"Failed to write changelog to '{out_p}': {exc}") from exc
                     res["output"] = str(out_p)
                 if json_mode:
                     _print_json(res)
@@ -4957,6 +5027,13 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     milestone=args.milestone,
                     search=args.search,
                     ready_only=bool(args.ready_only),
+                    parent_number=getattr(args, "parent_number", None),
+                    created_from=getattr(args, "created_from", None),
+                    created_to=getattr(args, "created_to", None),
+                    updated_from=getattr(args, "updated_from", None),
+                    updated_to=getattr(args, "updated_to", None),
+                    sort_by=getattr(args, "sort_by", None) or "number",
+                    sort_order=getattr(args, "sort_order", None) or "asc",
                     include_archived=args.include_archived,
                     archived_only=args.archived_only,
                 )
@@ -5411,10 +5488,10 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                             )
                     return 0
 
-                if args.poll_interval <= 0:
-                    raise ValidationError("--poll-interval must be > 0.")
-                if args.timeout is not None and args.timeout <= 0:
-                    raise ValidationError("--timeout must be > 0.")
+                if not math.isfinite(args.poll_interval) or args.poll_interval <= 0:
+                    raise ValidationError("--poll-interval must be a finite number > 0.")
+                if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0):
+                    raise ValidationError("--timeout must be a finite number > 0.")
                 cursor = args.since_id
                 deadline = (time.monotonic() + args.timeout) if args.timeout is not None else None
                 try:

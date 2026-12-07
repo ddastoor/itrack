@@ -152,7 +152,7 @@ def _is_pid_alive(pid: int) -> bool:
                     kernel32.CloseHandle(handle)
             return False
         except Exception:
-            pass
+            return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -234,6 +234,23 @@ def _cleanup_state_files(paths: ServerPaths) -> bool:
     return removed
 
 
+def _is_expected_server_process(pid: int, meta: dict[str, Any] | None, paths: ServerPaths) -> bool:
+    """Return False when metadata proves `pid` has been recycled by an unrelated process."""
+    if not isinstance(meta, dict):
+        return True
+    recorded_cmd = meta.get("command")
+    if isinstance(recorded_cmd, list) and any("itrack-server" in str(part) for part in recorded_cmd):
+        cmdline_path = Path(f"/proc/{pid}/cmdline")
+        if cmdline_path.exists():
+            try:
+                raw_cmd = cmdline_path.read_bytes().decode("utf-8", errors="replace")
+                if raw_cmd and "itrack-server" not in raw_cmd and str(paths.data_dir) not in raw_cmd:
+                    return False
+            except OSError:
+                pass
+    return True
+
+
 def _inspect_state(paths: ServerPaths, *, cleanup_stale: bool = True) -> dict[str, Any]:
     """Inspect server.pid and server.json without creating directories."""
     if not paths.data_dir.exists():
@@ -253,7 +270,11 @@ def _inspect_state(paths: ServerPaths, *, cleanup_stale: bool = True) -> dict[st
         if isinstance(raw_meta_pid, int) and not isinstance(raw_meta_pid, bool) and raw_meta_pid > 0:
             candidate_pid = raw_meta_pid
 
-    if candidate_pid is not None and _is_pid_alive(candidate_pid):
+    if (
+        candidate_pid is not None
+        and _is_pid_alive(candidate_pid)
+        and _is_expected_server_process(candidate_pid, meta, paths)
+    ):
         return {
             "alive": True,
             "pid": candidate_pid,
@@ -282,8 +303,21 @@ def _server_lock(lock_file: Path) -> Iterator[None]:
             finally:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
         elif msvcrt is not None:
-            fh.seek(0)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            nb_mode = getattr(msvcrt, "LK_NBLCK", None)
+            if nb_mode is not None:
+                deadline = time.monotonic() + 30.0
+                while True:
+                    fh.seek(0)
+                    try:
+                        msvcrt.locking(fh.fileno(), nb_mode, 1)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.02)
+            else:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
             try:
                 yield
             finally:
@@ -556,63 +590,67 @@ def _start_server_unlocked(
         log_fh.close()
 
     deadline = time.monotonic() + eff_timeout
-    while True:
-        rc = proc.poll()
-        if rc is not None:
-            log_tail = _read_log_tail(paths.log_file, offset=log_offset)
-            detail = f"\nServer log:\n{log_tail}" if log_tail else ""
-            raise ServerError(
-                f"Background server exited prematurely with code {rc}.{detail}",
-                code="server_start_failed",
-            )
+    try:
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                log_tail = _read_log_tail(paths.log_file, offset=log_offset)
+                detail = f"\nServer log:\n{log_tail}" if log_tail else ""
+                raise ServerError(
+                    f"Background server exited prematurely with code {rc}.{detail}",
+                    code="server_start_failed",
+                )
 
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
 
-        if _check_health(
-            url,
-            timeout=min(0.5, max(0.05, remaining)),
-            expected_data_dir=paths.data_dir,
-            expected_pid=proc.pid,
-        ):
-            started_at = utc_now_iso()
-            meta = {
-                "pid": proc.pid,
-                "host": eff_host,
-                "port": bound_port,
-                "url": url,
-                "data_dir": str(paths.data_dir),
-                "pid_file": str(paths.pid_file),
-                "meta_file": str(paths.meta_file),
-                "log_file": str(paths.log_file),
-                "started_at": started_at,
-                "command": cmd,
-            }
-            _atomic_write_text(paths.pid_file, f"{proc.pid}\n")
-            _atomic_write_text(paths.meta_file, json.dumps(meta, indent=2) + "\n")
-            return {
-                "ok": True,
-                "status": "running",
-                "started": True,
-                "running": True,
-                "healthy": True,
-                "stale_cleaned": stale_cleaned,
-                "pid": proc.pid,
-                "host": eff_host,
-                "port": bound_port,
-                "url": url,
-                "data_dir": str(paths.data_dir),
-                "pid_file": str(paths.pid_file),
-                "meta_file": str(paths.meta_file),
-                "log_file": str(paths.log_file),
-                "started_at": started_at,
-            }
+            if _check_health(
+                url,
+                timeout=min(0.5, max(0.05, remaining)),
+                expected_data_dir=paths.data_dir,
+                expected_pid=proc.pid,
+            ):
+                started_at = utc_now_iso()
+                meta: dict[str, Any] = {
+                    "pid": proc.pid,
+                    "host": eff_host,
+                    "port": bound_port,
+                    "url": url,
+                    "data_dir": str(paths.data_dir),
+                    "pid_file": str(paths.pid_file),
+                    "meta_file": str(paths.meta_file),
+                    "log_file": str(paths.log_file),
+                    "started_at": started_at,
+                    "command": cmd,
+                }
+                _atomic_write_text(paths.pid_file, f"{proc.pid}\n")
+                _atomic_write_text(paths.meta_file, json.dumps(meta, indent=2) + "\n")
+                return {
+                    "ok": True,
+                    "status": "running",
+                    "started": True,
+                    "running": True,
+                    "healthy": True,
+                    "stale_cleaned": stale_cleaned,
+                    "pid": proc.pid,
+                    "host": eff_host,
+                    "port": bound_port,
+                    "url": url,
+                    "data_dir": str(paths.data_dir),
+                    "pid_file": str(paths.pid_file),
+                    "meta_file": str(paths.meta_file),
+                    "log_file": str(paths.log_file),
+                    "started_at": started_at,
+                }
 
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        time.sleep(min(eff_poll, remaining))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(eff_poll, remaining))
+    except BaseException:
+        _terminate_child_process(proc)
+        raise
 
     _terminate_child_process(proc)
     log_tail = _read_log_tail(paths.log_file, offset=log_offset)
@@ -708,6 +746,31 @@ def _stop_server_unlocked(
             f"Permission denied sending {sig_name} to server pid={pid}: {exc}",
             code="permission_denied",
         ) from exc
+    except OSError as exc:
+        if not _is_pid_alive(pid):
+            _cleanup_state_files(paths)
+            return {
+                "ok": True,
+                "status": "stopped",
+                "running": False,
+                "stopped": True,
+                "was_running": True,
+                "forced": forced,
+                "signal": sig_name,
+                "stale_cleaned": stale_cleaned,
+                "pid": pid,
+                "host": host,
+                "port": port,
+                "url": url,
+                "data_dir": str(paths.data_dir),
+                "pid_file": str(paths.pid_file),
+                "meta_file": str(paths.meta_file),
+                "log_file": str(paths.log_file),
+            }
+        raise ServerError(
+            f"Failed sending {sig_name} to server pid={pid}: {exc}",
+            code="server_stop_failed",
+        ) from exc
 
     deadline = time.monotonic() + eff_timeout
     while _is_pid_alive(pid) and time.monotonic() < deadline:
@@ -728,6 +791,12 @@ def _stop_server_unlocked(
                 f"Permission denied sending SIGKILL to server pid={pid}: {exc}",
                 code="permission_denied",
             ) from exc
+        except OSError as exc:
+            if _is_pid_alive(pid):
+                raise ServerError(
+                    f"Failed sending SIGKILL to server pid={pid}: {exc}",
+                    code="server_stop_failed",
+                ) from exc
 
         kill_deadline = time.monotonic() + 2.0
         while _is_pid_alive(pid) and time.monotonic() < kill_deadline:
@@ -774,7 +843,9 @@ def stop_server(
     _validate_timeout(timeout, "timeout")
     _validate_timeout(poll_interval, "poll_interval")
     paths = get_server_paths(data_dir)
-    if not paths.data_dir.exists() or (not paths.pid_file.exists() and not paths.meta_file.exists()):
+    if not paths.data_dir.exists() or (
+        not paths.pid_file.exists() and not paths.meta_file.exists() and not paths.lock_file.exists()
+    ):
         return _build_not_running_stop_result(paths, stale_cleaned=False)
     with _server_lock(paths.lock_file):
         return _stop_server_unlocked(

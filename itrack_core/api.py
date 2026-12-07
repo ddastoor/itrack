@@ -52,6 +52,7 @@ from itrack_core.models import (
     DEFAULT_TUI_VIEW,
     FEATURES_CATALOG,
     ITrackError,
+    SINGLETON_REPO_TYPE,
     VALID_EXPORT_FORMATS,
     VALID_STATUSES,
     VERSION,
@@ -80,6 +81,52 @@ from itrack_core.ui import render_spa_html
 from itrack_core.upgrader import apply_upgrade, check_for_upgrade
 
 _UNSET = object()
+
+
+def _opt_int(
+    payload: dict[str, Any],
+    key: str,
+    default: int,
+    *,
+    min_value: int | None = None,
+    max_value: int | None = None,
+    required: bool = False,
+) -> int:
+    if key not in payload or payload[key] is None:
+        if required:
+            raise ValidationError(f"'{key}' is required.")
+        return default
+    raw = payload[key]
+    if isinstance(raw, bool):
+        raise ValidationError(f"'{key}' must be an integer.")
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            val = int(raw.strip())
+        except ValueError as exc:
+            raise ValidationError(f"'{key}' must be an integer.") from exc
+    else:
+        raise ValidationError(f"'{key}' must be an integer.")
+    if min_value is not None and val < min_value:
+        raise ValidationError(f"'{key}' must be >= {min_value}.")
+    if max_value is not None and val > max_value:
+        raise ValidationError(f"'{key}' must be <= {max_value}.")
+    return val
+
+
+def _prevalidate_comment_status(store: IssueStore, number: str | int, target_status: str | None) -> dict[str, Any]:
+    issue = store.get_issue(number)
+    if (
+        target_status is not None
+        and issue.get("issue_type") == SINGLETON_REPO_TYPE
+        and target_status not in ("open", "in_progress")
+    ):
+        raise ValidationError(
+            f"Issue #{issue['number']} is the ever-open singleton 'repo' ticket and cannot be transitioned to '{target_status}'.",
+            code="repo_issue_protected",
+        )
+    return issue
 
 
 def _error_response(status_code: int, code: str, message: str) -> JSONResponse:
@@ -248,8 +295,8 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
 
     @app.delete("/api/assets/{asset_id}")
     async def delete_asset_endpoint(asset_id: str) -> dict[str, Any]:
-        store.delete_orphan_assets([asset_id])
-        return {"deleted": True, "asset_id": asset_id}
+        deleted_ids = store.delete_orphan_assets([asset_id])
+        return {"deleted": asset_id.strip() in deleted_ids, "asset_id": asset_id}
 
     @app.get("/api/issues")
     async def list_issues_endpoint(
@@ -583,7 +630,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             scopes_arg = payload.get("file_scopes")
 
         exp_upd = payload.get("expected_updated_at")
-        if exp_upd is None and if_match:
+        if ("expected_updated_at" not in payload or exp_upd is None) and if_match is not None:
             exp_upd = if_match
 
         updated = store.update_issue(
@@ -700,12 +747,11 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
     @app.post("/api/issues/{number}/verifications", status_code=201)
     async def record_verification_endpoint(number: str, request: Request) -> dict[str, Any]:
         payload = await _read_json_dict(request)
-        if "exit_code" not in payload:
-            raise ValidationError("exit_code is required.")
+        exit_code_val = _opt_int(payload, "exit_code", 0, required=True)
         return store.record_verification(
             number,
             command=str(payload.get("command") or ""),
-            exit_code=int(payload["exit_code"]),
+            exit_code=exit_code_val,
             status=payload.get("status"),
             passed_count=payload.get("passed_count"),
             failed_count=payload.get("failed_count"),
@@ -795,6 +841,10 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             due_date=payload.get("due_date"),
             relationships=payload.get("relationships"),
             checklist=payload.get("checklist"),
+            file_scopes=payload.get("file_scopes"),
+            template=payload.get("template"),
+            allow_secrets=_opt_bool(payload, "allow_secrets", False),
+            redact_secrets=_opt_bool(payload, "redact_secrets", False),
             actor=payload.get("actor"),
         )
 
@@ -1013,7 +1063,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             stat_html = format_diff_stat_html(inspect_git_diff_stat(repo_path=validate_optional_text(payload.get("repo_path"))))
             if stat_html:
                 body_raw = f"{body_raw}\n{stat_html}"
-        store.get_issue(number)
+        _prevalidate_comment_status(store, number, target_status)
         cmt = store.add_comment(
             number,
             body_raw,  # type: ignore[arg-type]
@@ -1041,7 +1091,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             stat_html = format_diff_stat_html(inspect_git_diff_stat(repo_path=validate_optional_text(payload.get("repo_path"))))
             if stat_html:
                 body_raw = f"{body_raw}\n{stat_html}"
-        store.get_issue(number)
+        _prevalidate_comment_status(store, number, target_status)
         cmt = store.sync_comment(
             number,
             body_raw,
@@ -1069,6 +1119,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         _, eff_actor = _resolve_comment_actors(payload)
         trace_kw, has_trace = _extract_comment_traceability(payload, partial=True)
         tags_arg = payload.get("tags") if "tags" in payload else _STORE_UNSET
+        _prevalidate_comment_status(store, number, target_status)
         if "body" in payload:
             if payload["body"] is None:
                 raise ValidationError("'body' cannot be null.")
@@ -1107,6 +1158,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         as_sync = _opt_bool(payload, "as_sync_point", False)
         _, eff_actor = _resolve_comment_actors(payload)
         trace_kw, _ = _extract_comment_traceability(payload, partial=True)
+        _prevalidate_comment_status(store, number, target_status)
         cmt = store.append_comment(
             number,
             comment_id,
@@ -1403,9 +1455,12 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         limit_raw = payload.get("limit", 100)
         if isinstance(limit_raw, bool) or not isinstance(limit_raw, int):
             raise ValidationError("'limit' must be an integer between 1 and 1000.")
+        raw_repo_path = payload.get("repo_path")
+        if raw_repo_path is not None and not isinstance(raw_repo_path, str):
+            raise ValidationError("'repo_path' must be a string.")
         return sync_repo_commits(
             store,
-            repo_path=payload.get("repo_path"),
+            repo_path=raw_repo_path,
             since=payload.get("since"),
             limit=limit_raw,
             actor=payload.get("actor"),
@@ -1677,13 +1732,14 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
     @app.post("/api/remote/pull")
     async def remote_pull_endpoint(request: Request) -> dict[str, Any]:
         payload = await _read_json_dict(request)
+        limit_val = _opt_int(payload, "limit", 20, min_value=1, max_value=500)
         return pull_remote_issues(
             store,
             provider=str(payload.get("provider") or ""),
             repo=str(payload.get("repo") or ""),
             state=str(payload.get("state") or "open"),
             label=payload.get("label"),
-            limit=int(payload.get("limit") or 20),
+            limit=limit_val,
             token=payload.get("token"),
             api_base=payload.get("api_base"),
             dry_run=_opt_bool(payload, "dry_run", False),
@@ -1722,17 +1778,19 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
     @app.post("/api/backups", status_code=201)
     async def create_backup_endpoint(request: Request) -> dict[str, Any]:
         payload = await _read_json_dict(request, allow_empty=True)
+        keep_val = _opt_int(payload, "keep", 15, min_value=1, max_value=1000)
         return create_backup(
             store,
             reason=str(payload.get("reason") or "manual"),
-            keep=int(payload.get("keep") or 15),
+            keep=keep_val,
             actor=payload.get("actor"),
         )
 
     @app.post("/api/backups/prune")
     async def prune_backups_endpoint(request: Request) -> dict[str, Any]:
         payload = await _read_json_dict(request, allow_empty=True)
-        return prune_backups(store, keep=int(payload.get("keep", 15)))
+        keep_val = _opt_int(payload, "keep", 15, min_value=1, max_value=1000)
+        return prune_backups(store, keep=keep_val)
 
     @app.post("/api/backups/{backup_id}/restore")
     async def restore_backup_endpoint(backup_id: str, request: Request) -> dict[str, Any]:
@@ -1746,10 +1804,19 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
     @app.post("/api/hooks", status_code=201)
     async def add_hook_endpoint(request: Request) -> dict[str, Any]:
         payload = await _read_json_dict(request)
+        raw_events = payload.get("events")
+        if raw_events is None:
+            events_arg: Any = []
+        elif isinstance(raw_events, str):
+            events_arg = [e.strip() for e in raw_events.split(",") if e.strip()]
+        elif isinstance(raw_events, list) and all(isinstance(e, str) for e in raw_events):
+            events_arg = raw_events
+        else:
+            raise ValidationError("'events' must be a list of event names or comma-separated string.")
         return add_local_hook(
             store.data_dir,
             name=str(payload.get("name") or ""),
-            events=payload.get("events") or [],
+            events=events_arg,
             action=str(payload.get("action") or ""),
             target=str(payload.get("target") or ""),
             enabled=_opt_bool(payload, "enabled", True),

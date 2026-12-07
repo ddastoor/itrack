@@ -72,8 +72,17 @@ def check_for_upgrade(
     tag = str(data.get("tag_name") or "").strip()
     latest_ver = tag.lstrip("vV")
     assets = data.get("assets") or []
+    def _is_safe_release_zip_name(name: str) -> bool:
+        return (
+            name.startswith("itrack-v")
+            and name.endswith(".zip")
+            and "/" not in name
+            and "\\" not in name
+            and ".." not in name
+        )
+
     zip_asset = next(
-        (a for a in assets if str(a.get("name") or "").startswith("itrack-v") and str(a.get("name") or "").endswith(".zip")),
+        (a for a in assets if isinstance(a, dict) and _is_safe_release_zip_name(str(a.get("name") or ""))),
         None,
     )
     body = str(data.get("body") or "")
@@ -134,10 +143,22 @@ def apply_upgrade(
             if effective_sha is None and info.get("expected_sha256"):
                 effective_sha = str(info["expected_sha256"]).lower()
             temp_download_dir = Path(tempfile.mkdtemp(prefix="itrack_upgrade_dl_"))
-            bundle_zip = temp_download_dir / str(info.get("asset_name") or "itrack-release.zip")
+            raw_asset_name = str(info.get("asset_name") or "itrack-release.zip")
+            safe_asset_name = Path(raw_asset_name.replace("\\", "/")).name
+            if not safe_asset_name or "/" in safe_asset_name or "\\" in safe_asset_name or ".." in safe_asset_name:
+                safe_asset_name = "itrack-release.zip"
+            bundle_zip = (temp_download_dir / safe_asset_name).resolve()
+            if not bundle_zip.is_relative_to(temp_download_dir.resolve()):
+                raise ValidationError(f"Unsafe release asset filename: '{raw_asset_name}'.")
             req = urllib.request.Request(str(dl_url), headers={"User-Agent": f"itrack/{VERSION}"})
-            with urllib.request.urlopen(req, timeout=30.0) as resp:  # nosec B310
-                bundle_zip.write_bytes(resp.read())
+            try:
+                with urllib.request.urlopen(req, timeout=30.0) as resp:  # nosec B310
+                    bundle_zip.write_bytes(resp.read())
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                raise ValidationError(
+                    f"Failed to download upgrade bundle from '{dl_url}': {exc}",
+                    code="upgrade_download_failed",
+                ) from exc
 
         actual_sha = sha256_file(bundle_zip)
         if effective_sha is not None and actual_sha != effective_sha:
@@ -147,16 +168,28 @@ def apply_upgrade(
             )
 
         with tempfile.TemporaryDirectory(prefix="itrack_upgrade_stage_") as stage_str:
-            stage_dir = Path(stage_str)
-            with zipfile.ZipFile(bundle_zip, "r") as zf:
+            stage_dir = Path(stage_str).resolve()
+            try:
+                zf_cm = zipfile.ZipFile(bundle_zip, "r")
+            except (zipfile.BadZipFile, OSError) as exc:
+                raise ValidationError(
+                    f"Invalid or unreadable iTrack release zip '{bundle_zip.name}': {exc}",
+                    code="invalid_archive",
+                ) from exc
+            with zf_cm as zf:
                 names = zf.namelist()
                 if "itrack/itrack.py" not in names:
                     raise ValidationError("Invalid iTrack release archive: missing 'itrack/itrack.py'.")
                 if not any(n.startswith("itrack/itrack_core-") and n.endswith(".egg") for n in names):
                     raise ValidationError("Invalid iTrack release archive: missing compiled 'itrack_core-*.egg'.")
                 for member in names:
+                    if "\\" in member or member.startswith("/") or member.startswith("\\"):
+                        raise ValidationError(f"Unsafe path in release archive: '{member}'.")
                     member_path = Path(member)
                     if member_path.is_absolute() or ".." in member_path.parts:
+                        raise ValidationError(f"Unsafe path in release archive: '{member}'.")
+                    resolved_target = (stage_dir / member_path).resolve()
+                    if not resolved_target.is_relative_to(stage_dir):
                         raise ValidationError(f"Unsafe path in release archive: '{member}'.")
                 zf.extractall(stage_dir)
 

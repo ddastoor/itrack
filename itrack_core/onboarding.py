@@ -24,8 +24,12 @@ from itrack_core.storage import (
 ONBOARD_BEGIN_MARKER: str = "<!-- BEGIN ITRACK CONTINUATION INSTRUCTIONS -->"
 ONBOARD_END_MARKER: str = "<!-- END ITRACK CONTINUATION INSTRUCTIONS -->"
 _FENCED_BLOCK_RE = re.compile(
-    re.escape(ONBOARD_BEGIN_MARKER) + r".*?" + re.escape(ONBOARD_END_MARKER) + r"\n?",
-    flags=re.DOTALL,
+    r"^[ \t]*"
+    + re.escape(ONBOARD_BEGIN_MARKER)
+    + r"[ \t]*\n?.*?^[ \t]*"
+    + re.escape(ONBOARD_END_MARKER)
+    + r"[ \t]*\n?",
+    flags=re.DOTALL | re.MULTILINE,
 )
 
 
@@ -257,12 +261,26 @@ def install_repo_onboarding(
         fp = Path(f_info["path"])
         fp.parent.mkdir(parents=True, exist_ok=True)
         if fp.is_file():
-            existing = fp.read_text(encoding="utf-8")
+            try:
+                existing = fp.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise ValidationError(
+                    f"Failed to read UTF-8 onboarding file '{f_info['file']}': {exc}"
+                ) from exc
             if _FENCED_BLOCK_RE.search(existing):
                 new_text = _FENCED_BLOCK_RE.sub(lambda _m: block, existing, count=1)
                 action = "unchanged" if new_text == existing else "updated"
+            elif not existing.strip() and fp.suffix.lower() == ".mdc":
+                heading = (
+                    "---\n"
+                    "description: iTrack issue tracker Continuation Mode rules (always active)\n"
+                    "alwaysApply: true\n"
+                    "---\n\n"
+                )
+                new_text = heading + block
+                action = "updated"
             else:
-                sep = "" if not existing.strip() else ("\n" if existing.endswith("\n\n") else ("\n\n" if existing.endswith("\n") else "\n\n"))
+                sep = "" if not existing.strip() else ("\n" if existing.endswith("\n\n") else "\n\n")
                 new_text = existing + sep + block
                 action = "appended"
         else:
@@ -306,7 +324,12 @@ def remove_repo_onboarding(
         if not fp.is_file():
             actions.append({"file": f_info["file"], "path": str(fp), "action": "absent"})
             continue
-        existing = fp.read_text(encoding="utf-8")
+        try:
+            existing = fp.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ValidationError(
+                f"Failed to read UTF-8 onboarding file '{f_info['file']}': {exc}"
+            ) from exc
         if not _FENCED_BLOCK_RE.search(existing):
             actions.append({"file": f_info["file"], "path": str(fp), "action": "not_present"})
             continue

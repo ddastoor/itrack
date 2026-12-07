@@ -186,17 +186,31 @@ def _run_single_hook(
     if action == "desktop_notify":
         try:
             if sys.platform.startswith("linux") and shutil.which("notify-send"):
-                subprocess.run(
-                    ["notify-send", title, body],
+                proc = subprocess.run(
+                    ["notify-send", "--", title, body],
                     check=False,
                     timeout=5,
                     capture_output=True,
                 )
-                return {"hook_id": hook.get("id"), "name": hook.get("name"), "action": action, "dispatched": True, "backend": "notify-send"}
+                return {
+                    "hook_id": hook.get("id"),
+                    "name": hook.get("name"),
+                    "action": action,
+                    "dispatched": proc.returncode == 0,
+                    "exit_code": proc.returncode,
+                    "backend": "notify-send",
+                }
             if sys.platform == "darwin" and shutil.which("osascript"):
                 script = f'display notification {json.dumps(body)} with title {json.dumps(title)}'
-                subprocess.run(["osascript", "-e", script], check=False, timeout=5, capture_output=True)
-                return {"hook_id": hook.get("id"), "name": hook.get("name"), "action": action, "dispatched": True, "backend": "osascript"}
+                proc = subprocess.run(["osascript", "-e", script], check=False, timeout=5, capture_output=True)
+                return {
+                    "hook_id": hook.get("id"),
+                    "name": hook.get("name"),
+                    "action": action,
+                    "dispatched": proc.returncode == 0,
+                    "exit_code": proc.returncode,
+                    "backend": "osascript",
+                }
             return {"hook_id": hook.get("id"), "name": hook.get("name"), "action": action, "dispatched": True, "backend": "noop"}
         except Exception as exc:
             return {"hook_id": hook.get("id"), "name": hook.get("name"), "action": action, "dispatched": False, "error": str(exc)}
@@ -214,13 +228,13 @@ def _run_single_hook(
             env["ITRACK_EVENT_ACTOR"] = actor
             env["ITRACK_EVENT_SUMMARY"] = summary
             env["ITRACK_EVENT_JSON"] = json.dumps(payload, ensure_ascii=False)
-            proc = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=10, check=False)
+            cmd_proc = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=10, check=False)
             return {
                 "hook_id": hook.get("id"),
                 "name": hook.get("name"),
                 "action": action,
-                "dispatched": proc.returncode == 0,
-                "exit_code": proc.returncode,
+                "dispatched": cmd_proc.returncode == 0,
+                "exit_code": cmd_proc.returncode,
             }
         except Exception as exc:
             return {"hook_id": hook.get("id"), "name": hook.get("name"), "action": action, "dispatched": False, "error": str(exc)}

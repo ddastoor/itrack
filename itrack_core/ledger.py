@@ -104,6 +104,7 @@ def sync_ledger(store: IssueStore, *, actor: str | None = None) -> dict[str, Any
         except Exception:
             cur.execute("ROLLBACK;")
             raise
+        store.checkpoint()
     return {
         "ok": True,
         "ledger_path": str(ledger_path),
@@ -145,52 +146,87 @@ def _parse_ledger_records(text: str) -> dict[str, dict[str, dict[str, Any]]]:
         entity = str(obj.get("entity") or "")
         key = str(obj.get("key") or "")
         data = obj.get("data")
-        if entity and isinstance(data, dict):
+        if entity == "meta" and key == "counters" and isinstance(data, list):
+            for c_row in data:
+                if isinstance(c_row, dict) and c_row.get("name"):
+                    parsed.setdefault("__counters__", {})[str(c_row["name"])] = c_row
+        elif entity and isinstance(data, dict):
             parsed.setdefault(entity, {})[key] = data
     return parsed
 
 
 def _apply_records_to_store(store: IssueStore, entities: dict[str, dict[str, dict[str, Any]]]) -> dict[str, int]:
-    """Replay parsed ledger entity maps cleanly into SQLite and rebuild FTS5."""
+    """Replay parsed ledger entity maps cleanly into SQLite and rebuild FTS5 without losing activity_log."""
     counts: dict[str, int] = {}
     with store._lock:
-        cur = store._begin_immediate()
+        # IMPORTANT: In SQLite, PRAGMA foreign_keys MUST be toggled OUTSIDE an active transaction!
+        store._conn.execute("PRAGMA foreign_keys=OFF;")
         try:
-            cur.execute("PRAGMA foreign_keys=OFF;")
-            for table, _ in reversed(_SYNC_TABLES):
-                cur.execute(f"DELETE FROM {table};")
-            cur.execute("DELETE FROM issues_fts;")
+            cur = store._begin_immediate()
+            try:
+                for table, _ in reversed(_SYNC_TABLES):
+                    cur.execute(f"DELETE FROM {table};")
+                cur.execute("DELETE FROM issues_fts;")
 
-            for table, _ in _SYNC_TABLES:
-                table_cols = {r["name"] for r in cur.execute(f"PRAGMA table_info({table});").fetchall()}
-                rows_map = entities.get(table) or {}
-                inserted = 0
-                for _, row_data in sorted(rows_map.items()):
-                    cols = [k for k in row_data if k in table_cols]
-                    if not cols:
-                        continue
-                    ph = ", ".join("?" for _ in cols)
-                    col_sql = ", ".join(cols)
-                    cur.execute(
-                        f"INSERT OR REPLACE INTO {table} ({col_sql}) VALUES ({ph});",
-                        [row_data[c] for c in cols],
-                    )
-                    inserted += 1
-                counts[table] = inserted
+                valid_issues = {int(r["number"]) for r in (entities.get("issues") or {}).values() if r.get("number") is not None}
+                valid_labels = {str(r["name"]) for r in (entities.get("labels") or {}).values() if r.get("name") is not None}
+                valid_assets = {str(r["asset_id"]) for r in (entities.get("assets") or {}).values() if r.get("asset_id") is not None}
+                valid_comments = {int(r["id"]) for r in (entities.get("comments") or {}).values() if r.get("id") is not None}
 
-            max_issue_row = cur.execute("SELECT COALESCE(MAX(number), 0) AS mx FROM issues;").fetchone()
-            max_issue = int(max_issue_row["mx"]) if max_issue_row else 0
-            cur.execute(
-                "INSERT OR REPLACE INTO counters (name, value) VALUES ('issue_number', ?);",
-                (max_issue,),
-            )
-            cur.execute("PRAGMA foreign_keys=ON;")
-            for r in cur.execute("SELECT number FROM issues ORDER BY number ASC;").fetchall():
-                store._sync_fts(cur, int(r["number"]))
-            cur.execute("COMMIT;")
-        except Exception:
-            cur.execute("ROLLBACK;")
-            raise
+                for table, _ in _SYNC_TABLES:
+                    table_cols = {r["name"] for r in cur.execute(f"PRAGMA table_info({table});").fetchall()}
+                    rows_map = entities.get(table) or {}
+                    inserted = 0
+                    for _, raw_row in sorted(rows_map.items()):
+                        row_data = dict(raw_row)
+                        # Guard referential integrity on cross-branch deletes before insert
+                        if table == "issue_labels":
+                            if int(row_data.get("issue_number", -1)) not in valid_issues or str(row_data.get("label_name", "")) not in valid_labels:
+                                continue
+                        elif table == "issue_relationships":
+                            if int(row_data.get("source_number", -1)) not in valid_issues or int(row_data.get("target_number", -1)) not in valid_issues:
+                                continue
+                        elif table in ("comments", "issue_checklists", "issue_commits", "issue_reviews", "issue_verifications"):
+                            if int(row_data.get("issue_number", -1)) not in valid_issues:
+                                continue
+                        elif table == "issue_attachments":
+                            if int(row_data.get("issue_number", -1)) not in valid_issues or str(row_data.get("asset_id", "")) not in valid_assets:
+                                continue
+                            if row_data.get("comment_id") is not None and int(row_data["comment_id"]) not in valid_comments:
+                                row_data["comment_id"] = None
+                        elif table == "issues":
+                            if row_data.get("parent_number") is not None and int(row_data["parent_number"]) not in valid_issues:
+                                row_data["parent_number"] = None
+                            if row_data.get("cloned_from") is not None and int(row_data["cloned_from"]) not in valid_issues:
+                                row_data["cloned_from"] = None
+
+                        cols = [k for k in row_data if k in table_cols]
+                        if not cols:
+                            continue
+                        ph = ", ".join("?" for _ in cols)
+                        col_sql = ", ".join(cols)
+                        cur.execute(
+                            f"INSERT OR REPLACE INTO {table} ({col_sql}) VALUES ({ph});",
+                            [row_data[c] for c in cols],
+                        )
+                        inserted += 1
+                    counts[table] = inserted
+
+                max_issue_row = cur.execute("SELECT COALESCE(MAX(number), 0) AS mx FROM issues;").fetchone()
+                max_issue = int(max_issue_row["mx"]) if max_issue_row else 0
+                saved_counter = int(((entities.get("__counters__") or {}).get("issue_number") or {}).get("value") or 0)
+                cur.execute(
+                    "INSERT OR REPLACE INTO counters (name, value) VALUES ('issue_number', ?);",
+                    (max(max_issue, saved_counter),),
+                )
+                for r in cur.execute("SELECT number FROM issues ORDER BY number ASC;").fetchall():
+                    store._sync_fts(cur, int(r["number"]))
+                cur.execute("COMMIT;")
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+        finally:
+            store._conn.execute("PRAGMA foreign_keys=ON;")
         store.checkpoint()
     return counts
 
@@ -226,32 +262,51 @@ def _merge_entity_maps(
     stats = {"merged_issues": 0, "renumbered_conflicts": 0, "merged_comments": 0}
 
     # Step 1: Detect colliding NEW issue numbers created independently on both branches
+    # Also enforce singleton `repo` invariant when both branches independently created a `repo` issue.
     base_issues = base_map.get("issues") or {}
     ours_issues = ours_map.get("issues") or {}
     theirs_issues = theirs_map.get("issues") or {}
+    ours_repo_num = next(
+        (int(r["number"]) for r in ours_issues.values() if str(r.get("issue_type") or "") == "repo"),
+        None,
+    )
     max_num = max(
         [int(k) for k in (*base_issues.keys(), *ours_issues.keys(), *theirs_issues.keys()) if k.isdigit()] or [0]
     )
     renumber_map: dict[int, int] = {}
+    repo_merge_from: int | None = None
     for k, t_row in sorted(theirs_issues.items(), key=lambda kv: int(kv[0]) if kv[0].isdigit() else 0):
+        t_num = int(k) if k.isdigit() else 0
+        if str(t_row.get("issue_type") or "") == "repo" and ours_repo_num is not None and k not in base_issues:
+            # Collapse theirs's independent singleton repo issue into ours's repo issue number
+            renumber_map[t_num] = ours_repo_num
+            repo_merge_from = t_num
+            continue
         if k not in base_issues and k in ours_issues:
             o_row = ours_issues[k]
             if o_row.get("summary") != t_row.get("summary") or o_row.get("created_at") != t_row.get("created_at"):
                 max_num += 1
-                renumber_map[int(k)] = max_num
+                renumber_map[t_num] = max_num
                 stats["renumbered_conflicts"] += 1
 
-    # Rewrite `theirs_map` issue references if any new issue numbers collided
+    # Rewrite `theirs_map` issue references if any issue numbers collided (including non-colliding children!)
     if renumber_map:
         rewritten_theirs: dict[str, dict[str, dict[str, Any]]] = {}
         for entity, emap in theirs_map.items():
             new_emap: dict[str, dict[str, Any]] = {}
             for key, raw_row in emap.items():
                 row = dict(raw_row)
-                if entity == "issues" and int(row["number"]) in renumber_map:
-                    row["number"] = renumber_map[int(row["number"])]
-                    if row.get("parent_number") in renumber_map:
+                if entity == "issues":
+                    orig_num = int(row["number"])
+                    if repo_merge_from is not None and orig_num == repo_merge_from:
+                        # Drop duplicate repo row; its comments/checklists/etc. are re-homed below to ours_repo_num
+                        continue
+                    if orig_num in renumber_map:
+                        row["number"] = renumber_map[orig_num]
+                    if row.get("parent_number") is not None and int(row["parent_number"]) in renumber_map:
                         row["parent_number"] = renumber_map[int(row["parent_number"])]
+                    if row.get("cloned_from") is not None and int(row["cloned_from"]) in renumber_map:
+                        row["cloned_from"] = renumber_map[int(row["cloned_from"])]
                     key = str(row["number"])
                 elif "issue_number" in row and int(row["issue_number"]) in renumber_map:
                     row["issue_number"] = renumber_map[int(row["issue_number"])]
@@ -270,6 +325,7 @@ def _merge_entity_maps(
         theirs_map = rewritten_theirs
 
     # Step 2: Offset colliding auto-increment IDs for append-only child tables (`comments`, `issue_checklists`, etc.)
+    comment_id_remap: dict[int, int] = {}
     for child_tbl in ("comments", "issue_checklists", "issue_reviews", "issue_verifications", "issue_attachments"):
         b_tbl = base_map.get(child_tbl) or {}
         o_tbl = ours_map.get(child_tbl) or {}
@@ -278,9 +334,16 @@ def _merge_entity_maps(
         re_t: dict[str, dict[str, Any]] = {}
         for k, raw_row in sorted(t_tbl.items(), key=lambda kv: int(kv[0]) if kv[0].isdigit() else 0):
             row = dict(raw_row)
+            if child_tbl == "issue_attachments" and row.get("comment_id") is not None:
+                orig_cid = int(row["comment_id"])
+                if orig_cid in comment_id_remap:
+                    row["comment_id"] = comment_id_remap[orig_cid]
             if k not in b_tbl and k in o_tbl and row != o_tbl[k]:
+                orig_id = int(row["id"]) if str(row.get("id", "")).isdigit() else int(k)
                 max_id += 1
                 row["id"] = max_id
+                if child_tbl == "comments":
+                    comment_id_remap[orig_id] = max_id
                 re_t[str(max_id)] = row
             else:
                 re_t[k] = row
@@ -315,6 +378,35 @@ def _merge_entity_maps(
                 out_tbl[k] = t_tbl[k]
         merged[table] = out_tbl
 
+    # Step 4: Reassign colliding surrogate `id` PKs on natural-key tables so INSERT OR REPLACE never clobbers rows
+    for nat_tbl in ("saved_views", "issue_templates", "issue_relationships", "issue_commits"):
+        tbl_map = merged.get(nat_tbl) or {}
+        used_ids: set[int] = set()
+        max_pk = max([int(r["id"]) for r in tbl_map.values() if r.get("id") is not None] or [0])
+        for k in sorted(tbl_map.keys()):
+            row = dict(tbl_map[k])
+            rid = row.get("id")
+            if rid is not None:
+                rid_int = int(rid)
+                if rid_int in used_ids:
+                    max_pk += 1
+                    row["id"] = max_pk
+                    used_ids.add(max_pk)
+                else:
+                    used_ids.add(rid_int)
+            tbl_map[k] = row
+
+    # Preserve highest issue_number counter across branches
+    max_ctr = max(
+        [
+            int(((m.get("__counters__") or {}).get("issue_number") or {}).get("value") or 0)
+            for m in (base_map, ours_map, theirs_map)
+        ]
+        + [int(r["number"]) for r in (merged.get("issues") or {}).values() if r.get("number") is not None]
+        + [0]
+    )
+    merged["__counters__"] = {"issue_number": {"name": "issue_number", "value": max_ctr}}
+
     stats["merged_issues"] = len(merged.get("issues") or {})
     stats["merged_comments"] = len(merged.get("comments") or {})
     return merged, stats
@@ -347,6 +439,20 @@ def run_three_way_merge(base_path: str | Path, ours_path: str | Path, theirs_pat
                 break
 
     if is_sqlite:
+        # Preserve `ours`'s workspace_id metadata so `.itrack-marker.json` stays aligned
+        ours_meta_rows: list[tuple[str, str]] = []
+        if o_p.is_file() and o_p.stat().st_size >= 16:
+            try:
+                oc = sqlite3.connect(str(o_p))
+                try:
+                    ours_meta_rows = [
+                        (str(r[0]), str(r[1]))
+                        for r in oc.execute("SELECT key, value FROM itrack_meta;").fetchall()
+                    ]
+                finally:
+                    oc.close()
+            except sqlite3.Error:
+                ours_meta_rows = []
         base_map = _load_db_as_entity_map(b_p)
         ours_map = _load_db_as_entity_map(o_p)
         theirs_map = _load_db_as_entity_map(t_p)
@@ -356,10 +462,26 @@ def run_three_way_merge(base_path: str | Path, ours_path: str | Path, theirs_pat
             tmp_store = IssueStore(tmp_data)
             try:
                 _apply_records_to_store(tmp_store, merged)
+                if ours_meta_rows:
+                    with tmp_store._lock:
+                        cur = tmp_store._begin_immediate()
+                        try:
+                            for mk, mv in ours_meta_rows:
+                                cur.execute(
+                                    "INSERT OR REPLACE INTO itrack_meta (key, value) VALUES (?, ?);",
+                                    (mk, mv),
+                                )
+                            cur.execute("COMMIT;")
+                        except Exception:
+                            cur.execute("ROLLBACK;")
+                            raise
                 sync_ledger(tmp_store, actor="merge-driver")
             finally:
                 tmp_store.close()
             shutil.copy2(tmp_data / "itrack.db", o_p)
+            # Remove any stale WAL/SHM sidecars beside target SQLite path so SQLite never replays old WAL frames
+            for suffix in ("-wal", "-shm", "-journal"):
+                Path(f"{o_p}{suffix}").unlink(missing_ok=True)
         return {"ok": True, "mode": "sqlite", "output_path": str(o_p), **stats}
 
     # JSONL ledger merge

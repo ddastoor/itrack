@@ -80,7 +80,7 @@ def _is_issue_unblocked_sql(alias: str = "i") -> str:
         f"JOIN issues b ON b.number = (CASE WHEN r.relation_type = 'blocked_by' THEN r.target_number ELSE r.source_number END) "
         f"WHERE ((r.source_number = {alias}.number AND r.relation_type = 'blocked_by') "
         f"OR (r.target_number = {alias}.number AND r.relation_type = 'blocks')) "
-        "AND b.status NOT IN ('resolved', 'closed', 'canceled'))"
+        "AND b.archived = 0 AND b.status NOT IN ('resolved', 'closed', 'canceled'))"
     )
 
 
@@ -123,25 +123,30 @@ def _compute_critical_path(cur: sqlite3.Cursor, candidate_numbers: set[int]) -> 
 
     memo: dict[int, list[int]] = {}
 
-    def _longest(u: int, visiting: set[int]) -> list[int]:
+    def _longest(u: int, visiting: set[int]) -> tuple[list[int], bool]:
         if u in memo:
-            return memo[u]
+            return memo[u], False
         visiting.add(u)
         best_tail: list[int] = []
+        hit_cycle = False
         for v in sorted(edges.get(u, ())):
             if v in visiting:
+                hit_cycle = True
                 continue
-            cand = _longest(v, visiting)
+            cand, child_cycle = _longest(v, visiting)
+            if child_cycle:
+                hit_cycle = True
             if len(cand) > len(best_tail):
                 best_tail = cand
         visiting.remove(u)
         res = [u, *best_tail]
-        memo[u] = res
-        return res
+        if not hit_cycle:
+            memo[u] = res
+        return res, hit_cycle
 
     best_chain: list[int] = []
     for n in sorted(nodes.keys()):
-        ch = _longest(n, set())
+        ch, _ = _longest(n, set())
         if len(ch) > len(best_chain):
             best_chain = ch
 
@@ -248,7 +253,8 @@ def compute_milestone_rollups(
         SELECT i.number, i.milestone, i.status, i.archived,
                CASE WHEN i.archived = 0 AND i.status = 'open' AND {_is_issue_unblocked_sql('i')} THEN 1 ELSE 0 END AS is_ready
         FROM issues i
-        WHERE i.milestone IS NOT NULL AND TRIM(i.milestone) != '' {archived_sql}
+        WHERE i.milestone IS NOT NULL AND TRIM(i.milestone) != ''
+          AND i.issue_type != '{SINGLETON_REPO_TYPE}' {archived_sql}
         ORDER BY LOWER(i.milestone) ASC, i.number ASC;
         """
     ).fetchall()

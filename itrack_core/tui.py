@@ -396,7 +396,7 @@ class TuiController:
         asset_files = [p for p in self.store.assets_dir.iterdir() if p.is_file()] if self.store.assets_dir.is_dir() else []
         asset_bytes = sum(p.stat().st_size for p in asset_files)
         try:
-            onboard = inspect_repo_onboarding(self.repo_path)
+            onboard = inspect_repo_onboarding(self.repo_path, data_dir=self.store.data_dir)
         except Exception as exc:  # pragma: no cover - defensive fallback
             onboard = {"ok": False, "error": str(exc), "files": []}
         try:
@@ -476,7 +476,7 @@ class TuiController:
             "secrets": secrets_info,
         }
 
-    def _refresh_unified_search(self, *, record_history: bool = False) -> None:
+    def _refresh_unified_search(self, *, record_history: bool = False) -> bool:
         try:
             self.uni_search_data = execute_unified_search(
                 self.store,
@@ -496,8 +496,21 @@ class TuiController:
             items = self.uni_search_data.get("items") or []
             self.uni_search_idx = max(0, min(self.uni_search_idx, len(items) - 1)) if items else 0
             self.uni_search_history = self.store.list_search_history(limit=15)
+            return True
         except ITrackError as err:
+            self.uni_search_data = {
+                "ok": False,
+                "query": self.uni_search_query,
+                "mode": self.uni_search_mode,
+                "total": 0,
+                "items": [],
+                "facets": {},
+                "did_you_mean": [],
+                "error": err.message,
+            }
+            self.uni_search_idx = 0
             self._set_status(f"Search error: {err.message}", "error")
+            return False
 
     def open_issue(self, number: int, *, remember_prev: bool = True) -> None:
         if remember_prev and self.view != "detail":
@@ -562,9 +575,14 @@ class TuiController:
                 self.store.get_issue(num)
                 self.open_issue(num)
             elif kind == "search":
+                prev_query = self.search_query
                 self.search_query = vals.get("query", "").strip()
                 self.issues_idx = 0
-                self.refresh()
+                try:
+                    self.refresh()
+                except ITrackError:
+                    self.search_query = prev_query
+                    raise
                 msg = f"Search filter: '{self.search_query}' ({self.issues_total} match(es))." if self.search_query else "Cleared search filter."
                 self._set_status(msg, "ok")
             elif kind == "filter_label":
@@ -668,7 +686,7 @@ class TuiController:
                     upd_kwargs["due_date"] = None if d_val.lower() in ("none", "clear") else d_val
                 if vals.get("labels", "").strip():
                     l_val = vals["labels"].strip()
-                    upd_kwargs["labels"] = [] if l_val.lower() in ("none", "clear") else normalize_label_list(l_val)
+                    upd_kwargs["set_labels"] = [] if l_val.lower() in ("none", "clear") else normalize_label_list(l_val)
                 updated = self.store.update_issue(num, **upd_kwargs)
                 self.refresh()
                 self._set_status(f"Updated #{updated['number']}.", "ok")
@@ -964,7 +982,11 @@ class TuiController:
                 in_path = Path(vals.get("path", "").strip()).expanduser()
                 if not in_path.is_file():
                     raise ValidationError(f"Import file not found: {in_path}")
-                res = import_issues_json(self.store, in_path.read_text(encoding="utf-8"), actor=self.actor)
+                try:
+                    raw_text = in_path.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError) as exc:
+                    raise ValidationError(f"Failed to read UTF-8 import file '{in_path}': {exc}") from exc
+                res = import_issues_json(self.store, raw_text, actor=self.actor)
                 self.refresh()
                 self._set_status(f"Imported {res.get('imported_count', 0)} issue(s) from {in_path.name}.", "ok")
             elif kind == "similar_search":
@@ -1210,21 +1232,33 @@ class TuiController:
             self._start_prompt("jump_issue", [("number", "Jump to issue #N", "")])
             return True
         if key == "r":
-            self.refresh()
-            self._set_status("Refreshed live data from SQLite.", "ok")
+            try:
+                self.refresh()
+                self._set_status("Refreshed live data from SQLite.", "ok")
+            except ITrackError as err:
+                self._set_status(f"Refresh error: {err.message}", "error")
             return True
         if key in ("1", "2", "3", "4", "5", "6", "7", "8"):
             idx = int(key) - 1
             if idx < len(VALID_TUI_VIEWS):
-                self.switch_view(VALID_TUI_VIEWS[idx])
+                try:
+                    self.switch_view(VALID_TUI_VIEWS[idx])
+                except ITrackError as err:
+                    self._set_status(f"View switch error: {err.message}", "error")
                 return True
         if key in ("TAB", "\t"):
             cur_idx = VALID_TUI_VIEWS.index(self.view)
-            self.switch_view(VALID_TUI_VIEWS[(cur_idx + 1) % len(VALID_TUI_VIEWS)])
+            try:
+                self.switch_view(VALID_TUI_VIEWS[(cur_idx + 1) % len(VALID_TUI_VIEWS)])
+            except ITrackError as err:
+                self._set_status(f"View switch error: {err.message}", "error")
             return True
         if key == "BTAB":
             cur_idx = VALID_TUI_VIEWS.index(self.view)
-            self.switch_view(VALID_TUI_VIEWS[(cur_idx - 1) % len(VALID_TUI_VIEWS)])
+            try:
+                self.switch_view(VALID_TUI_VIEWS[(cur_idx - 1) % len(VALID_TUI_VIEWS)])
+            except ITrackError as err:
+                self._set_status(f"View switch error: {err.message}", "error")
             return True
 
         # View-specific dispatch
@@ -1331,10 +1365,11 @@ class TuiController:
                 self.uni_search_idx = len(items) - 1
             return True
         if key in ("ENTER", "\n", "\r"):
-            if items:
+            if items and 0 <= self.uni_search_idx < len(items):
                 sel = items[self.uni_search_idx]
-                target_num = int(sel["issue_number"] if self.uni_search_mode == "hits" else sel["number"])
-                self.open_issue(target_num)
+                raw_num = sel.get("issue_number") if "issue_number" in sel else sel.get("number")
+                if raw_num is not None:
+                    self.open_issue(int(raw_num))
             return True
         if key in ("/", "e"):
             self._start_prompt("unified_search_query", [("query", "Unified search DSL query", self.uni_search_query)])
@@ -1342,23 +1377,23 @@ class TuiController:
         if key == "m":
             self.uni_search_mode = "hits" if self.uni_search_mode == "grouped" else "grouped"
             self.uni_search_idx = 0
-            self._refresh_unified_search(record_history=False)
-            self._set_status(f"Search mode: {self.uni_search_mode}.", "ok")
+            if self._refresh_unified_search(record_history=False):
+                self._set_status(f"Search mode: {self.uni_search_mode}.", "ok")
             return True
         if key == "x":
             self.uni_search_regex = not self.uni_search_regex
-            self._refresh_unified_search(record_history=False)
-            self._set_status(f"Search regex: {'ON' if self.uni_search_regex else 'OFF'}.", "ok")
+            if self._refresh_unified_search(record_history=False):
+                self._set_status(f"Search regex: {'ON' if self.uni_search_regex else 'OFF'}.", "ok")
             return True
         if key == "z":
             self.uni_search_fuzzy = not self.uni_search_fuzzy
-            self._refresh_unified_search(record_history=False)
-            self._set_status(f"Search fuzzy: {'ON' if self.uni_search_fuzzy else 'OFF'}.", "ok")
+            if self._refresh_unified_search(record_history=False):
+                self._set_status(f"Search fuzzy: {'ON' if self.uni_search_fuzzy else 'OFF'}.", "ok")
             return True
         if key == "E":
             self.uni_search_explain = not self.uni_search_explain
-            self._refresh_unified_search(record_history=False)
-            self._set_status(f"Search explain: {'ON' if self.uni_search_explain else 'OFF'}.", "ok")
+            if self._refresh_unified_search(record_history=False):
+                self._set_status(f"Search explain: {'ON' if self.uni_search_explain else 'OFF'}.", "ok")
             return True
         if key == "t":
             cycle_e: list[str | None] = [None, *VALID_SEARCH_ENTITIES]
@@ -1517,21 +1552,24 @@ class TuiController:
             return True
         if key == "f":
             cycle: list[str | None] = [None, *VALID_STATUSES]
-            self.status_filter = cycle[(cycle.index(self.status_filter) + 1) % len(cycle)]
+            cur_idx_f = cycle.index(self.status_filter) if self.status_filter in cycle else -1
+            self.status_filter = cycle[(cur_idx_f + 1) % len(cycle)]
             self.issues_idx = 0
             self.refresh()
             self._set_status(f"Status filter: {self.status_filter or 'all'} ({self.issues_total} issue(s)).")
             return True
         if key == "P":
             cycle_p: list[str | None] = [None, *VALID_PRIORITIES]
-            self.priority_filter = cycle_p[(cycle_p.index(self.priority_filter) + 1) % len(cycle_p)]
+            cur_idx_p = cycle_p.index(self.priority_filter) if self.priority_filter in cycle_p else -1
+            self.priority_filter = cycle_p[(cur_idx_p + 1) % len(cycle_p)]
             self.issues_idx = 0
             self.refresh()
             self._set_status(f"Priority filter: {self.priority_filter or 'all'} ({self.issues_total} issue(s)).")
             return True
         if key == "t":
             cycle_t: list[str | None] = [None, *VALID_ISSUE_TYPES]
-            self.type_filter = cycle_t[(cycle_t.index(self.type_filter) + 1) % len(cycle_t)]
+            cur_idx_t = cycle_t.index(self.type_filter) if self.type_filter in cycle_t else -1
+            self.type_filter = cycle_t[(cur_idx_t + 1) % len(cycle_t)]
             self.issues_idx = 0
             self.refresh()
             self._set_status(f"Type filter: {self.type_filter or 'all'} ({self.issues_total} issue(s)).")
@@ -1561,7 +1599,7 @@ class TuiController:
             self._set_status(f"Include archived: {'ON' if self.include_archived else 'OFF'} ({self.issues_total} issue(s)).")
             return True
         if key == "s":
-            cur_i = VALID_SORT_FIELDS.index(self.sort_by)
+            cur_i = VALID_SORT_FIELDS.index(self.sort_by) if self.sort_by in VALID_SORT_FIELDS else -1
             self.sort_by = VALID_SORT_FIELDS[(cur_i + 1) % len(VALID_SORT_FIELDS)]
             self.refresh()
             self._set_status(f"Sort: {self.sort_by} ({self.sort_order}).")
@@ -2108,7 +2146,7 @@ class TuiController:
             return True
         if key == "I":
             try:
-                res = install_repo_onboarding(self.repo_path)
+                res = install_repo_onboarding(self.repo_path, data_dir=self.store.data_dir)
                 self.refresh()
                 acts = res.get("actions") or []
                 self._set_status(f"Onboarding updated ({len(acts)} file(s)).", "ok")
@@ -2117,7 +2155,7 @@ class TuiController:
             return True
         if key == "U":
             try:
-                res = remove_repo_onboarding(self.repo_path)
+                res = remove_repo_onboarding(self.repo_path, data_dir=self.store.data_dir)
                 self.refresh()
                 acts = res.get("actions") or []
                 self._set_status(f"Removed onboarding fence ({len(acts)} file(s)).", "ok")
@@ -3114,7 +3152,8 @@ class TuiController:
             item = items[idx]
             is_sel = idx == self.uni_search_idx
             ptr = ">" if is_sel else " "
-            if self.uni_search_mode == "hits":
+            item_is_hit = "issue_number" in item and "entity_type" in item
+            if item_is_hit:
                 ref = f"#{item['issue_number']}"
                 if item.get("entity_display_id") and item["entity_display_id"] != ref:
                     ref += f" {item['entity_display_id']}"
@@ -3126,13 +3165,14 @@ class TuiController:
                 st_style = "selected" if is_sel else _status_style(item.get("issue_status", ""))
             else:
                 mf = ",".join(item.get("matched_fields") or [])
+                disp_id = item.get("display_id") or f"#{item.get('number', '?')}"
                 row1 = (
-                    f"{ptr} {item['display_id']:<5} [{item['status']:<11}|{item['priority']:<8}|{item['issue_type']:<7}] "
-                    f"sc:{item.get('score', 0):<5} {item['summary']}"
+                    f"{ptr} {disp_id:<5} [{item.get('status', ''):<11}|{item.get('priority', ''):<8}|{item.get('issue_type', ''):<7}] "
+                    f"sc:{item.get('score', 0):<5} {item.get('summary', '')}"
                 )
                 top_m = (item.get("matches") or [None])[0]
                 if top_m:
-                    ed = f" {top_m['entity_display_id']}" if top_m.get("entity_display_id") and top_m["entity_display_id"] != item["display_id"] else ""
+                    ed = f" {top_m['entity_display_id']}" if top_m.get("entity_display_id") and top_m["entity_display_id"] != disp_id else ""
                     row2 = f"    -> {top_m['field']}{ed}: {top_m.get('snippet_marked') or top_m.get('snippet') or ''}"
                 else:
                     row2 = f"    matched: {mf or 'filter'}"
