@@ -94,6 +94,28 @@ class TestTwoModeBootstrapAndContinuation:
         assert "Continuation Mode" in install_md
         assert "onboard install" in install_md
         assert "Do **not** add `itrack/` or `itrack-issues/` to the host repo's `.gitignore`" in install_md
+        assert "Persist Caveats, Known Limitations & Forward-Looking Notes as Issue Comments" in install_md
+
+    def test_self_learn_and_continuation_instructions_mandate_persisting_caveats_and_limitations(
+        self, tmp_path: Path
+    ) -> None:
+        sl_json = _run_cli(tmp_path, "--self-learn", "--json")
+        assert sl_json.returncode == 0
+        payload = sl_json.json()
+        rule = payload["rules"].get("persist_caveats_limitations_and_notes", "")
+        assert rule
+        assert "caveats" in rule.lower()
+        assert "known limitations" in rule.lower()
+        assert "### Caveats, Known Limitations & Notes for Future Work" in rule
+        prompt = payload["prompt"]
+        assert "Persist Caveats, Known Limitations & Forward-Looking Notes as Issue Comments" in prompt
+        assert "### Caveats, Known Limitations & Notes for Future Work" in prompt
+        assert "NEVER leave important caveats, known limitations" in prompt
+
+        ob_status = _run_cli(tmp_path, "onboard", "status", "--repo", str(tmp_path), "--json")
+        assert ob_status.returncode == 0
+        snippet = ob_status.json()["snippet"]
+        assert "caveats, known limitations" in snippet.lower()
 
     def test_init_creates_git_safe_gitignore_and_foreign_dir_with_only_gitignore_still_rejected(
         self, tmp_path: Path

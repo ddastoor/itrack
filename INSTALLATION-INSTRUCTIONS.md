@@ -1,9 +1,9 @@
-# iTrack v1.6.0 — Installation & Two-Mode Agent Bootstrap Guide
+# iTrack v1.6.1 — Installation & Two-Mode Agent Bootstrap Guide
 
-This bundle (`itrack-v1.6.0.zip`) provides a self-contained, local-first issue tracker (**iTrack**) with 100% feature parity between its headless CLI (`itrack.py`), built-in stdio MCP server (`itrack.py mcp`), REST API, and optional Web UI (`itrack-server.py`).
+This bundle (`itrack-v1.6.1.zip`) provides a self-contained, local-first issue tracker (**iTrack**) with 100% feature parity between its headless CLI (`itrack.py`), built-in stdio MCP server (`itrack.py mcp`), REST API, and optional Web UI (`itrack-server.py`).
 
 iTrack operates in **two modes**:
-- **Mode 1 — Bootstrap Mode (First-Time Drop-In):** Unpack `itrack-v1.6.0.zip` into `./itrack/` in your host project, start by running **`python3 itrack/itrack.py` with zero arguments** to walk the self-discovery ladder (`itrack.py` -> `--help` -> `--self-learn`), run `python3 itrack/itrack.py --init --json`, install host-repo Continuation Mode instructions (`python3 itrack/itrack.py onboard install --json`), and **check BOTH `./itrack/` and `./itrack-issues/` into the host project's Git repository**.
+- **Mode 1 — Bootstrap Mode (First-Time Drop-In):** Unpack `itrack-v1.6.1.zip` into `./itrack/` in your host project, start by running **`python3 itrack/itrack.py` with zero arguments** to walk the self-discovery ladder (`itrack.py` -> `--help` -> `--self-learn`), run `python3 itrack/itrack.py --init --json`, install host-repo Continuation Mode instructions (`python3 itrack/itrack.py onboard install --json`), and **check BOTH `./itrack/` and `./itrack-issues/` into the host project's Git repository**.
 - **Mode 2 — Continuation Mode (Every New Agent, New Session, or New Machine):** The host repository already contains `./itrack/itrack.py`, `./itrack-issues/`, and fenced Continuation Mode instructions in `AGENTS.md` / `CLAUDE.md`. Any fresh agent inspecting the repo runs **`python3 itrack/itrack.py` with zero arguments first** (`itrack.py` -> `--help` -> `--self-learn`), runs `python3 itrack/itrack.py resume --json` to scan active issues & `[SYNC-POINT]` handoffs, keeps `./itrack/` strictly immutable, and commits updated `./itrack-issues/` state to Git whenever issues/comments/data change.
 
 ---
@@ -16,13 +16,13 @@ iTrack operates in **two modes**:
 | `itrack/itrack.py` | CLI entrypoint (automatically loads `itrack_core-*.egg` and runs on Python stdlib) |
 | `itrack/itrack-server.py` | Local Web UI & REST API HTTP server entrypoint |
 | `itrack/itrack-requirements.txt` | Optional runtime packages for Web UI / HTTP server mode |
-| `itrack/itrack_core-1.6.0-py3.12.egg` | Precompiled sourceless `.pyc` bytecode `.egg` bundle of `itrack_core` (loaded automatically via Python `zipimport`) |
+| `itrack/itrack_core-1.6.1-py3.12.egg` | Precompiled sourceless `.pyc` bytecode `.egg` bundle of `itrack_core` (loaded automatically via Python `zipimport`) |
 
 ---
 
 ## Prerequisites
 
-- **Python `3.10`–`3.13`** (with standard-library `sqlite3` / FTS5 enabled). The bundle ships a precompiled `.egg` (`itrack_core-1.6.0-py3.12.egg` / matching host Python tag) **plus** an embedded `EGG-INFO/universal_core.zlib` fallback loader (`_UniversalEggFinder`), so `itrack.py` and `itrack-server.py` run seamlessly across Python `3.10`, `3.11`, `3.12`, and `3.13` on **Linux, macOS, and Windows**.
+- **Python `3.10`–`3.13`** (with standard-library `sqlite3` / FTS5 enabled). The bundle ships a precompiled `.egg` (`itrack_core-1.6.1-py3.12.egg` / matching host Python tag) **plus** an embedded `EGG-INFO/universal_core.zlib` fallback loader (`_UniversalEggFinder`), so `itrack.py` and `itrack-server.py` run seamlessly across Python `3.10`, `3.11`, `3.12`, and `3.13` on **Linux, macOS, and Windows**.
 - Zero external databases, cloud credentials, or network access required.
 
 ---
@@ -30,12 +30,12 @@ iTrack operates in **two modes**:
 ## Mode 1 — Bootstrap Procedure (6 Steps)
 
 ### Step 1 — Unpack Into the Target Project & Keep Tracked in Git
-Download `itrack-v1.6.0.zip` from `ddastoor/itrack` Releases and extract it in the target project's root directory (this creates `./itrack/`):
+Download `itrack-v1.6.1.zip` from `ddastoor/itrack` Releases and extract it in the target project's root directory (this creates `./itrack/`):
 
 ```bash
 gh release download --repo ddastoor/itrack --pattern 'itrack-v*.zip' --dir .
-unzip -o itrack-v1.6.0.zip
-rm -f itrack-v1.6.0.zip
+unzip -o itrack-v1.6.1.zip
+rm -f itrack-v1.6.1.zip
 ```
 
 **Important Checked-In Repo Philosophy:** Once dropped into a host project, **BOTH `./itrack/` AND `./itrack-issues/` MUST be checked into the host project's Git repository** as part of the project so every teammate, machine, and future AI agent session inherits the exact tracker runtime and database. Do **not** add `itrack/` or `itrack-issues/` to the host repo's `.gitignore` (only ignore optional `.venv-itrack/`; ephemeral server/WAL runtime files inside `itrack-issues/` are automatically ignored by `itrack-issues/.gitignore` created during `--init`).
@@ -184,8 +184,9 @@ When a new AI agent opens a repository that already has `./itrack/itrack.py` and
 7. **Update Progress via Comments, Checklists, Commits & Ticket Lifecycle Status:** Keep every active ticket accurate by checking off `checklist` items, linking Git commits (`Refs #N` / `Fixes #N` / `Closes #N` + `git-sync`), adding/editing/appending progress comments (`comment add`, `comment edit`, `comment append`) with logs, screenshots, or files (`--attach`, `--image`, `attachment add`) as needed, AND transitioning the ticket's lifecycle status (`open`, `in_progress`, `in_review`, `blocked`, `on_hold`, `resolved`, `closed`, `canceled`) via `status`, `close`, `reopen`, or `--status`.
 8. **Respect Disk Space Constraints & Exercise Proper Discretion:** Do **not** go overboard adding excessive progress comments, screenshots, or attachments that consume unnecessary disk space. Exercise proper discretion on when to add a new comment vs. edit/append an existing comment vs. skip commenting, when to upload screenshots or attachments, and which issue type best fits the work.
 9. **Abrupt Interruption / End-of-Day `[SYNC-POINT]`, Next-Session `resume`, & Exact Git/Release Traceability:** Whenever a change finishes, a meaningful sync point is reached, OR ongoing work is paused/interrupted (user stops for the day, machine restart, handoff), post a **new chronological `[SYNC-POINT]` comment** (never overwriting past commit checkpoints) on every ongoing issue capturing: (1) completed work, (2) exact files/uncommitted changes + `--auto-git` full 40-char commit SHA, branch, and GitHub release tag/status (`--release-tag` / `--release-status`), (3) verification state, (4) exact next step to resume, and (5) blockers/open questions; keep ongoing issues `in_progress` (or `on_hold` only if explicitly parked); and commit `itrack-issues/` cleanly. On the next session, immediately run `itrack.py resume --json` to scan all active issues & `[SYNC-POINT]` comments, present a resume briefing, and confirm before resuming.
-10. **Host-Project Testing Tooling:** When onboarding onto a host project, detect its stack (Web/browser, Android, Python, Node/TS, etc.), identify missing unit/UI/platform testing tools, and prompt the user with a concise setup plan (or install automatically when pre-authorized / lightweight project-local dev deps), tracking the harness setup in iTrack.
-11. **Do NOT Modify iTrack Source Code At All:** Never change, edit, patch, or touch any source code, entrypoints (`itrack.py`, `itrack-server.py`), or packaged `itrack_core` files of this iTrack system at all—treat iTrack strictly as an immutable tool and interact with it only via `itrack.py` CLI commands.
+10. **Persist Caveats, Known Limitations & Forward-Looking Notes as Issue Comments:** Anything noteworthy you tell the human user in chat—caveats, known limitations, non-obvious edge cases, config/environment gotchas, design trade-offs, or hints for taking the work forward—MUST also be persisted as a comment on that issue (bundled under `### Caveats, Known Limitations & Notes for Future Work` inside the milestone/`[SYNC-POINT]` comment or as a concise mid-task comment; skip boilerplate when no caveats exist).
+11. **Host-Project Testing Tooling:** When onboarding onto a host project, detect its stack (Web/browser, Android, Python, Node/TS, etc.), identify missing unit/UI/platform testing tools, and prompt the user with a concise setup plan (or install automatically when pre-authorized / lightweight project-local dev deps), tracking the harness setup in iTrack.
+12. **Do NOT Modify iTrack Source Code At All:** Never change, edit, patch, or touch any source code, entrypoints (`itrack.py`, `itrack-server.py`), or packaged `itrack_core` files of this iTrack system at all—treat iTrack strictly as an immutable tool and interact with it only via `itrack.py` CLI commands.
 
 ---
 
@@ -195,6 +196,6 @@ To regenerate the compiled `.egg` release archive from the source repository:
 
 ```bash
 python3 scripts/build_release.py
-# Outputs dist/itrack-v1.6.0.zip with itrack_core compiled to sourceless .pyc inside itrack_core-1.6.0-py3.12.egg
+# Outputs dist/itrack-v1.6.1.zip with itrack_core compiled to sourceless .pyc inside itrack_core-1.6.1-py3.12.egg
 # Pass --publish --repo ddastoor/itrack to upload to GitHub Releases.
 ```
