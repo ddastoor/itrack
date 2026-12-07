@@ -211,6 +211,12 @@ def run_workspace_gc(
     vacuumed = False
 
     if not dry_run:
+        from .backups import create_backup
+
+        try:
+            create_backup(store, reason="pre-gc", actor=actor)
+        except Exception:
+            pass
         paths_to_unlink: list[Path] = []
         with store._lock:
             cur = store._begin_immediate()
@@ -400,6 +406,31 @@ def run_workspace_doctor(
                 _add("git_commit_links", "warn", f"{len(unlinked)} unlinked git commit reference(s); run `itrack.py git-sync`.", unlinked[:10])
         except Exception:
             _add("git_commit_links", "ok", "Git commit scan skipped.")
+
+    # 11. Secret / Credential Leak Audit (#1)
+    from .secrets_guard import scan_workspace_for_secrets
+
+    sec = scan_workspace_for_secrets(store)
+    if sec["clean"]:
+        _add("secrets_audit", "ok", f"No high-confidence secrets detected across {sec['scanned_entities']} scanned entity(s).")
+    else:
+        _add(
+            "secrets_audit",
+            "error",
+            f"Detected {sec['finding_count']} potential secret/credential finding(s); run `itrack.py secrets scan` to inspect.",
+            {"finding_count": sec["finding_count"], "sample": sec["findings"][:5]},
+        )
+
+    # 12. Local Rolling Backups (#3)
+    from .backups import list_backups
+
+    bks = list_backups(store)
+    _add(
+        "local_backups",
+        "ok",
+        f"{bks['total']} local SQLite backup(s) stored in gitignored .backups/ ({bks['total_bytes']} bytes).",
+        {"total": bks["total"], "total_bytes": bks["total_bytes"]},
+    )
 
     ok_count = sum(1 for c in checks if c["status"] == "ok")
     error_count = sum(1 for c in checks if c["status"] == "error")

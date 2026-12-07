@@ -84,6 +84,157 @@ def _is_issue_unblocked_sql(alias: str = "i") -> str:
     )
 
 
+def _compute_critical_path(cur: sqlite3.Cursor, candidate_numbers: set[int]) -> dict[str, Any]:
+    """Compute the longest directed blocking chain (critical path) among non-done issues in `candidate_numbers`."""
+    if not candidate_numbers:
+        return {"length": 0, "head_blocker": None, "chain": [], "nodes": []}
+    ph = ", ".join("?" for _ in candidate_numbers)
+    done_ph = ", ".join(f"'{s}'" for s in DONE_STATUSES)
+    open_rows = cur.execute(
+        f"""
+        SELECT number, summary, status, priority, assignee, issue_type
+        FROM issues
+        WHERE number IN ({ph}) AND archived = 0 AND issue_type != '{SINGLETON_REPO_TYPE}'
+          AND status NOT IN ({done_ph});
+        """,
+        list(candidate_numbers),
+    ).fetchall()
+    nodes = {int(r["number"]): r for r in open_rows}
+    if not nodes:
+        return {"length": 0, "head_blocker": None, "chain": [], "nodes": []}
+
+    edges: dict[int, set[int]] = {n: set() for n in nodes}
+    rel_rows = cur.execute(
+        f"""
+        SELECT source_number, relation_type, target_number
+        FROM issue_relationships
+        WHERE relation_type IN ('blocks', 'blocked_by')
+          AND source_number IN ({ph}) AND target_number IN ({ph});
+        """,
+        [*candidate_numbers, *candidate_numbers],
+    ).fetchall()
+    for rr in rel_rows:
+        src = int(rr["source_number"])
+        tgt = int(rr["target_number"])
+        rtype = str(rr["relation_type"])
+        blocker, blocked = (src, tgt) if rtype == "blocks" else (tgt, src)
+        if blocker in nodes and blocked in nodes and blocker != blocked:
+            edges[blocker].add(blocked)
+
+    memo: dict[int, list[int]] = {}
+
+    def _longest(u: int, visiting: set[int]) -> list[int]:
+        if u in memo:
+            return memo[u]
+        visiting.add(u)
+        best_tail: list[int] = []
+        for v in sorted(edges.get(u, ())):
+            if v in visiting:
+                continue
+            cand = _longest(v, visiting)
+            if len(cand) > len(best_tail):
+                best_tail = cand
+        visiting.remove(u)
+        res = [u, *best_tail]
+        memo[u] = res
+        return res
+
+    best_chain: list[int] = []
+    for n in sorted(nodes.keys()):
+        ch = _longest(n, set())
+        if len(ch) > len(best_chain):
+            best_chain = ch
+
+    if len(best_chain) <= 1 and not any(edges.values()):
+        # No dependency edges; still report highest-priority open item as single-node head if any
+        best_chain = []
+
+    chain_items = [
+        {
+            "number": n,
+            "display_id": f"#{n}",
+            "summary": str(nodes[n]["summary"]),
+            "status": str(nodes[n]["status"]),
+            "priority": str(nodes[n]["priority"]),
+            "assignee": nodes[n]["assignee"],
+            "blocks_count": len(edges.get(n, ())),
+        }
+        for n in best_chain
+    ]
+    return {
+        "length": len(chain_items),
+        "head_blocker": chain_items[0] if chain_items else None,
+        "chain": chain_items,
+        "nodes": chain_items,
+    }
+
+
+def _compute_time_in_status(
+    issue_map: dict[int, sqlite3.Row],
+    activity_rows: list[sqlite3.Row],
+    now_dt: dt.datetime,
+) -> dict[str, Any]:
+    """Reconstruct hours spent in each workflow status from issue creation + activity_log status transitions."""
+    transitions_by_issue: dict[int, list[tuple[dt.datetime, str | None, str]]] = {n: [] for n in issue_map}
+    for ev in activity_rows:
+        inum = int(ev["issue_number"])
+        if inum not in transitions_by_issue:
+            continue
+        ev_dt = _parse_utc(ev["created_at"])
+        if ev_dt is None:
+            continue
+        try:
+            changes = json.loads(ev["changes_json"] or "[]")
+        except Exception:
+            changes = []
+        for ch in changes:
+            if isinstance(ch, dict) and ch.get("field") == "status" and ch.get("new"):
+                transitions_by_issue[inum].append((ev_dt, ch.get("old"), str(ch.get("new"))))
+
+    durations_by_status: dict[str, list[float]] = {st: [] for st in VALID_STATUSES}
+    for inum, row in issue_map.items():
+        created_dt = _parse_utc(row["created_at"])
+        if created_dt is None:
+            continue
+        trs = sorted(transitions_by_issue.get(inum, []), key=lambda x: x[0])
+        cur_status = str(trs[0][1]) if (trs and trs[0][1] in VALID_STATUSES) else (str(trs[0][2]) if trs else str(row["status"]))
+        cur_t = created_dt
+        for ev_dt, old_s, new_s in trs:
+            if old_s is None:
+                cur_status = new_s
+                cur_t = ev_dt
+                continue
+            if ev_dt >= cur_t and cur_status in durations_by_status:
+                durations_by_status[cur_status].append((ev_dt - cur_t).total_seconds() / 3600.0)
+            cur_status = new_s
+            cur_t = ev_dt
+        # Add active interval up to now for non-terminal statuses
+        if cur_status not in TERMINAL_STATUSES and now_dt >= cur_t and cur_status in durations_by_status:
+            durations_by_status[cur_status].append((now_dt - cur_t).total_seconds() / 3600.0)
+
+    by_status: dict[str, dict[str, Any]] = {}
+    bottleneck_status: str | None = None
+    bottleneck_avg = -1.0
+    for st in VALID_STATUSES:
+        vals = sorted(durations_by_status[st])
+        if not vals:
+            by_status[st] = {"samples": 0, "avg_hours": None, "p90_hours": None, "max_hours": None}
+            continue
+        avg_h = round(sum(vals) / len(vals), 2)
+        p90_idx = min(len(vals) - 1, int(0.9 * (len(vals) - 1)))
+        by_status[st] = {
+            "samples": len(vals),
+            "avg_hours": avg_h,
+            "p90_hours": round(vals[p90_idx], 2),
+            "max_hours": round(vals[-1], 2),
+        }
+        if st not in DONE_STATUSES and avg_h > bottleneck_avg:
+            bottleneck_avg = avg_h
+            bottleneck_status = st
+
+    return {"bottleneck_status": bottleneck_status, "by_status": by_status}
+
+
 def compute_milestone_rollups(
     conn: sqlite3.Connection,
     *,
@@ -137,17 +288,24 @@ def compute_milestone_rollups(
         b["checklist_done"] += c_done
 
     out: list[dict[str, Any]] = []
+    nums_by_ms: dict[str, set[int]] = {}
+    for r in rows:
+        ms = str(r["milestone"]).strip()
+        nums_by_ms.setdefault(ms, set()).add(int(r["number"]))
+
     for ms in sorted(buckets.keys(), key=lambda s: (s.lower(), s)):
         b = buckets[ms]
         completed_issues = sum(b[st] for st in DONE_STATUSES)
         pct = round((completed_issues / b["total"]) * 100.0, 1) if b["total"] else 0.0
         cl_pct = round((b["checklist_done"] / b["checklist_total"]) * 100.0, 1) if b["checklist_total"] else 0.0
+        cp = _compute_critical_path(cur, nums_by_ms.get(ms, set()))
         out.append(
             {
                 **b,
                 "completed_issues": completed_issues,
                 "completion_pct": pct,
                 "checklist_completion_pct": cl_pct,
+                "critical_path": cp,
             }
         )
     return out
@@ -357,6 +515,8 @@ def compute_workspace_stats(
         milestones = compute_milestone_rollups(store._conn, include_archived=include_archived)
         if clean_milestone is not None:
             milestones = [m for m in milestones if m["milestone"] == clean_milestone]
+        time_in_status = _compute_time_in_status(issue_map, act_rows, now_dt)
+        workspace_critical_path = _compute_critical_path(cur, set(issue_numbers))
 
     by_actor = sorted(
         actor_stats.values(),
@@ -385,6 +545,8 @@ def compute_workspace_stats(
             "completion_pct": round((cl_done / cl_total) * 100.0, 1) if cl_total else 0.0,
         },
         "milestones": milestones,
+        "time_in_status": time_in_status,
+        "workspace_critical_path": workspace_critical_path,
         "actor_throughput": {
             "human_events": human_events,
             "agent_events": agent_events,

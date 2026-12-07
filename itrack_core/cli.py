@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Literal, NoReturn, cast
 
 from itrack_core.analytics import compute_workspace_stats
+from itrack_core.backups import create_backup, list_backups, prune_backups, restore_backup
 from itrack_core.changelog import generate_changelog
 from itrack_core.context_packer import pack_compact_issue_context
 from itrack_core.discovery import (
@@ -38,7 +39,14 @@ from itrack_core.git_tracker import (
     install_git_hook,
     remove_git_hook,
     resolve_comment_traceability_with_git,
+    run_pre_commit_check,
     sync_repo_commits,
+)
+from itrack_core.hooks import (
+    add_local_hook,
+    list_local_hooks,
+    remove_local_hook,
+    test_local_hook,
 )
 from itrack_core.ledger import (
     get_ledger_status,
@@ -53,6 +61,7 @@ from itrack_core.maintenance import run_workspace_doctor, run_workspace_gc
 from itrack_core.mcp_server import get_mcp_tools_manifest, run_mcp_stdio_server
 from itrack_core.models import (
     ConflictError,
+    DEFAULT_BACKUP_KEEP,
     DEFAULT_DISPLAY_MODE,
     DEFAULT_TUI_VIEW,
     FEATURES_CATALOG,
@@ -62,6 +71,7 @@ from itrack_core.models import (
     VALID_COMMENT_TAGS,
     VALID_DISPLAY_MODES,
     VALID_EXPORT_FORMATS,
+    VALID_HOOK_ACTIONS,
     VALID_ISSUE_TYPES,
     VALID_REMOTE_PROVIDERS,
     VALID_STATUSES,
@@ -84,6 +94,7 @@ from itrack_core.onboarding import (
 from itrack_core.remote_sync import get_remote_status, pull_remote_issues, push_remote_issue
 from itrack_core.richtext import detect_caller_surface, render_rich_html_for_cli
 from itrack_core.search_engine import SEARCH_SYNTAX_GUIDE, execute_unified_search
+from itrack_core.secrets_guard import scan_workspace_for_secrets
 from itrack_core.similarity import find_similar_issues
 from itrack_core.upgrader import apply_upgrade, check_for_upgrade
 from itrack_core.server_ctl import (
@@ -221,6 +232,8 @@ def _add_issue_create_args(
     parser.add_argument("--check-duplicates", action="store_true", help="Warn with ranked similar/duplicate issues after creating.")
     parser.add_argument("--fail-on-duplicate", action="store_true", help="Abort creation if a high-confidence duplicate exists (unless --force).")
     parser.add_argument("--force", action="store_true", help="Override --fail-on-duplicate warning.")
+    parser.add_argument("--allow-secrets", action="store_true", help="Allow high-confidence credentials/secrets instead of blocking.")
+    parser.add_argument("--redact-secrets", action="store_true", help="Automatically redact detected secrets as [REDACTED:<KIND>] before saving.")
 
 
 def _add_comment_body_and_media_args(
@@ -266,6 +279,8 @@ def _add_comment_body_and_media_args(
         help=f"Attach first-class typed comment tag (repeatable or CSV: {'|'.join(VALID_COMMENT_TAGS)}).",
     )
     parser.add_argument("--repo", dest="git_repo", default=None, help="Optional local git repo path for --auto-git / GitHub URL derivation.")
+    parser.add_argument("--allow-secrets", action="store_true", help="Allow high-confidence credentials/secrets instead of blocking.")
+    parser.add_argument("--redact-secrets", action="store_true", help="Automatically redact detected secrets as [REDACTED:<KIND>] before saving.")
     if include_remove_attachment:
         parser.add_argument(
             "--remove-attachment",
@@ -396,6 +411,9 @@ def _register_issue_subcommands(
     p_edit.add_argument("--require-checklist-complete", action="store_true", help="Close gate: fail when closing if any checklist item is unchecked.")
     p_edit.add_argument("--require-green-verify", action="store_true", help="Close gate: fail when closing unless latest verification passed.")
     p_edit.add_argument("--require-approved", action="store_true", help="Close gate: fail when closing unless review state is approved.")
+    p_edit.add_argument("--expected-updated-at", default=None, help="Optimistic concurrency guard: abort with stale_version conflict if updated_at changed.")
+    p_edit.add_argument("--allow-secrets", action="store_true", help="Allow high-confidence credentials/secrets instead of blocking.")
+    p_edit.add_argument("--redact-secrets", action="store_true", help="Automatically redact detected secrets as [REDACTED:<KIND>] before saving.")
     p_edit.set_defaults(_handler="edit")
 
     # status
@@ -408,6 +426,7 @@ def _register_issue_subcommands(
     p_status.add_argument("--require-checklist-complete", action="store_true", help="Close gate: require all checklist items checked.")
     p_status.add_argument("--require-green-verify", action="store_true", help="Close gate: require latest verification exit_code=0.")
     p_status.add_argument("--require-approved", action="store_true", help="Close gate: require review state approved.")
+    p_status.add_argument("--expected-updated-at", default=None, help="Optimistic concurrency guard: abort with stale_version conflict if updated_at changed.")
     p_status.set_defaults(_handler="status")
 
     # type
@@ -417,6 +436,7 @@ def _register_issue_subcommands(
         "issue_type",
         help=f"Target issue type ({'|'.join(VALID_ISSUE_TYPES)}).",
     )
+    p_type.add_argument("--expected-updated-at", default=None, help="Optimistic concurrency guard: abort with stale_version conflict if updated_at changed.")
     p_type.set_defaults(_handler="type")
 
     # close / reopen / archive / restore
@@ -690,6 +710,8 @@ def build_parser() -> _ITrackArgumentParser:
     p_att_add.add_argument("file_path", help="Local file path to attach.")
     p_att_add.add_argument("--description", default="", help="Optional attachment description.")
     p_att_add.add_argument("--comment-id", default=None, help="Optional comment ID to scope attachment.")
+    p_att_add.add_argument("--allow-secrets", action="store_true", help="Allow high-confidence secrets in text attachments.")
+    p_att_add.add_argument("--redact-secrets", action="store_true", help="Auto-redact detected secrets in UTF-8 text attachments.")
     p_att_add.set_defaults(_handler="attachment_add")
 
     p_att_list = att_sub.add_parser("list", parents=[global_parent], help="List attachments on an issue or comment.")
@@ -882,11 +904,15 @@ def build_parser() -> _ITrackArgumentParser:
     p_ver_rec.add_argument("--duration-ms", type=int, default=None, help="Run duration in milliseconds.")
     p_ver_rec.add_argument("--commit-sha", default=None, help="Optional git commit SHA verified.")
     p_ver_rec.add_argument("--excerpt", default="", help="Optional output excerpt.")
+    p_ver_rec.add_argument("--allow-secrets", action="store_true", help="Allow high-confidence secrets in verification command/excerpt.")
+    p_ver_rec.add_argument("--redact-secrets", action="store_true", help="Auto-redact detected secrets in verification command/excerpt.")
     p_ver_rec.set_defaults(_handler="verify_record")
     p_ver_run = ver_sub.add_parser("run", parents=[global_parent], help="Execute a shell command and record its exit code, duration, SHA & excerpt on an issue.")
     p_ver_run.add_argument("issue_number", help="Issue number.")
     p_ver_run.add_argument("--cmd", required=True, help="Command string to execute.")
     p_ver_run.add_argument("--timeout", type=float, default=300.0, help="Command timeout in seconds (default: 300).")
+    p_ver_run.add_argument("--allow-secrets", action="store_true", help="Allow high-confidence secrets in captured output excerpt.")
+    p_ver_run.add_argument("--redact-secrets", action="store_true", help="Auto-redact detected secrets in captured output excerpt.")
     p_ver_run.set_defaults(_handler="verify_run")
     p_ver_ls = ver_sub.add_parser("list", parents=[global_parent], help="List recorded verification runs on an issue.")
     p_ver_ls.add_argument("issue_number", help="Issue number.")
@@ -1182,13 +1208,81 @@ def build_parser() -> _ITrackArgumentParser:
     p_git_sync.add_argument("--limit", type=int, default=100, help="Max commits to scan (default: 100).")
     p_git_sync.set_defaults(_handler="git_sync")
 
-    p_git_hook = subparsers.add_parser("git-hook", parents=[global_parent], help="Manage non-destructive post-commit git-sync hook.")
+    p_git_hook = subparsers.add_parser("git-hook", parents=[global_parent], help="Manage non-destructive post-commit (git-sync) and pre-commit (WAL+ledger+secrets) hooks.")
     gh_sub = p_git_hook.add_subparsers(dest="git_hook_action", metavar="<install|status|remove>")
     for act in ("install", "status", "remove"):
-        p_gh_act = gh_sub.add_parser(act, parents=[global_parent], help=f"{act.title()} iTrack post-commit hook.")
+        p_gh_act = gh_sub.add_parser(act, parents=[global_parent], help=f"{act.title()} iTrack post-commit and pre-commit hooks.")
         p_gh_act.add_argument("--repo", default=None, help="Path to git repository (default: current directory).")
+        if act == "install":
+            p_gh_act.add_argument(
+                "--no-pre-commit",
+                action="store_true",
+                help="Skip installing the fenced pre-commit WAL/ledger/secrets guard hook (post-commit only).",
+            )
         p_gh_act.set_defaults(_handler=f"git_hook_{act}")
     p_git_hook.set_defaults(_handler="git_hook_help")
+
+    # v2.2.0: Pre-commit WAL + Ledger + Secrets Guard
+    p_pcc = subparsers.add_parser(
+        "pre-commit-check",
+        parents=[global_parent],
+        help="Run pre-commit WAL checkpoint, ledger.jsonl sync, integrity check, and secret leak scan.",
+    )
+    p_pcc.add_argument("--repo", default=None, help="Path to git repository (default: current directory).")
+    p_pcc.add_argument("--stage-ledger", action="store_true", help="Auto-stage itrack-issues/ledger.jsonl when data dir changes are staged.")
+    p_pcc.add_argument("--no-secrets-check", action="store_true", help="Skip scanning workspace for leaked secrets.")
+    p_pcc.set_defaults(_handler="pre_commit_check")
+
+    # v2.2.0: "Needs My Attention" Inbox
+    p_inbox = subparsers.add_parser(
+        "inbox",
+        parents=[global_parent],
+        help="Show prioritized 'Needs My Attention' feed: pending reviews, failed verifications, stale claims, @mentions & blocked issues.",
+    )
+    p_inbox.add_argument("--for", dest="inbox_actor", default=None, help="Filter @mentions and actor focus to this handle (defaults to --actor).")
+    p_inbox.add_argument("--limit", type=int, default=50, help="Maximum prioritized items to return (default: 50).")
+    p_inbox.set_defaults(_handler="inbox")
+
+    # v2.2.0: Secret / Credential Leak Guard Scanner
+    p_sec = subparsers.add_parser("secrets", parents=[global_parent], help="Scan workspace issues, comments, and verifications for leaked credentials/secrets.")
+    sec_sub = p_sec.add_subparsers(dest="secrets_action", metavar="<scan>")
+    sec_sub.add_parser("scan", parents=[global_parent], help="Scan the workspace for high-confidence leaked secrets.").set_defaults(_handler="secrets_scan")
+    p_sec.set_defaults(_handler="secrets_help")
+
+    # v2.2.0: Rolling Auto-Backups & Restore
+    p_bak = subparsers.add_parser("backup", parents=[global_parent], help="Manage rolling SQLite Online Backups in gitignored itrack-issues/.backups/.")
+    bak_sub = p_bak.add_subparsers(dest="backup_action", metavar="<create|list|restore|prune>")
+    p_bak_cr = bak_sub.add_parser("create", parents=[global_parent], help="Create a consistent SQLite online backup snapshot.")
+    p_bak_cr.add_argument("--reason", default="manual", help="Short backup reason tag (default: manual).")
+    p_bak_cr.add_argument("--keep", type=int, default=DEFAULT_BACKUP_KEEP, help=f"Retention count for rolling backups (default: {DEFAULT_BACKUP_KEEP}).")
+    p_bak_cr.set_defaults(_handler="backup_create")
+    bak_sub.add_parser("list", parents=[global_parent], help="List available local backups (newest first).").set_defaults(_handler="backup_list")
+    p_bak_res = bak_sub.add_parser("restore", parents=[global_parent], help="Restore SQLite database from a backup ID/filename (or 'latest').")
+    p_bak_res.add_argument("backup_ref", nargs="?", default="latest", help="Backup ID, filename, or 'latest' (default: latest).")
+    p_bak_res.set_defaults(_handler="backup_restore")
+    p_bak_pr = bak_sub.add_parser("prune", parents=[global_parent], help="Prune oldest local backups beyond --keep.")
+    p_bak_pr.add_argument("--keep", type=int, default=DEFAULT_BACKUP_KEEP, help=f"Backups to retain (default: {DEFAULT_BACKUP_KEEP}).")
+    p_bak_pr.set_defaults(_handler="backup_prune")
+    p_bak.set_defaults(_handler="backup_help")
+
+    # v2.2.0: Machine-Local Event Hooks / Notifications (gitignored local-hooks.json)
+    p_hk = subparsers.add_parser("hook", parents=[global_parent], help="Manage machine-local event hooks in gitignored itrack-issues/local-hooks.json.")
+    hk_sub = p_hk.add_subparsers(dest="hook_action_cmd", metavar="<list|add|remove|test>")
+    hk_sub.add_parser("list", parents=[global_parent], help="List configured local event hooks.").set_defaults(_handler="hook_list")
+    p_hk_add = hk_sub.add_parser("add", parents=[global_parent], help="Add a local event hook (desktop_notify|log_file|command).")
+    p_hk_add.add_argument("--name", required=True, help="Hook display name.")
+    p_hk_add.add_argument("--events", required=True, help="Comma-separated event types (or '*'), e.g. review_requested,verification_failed,issue_blocked.")
+    p_hk_add.add_argument("--action", dest="hook_action_type", required=True, help=f"Hook action ({'|'.join(VALID_HOOK_ACTIONS)}).")
+    p_hk_add.add_argument("--target", default="", help="Log file path (for log_file) or local command argv (for command).")
+    p_hk_add.set_defaults(_handler="hook_add")
+    p_hk_rem = hk_sub.add_parser("remove", parents=[global_parent], help="Remove a local event hook by ID or name.")
+    p_hk_rem.add_argument("hook_ref", help="Hook ID or name.")
+    p_hk_rem.set_defaults(_handler="hook_remove")
+    p_hk_tst = hk_sub.add_parser("test", parents=[global_parent], help="Test-fire a configured local event hook with a synthetic event.")
+    p_hk_tst.add_argument("hook_ref", help="Hook ID or name.")
+    p_hk_tst.add_argument("--dry-run", action="store_true", help="Validate hook without executing action.")
+    p_hk_tst.set_defaults(_handler="hook_test")
+    p_hk.set_defaults(_handler="hook_help")
 
     p_commit = subparsers.add_parser("commit", parents=[global_parent], help="Manage git commit links on issues.")
     cm_sub = p_commit.add_subparsers(dest="commit_action", metavar="<list|link|unlink>")
@@ -1438,6 +1532,8 @@ def _attach_files_to_issue(
     comment_id: int | None = None,
     actor: str | None = None,
     preloaded: Sequence[tuple[Path, bytes]] | None = None,
+    allow_secrets: bool = False,
+    redact_secrets: bool = False,
 ) -> list[dict[str, Any]]:
     items = list(preloaded) if preloaded is not None else _validate_readable_files(file_paths, label="Attachment")
     attached: list[dict[str, Any]] = []
@@ -1449,6 +1545,8 @@ def _attach_files_to_issue(
                 p.name,
                 comment_id=comment_id,
                 actor=actor,
+                allow_secrets=allow_secrets,
+                redact_secrets=redact_secrets,
             )
         )
     return attached
@@ -1978,6 +2076,8 @@ def _finalize_comment_attachments_and_status(
     preloaded_atts: Sequence[tuple[Path, bytes]],
     eff_actor: str,
     target_status: str | None,
+    allow_secrets: bool = False,
+    redact_secrets: bool = False,
 ) -> dict[str, Any]:
     for att_id in rem_att_ids:
         store.remove_attachment(
@@ -1994,6 +2094,8 @@ def _finalize_comment_attachments_and_status(
             comment_id=cmt["id"],
             actor=eff_actor,
             preloaded=preloaded_atts,
+            allow_secrets=allow_secrets,
+            redact_secrets=redact_secrets,
         )
     if rem_att_ids or preloaded_atts:
         cmt = store.get_comment(issue_number, cmt["id"])
@@ -2466,6 +2568,9 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             "remote_help",
             "ledger_help",
             "merge_driver_help",
+            "secrets_help",
+            "backup_help",
+            "hook_help",
         ):
             raise ValidationError("Incomplete subcommand. Run with --help to see available subcommands.")
 
@@ -2557,7 +2662,12 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 _print_json(res)
             else:
                 state_lbl = "installed" if res["installed"] else "not installed"
-                sys.stdout.write(f"iTrack post-commit hook is {state_lbl}: {res['hook_path']} (repo={res['repo_root']})\n")
+                pre_lbl = "installed" if res.get("pre_commit_installed") else "not installed"
+                sys.stdout.write(
+                    f"iTrack Git hooks (repo={res['repo_root']}):\n"
+                    f"  post-commit (git-sync)              : {state_lbl} ({res['hook_path']})\n"
+                    f"  pre-commit  (WAL+ledger+secret guard): {pre_lbl} ({res.get('pre_commit_hook_path', '')})\n"
+                )
             return 0
 
         if handler == "git_hook_install":
@@ -2566,11 +2676,19 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 repo_path=args.repo,
                 itrack_script=itrack_entry if itrack_entry.is_file() else None,
                 data_dir=data_dir_arg,
+                include_pre_commit=not bool(getattr(args, "no_pre_commit", False)),
             )
             if json_mode:
                 _print_json(res)
             else:
-                sys.stdout.write(f"Installed iTrack post-commit hook at {res['hook_path']} (repo={res['repo_root']})\n")
+                pre_note = (
+                    f" + pre-commit at {res.get('pre_commit_hook_path')}"
+                    if res.get("pre_commit_installed")
+                    else " (pre-commit skipped)"
+                )
+                sys.stdout.write(
+                    f"Installed iTrack post-commit hook at {res['hook_path']}{pre_note} (repo={res['repo_root']})\n"
+                )
             return 0
 
         if handler == "git_hook_remove":
@@ -2579,7 +2697,11 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 _print_json(res)
             else:
                 msg = "Removed" if res["removed"] else "No"
-                sys.stdout.write(f"{msg} iTrack post-commit hook block at {res['hook_path']}\n")
+                pre_msg = "Removed" if res.get("pre_commit_removed") else "No"
+                sys.stdout.write(
+                    f"{msg} iTrack post-commit hook block at {res['hook_path']}; "
+                    f"{pre_msg} pre-commit hook block at {res.get('pre_commit_hook_path', '')}\n"
+                )
             return 0
 
         if handler == "onboard_status":
@@ -2748,6 +2870,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         checklist=args.checklist_items,
                         file_scopes=file_scopes_arg,
                         template=getattr(args, "template", None),
+                        allow_secrets=bool(getattr(args, "allow_secrets", False)),
+                        redact_secrets=bool(getattr(args, "redact_secrets", False)),
                         actor=explicit_actor,
                     )
                     if preloaded_atts:
@@ -2757,6 +2881,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                             None,
                             actor=explicit_actor,
                             preloaded=preloaded_atts,
+                            allow_secrets=bool(getattr(args, "allow_secrets", False)),
+                            redact_secrets=bool(getattr(args, "redact_secrets", False)),
                         )
                         issue = store.get_issue(issue["number"])
                 except Exception:
@@ -3107,6 +3233,9 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         require_checklist_complete=bool(getattr(args, "require_checklist_complete", False)),
                         require_green_verify=bool(getattr(args, "require_green_verify", False)),
                         require_approved=bool(getattr(args, "require_approved", False)),
+                        expected_updated_at=getattr(args, "expected_updated_at", None),
+                        allow_secrets=bool(getattr(args, "allow_secrets", False)),
+                        redact_secrets=bool(getattr(args, "redact_secrets", False)),
                         actor=actor,
                     )
                     for att_id in rem_att_ids:
@@ -3118,6 +3247,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                             None,
                             actor=actor,
                             preloaded=preloaded_atts,
+                            allow_secrets=bool(getattr(args, "allow_secrets", False)),
+                            redact_secrets=bool(getattr(args, "redact_secrets", False)),
                         )
                     if rem_att_ids or preloaded_atts:
                         issue = store.get_issue(args.issue_number)
@@ -3137,6 +3268,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     require_checklist_complete=bool(getattr(args, "require_checklist_complete", False)),
                     require_green_verify=bool(getattr(args, "require_green_verify", False)),
                     require_approved=bool(getattr(args, "require_approved", False)),
+                    expected_updated_at=getattr(args, "expected_updated_at", None),
                     actor=actor,
                 )
                 if json_mode:
@@ -3146,7 +3278,12 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 return 0
 
             if handler == "type":
-                issue = store.update_issue(args.issue_number, issue_type=args.issue_type, actor=actor)
+                issue = store.update_issue(
+                    args.issue_number,
+                    issue_type=args.issue_type,
+                    expected_updated_at=getattr(args, "expected_updated_at", None),
+                    actor=actor,
+                )
                 if json_mode:
                     _print_json(issue)
                 else:
@@ -3365,6 +3502,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     )
                     extra_html = "\n\n".join(x for x in (imgs_html, diff_html) if x)
                     full_body = _combine_rich_text_and_images(raw_body, extra_html)
+                    allow_sec = bool(getattr(args, "allow_secrets", False))
+                    redact_sec = bool(getattr(args, "redact_secrets", False))
                     if args.sync_point:
                         cmt = store.sync_comment(
                             args.issue_number,
@@ -3372,6 +3511,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                             replace_latest=False,
                             author=eff_actor,
                             tags=cmt_tags,
+                            allow_secrets=allow_sec,
+                            redact_secrets=redact_sec,
                             **trace_kw,
                         )
                     else:
@@ -3380,6 +3521,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                             full_body,  # type: ignore[arg-type]
                             author=eff_actor,
                             tags=cmt_tags,
+                            allow_secrets=allow_sec,
+                            redact_secrets=redact_sec,
                             **trace_kw,
                         )
                     cmt = _finalize_comment_attachments_and_status(
@@ -3390,6 +3533,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         preloaded_atts=preloaded_atts,
                         eff_actor=eff_actor,
                         target_status=target_status,
+                        allow_secrets=allow_sec,
+                        redact_secrets=redact_sec,
                     )
                 except Exception:
                     store.delete_orphan_assets(uploaded_assets)
@@ -3597,6 +3742,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         diff_html = format_diff_stat_html(inspect_git_diff_stat(repo_path=getattr(args, "git_repo", None)))
                     extra_html = "\n\n".join(x for x in (imgs_html, diff_html) if x)
                     has_text_or_img = raw_body is not None or bool(extra_html)
+                    allow_sec = bool(getattr(args, "allow_secrets", False))
+                    redact_sec = bool(getattr(args, "redact_secrets", False))
                     if is_append:
                         if has_text_or_img:
                             append_body = _combine_rich_text_and_images(raw_body, extra_html)
@@ -3607,6 +3754,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                                 actor=eff_actor,
                                 as_sync_point=bool(args.sync_point),
                                 tags=edit_tags_arg,
+                                allow_secrets=allow_sec,
+                                redact_secrets=redact_sec,
                                 **trace_kw,
                             )
                         elif args.sync_point:
@@ -3616,6 +3765,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                                 comment_id=existing_cmt["id"],
                                 author=eff_actor,
                                 tags=edit_tags_arg,
+                                allow_secrets=allow_sec,
+                                redact_secrets=redact_sec,
                                 **trace_kw,
                             )
                         elif preloaded_atts or rem_att_ids or has_trace or has_tags_change:
@@ -3625,6 +3776,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                                 existing_cmt["body"],
                                 actor=eff_actor,
                                 tags=edit_tags_arg,
+                                allow_secrets=allow_sec,
+                                redact_secrets=redact_sec,
                                 **trace_kw,
                             )
                         else:
@@ -3638,6 +3791,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                                     comment_id=existing_cmt["id"],
                                     author=eff_actor,
                                     tags=edit_tags_arg,
+                                    allow_secrets=allow_sec,
+                                    redact_secrets=redact_sec,
                                     **trace_kw,
                                 )
                             elif preloaded_atts or rem_att_ids or has_trace or has_tags_change:
@@ -3647,6 +3802,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                                     existing_cmt["body"],
                                     actor=eff_actor,
                                     tags=edit_tags_arg,
+                                    allow_secrets=allow_sec,
+                                    redact_secrets=redact_sec,
                                     **trace_kw,
                                 )
                             else:
@@ -3663,6 +3820,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                                     comment_id=existing_cmt["id"],
                                     author=eff_actor,
                                     tags=edit_tags_arg,
+                                    allow_secrets=allow_sec,
+                                    redact_secrets=redact_sec,
                                     **trace_kw,
                                 )
                             else:
@@ -3672,6 +3831,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                                     body_arg,
                                     actor=eff_actor,
                                     tags=edit_tags_arg,
+                                    allow_secrets=allow_sec,
+                                    redact_secrets=redact_sec,
                                     **trace_kw,
                                 )
                     cmt = _finalize_comment_attachments_and_status(
@@ -3682,6 +3843,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         preloaded_atts=preloaded_atts,
                         eff_actor=eff_actor,
                         target_status=target_status,
+                        allow_secrets=allow_sec,
+                        redact_secrets=redact_sec,
                     )
                 except Exception:
                     store.delete_orphan_assets(uploaded_assets)
@@ -3769,6 +3932,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         sync_body = f"{sync_existing_cmt['body']}\n\n{extra_html}"
                     else:
                         sync_body = _combine_rich_text_and_images(raw_body, extra_html)
+                    allow_sec = bool(getattr(args, "allow_secrets", False))
+                    redact_sec = bool(getattr(args, "redact_secrets", False))
                     cmt = store.sync_comment(
                         args.issue_number,
                         sync_body,
@@ -3776,6 +3941,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         replace_latest=bool(args.replace_latest),
                         author=eff_actor,
                         tags=sync_tags_arg,
+                        allow_secrets=allow_sec,
+                        redact_secrets=redact_sec,
                         **trace_kw,
                     )
                     cmt = _finalize_comment_attachments_and_status(
@@ -3786,6 +3953,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         preloaded_atts=preloaded_atts,
                         eff_actor=eff_actor,
                         target_status=target_status,
+                        allow_secrets=allow_sec,
+                        redact_secrets=redact_sec,
                     )
                 except Exception:
                     store.delete_orphan_assets(uploaded_assets)
@@ -3826,6 +3995,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     p.name,
                     description=args.description or "",
                     comment_id=args.comment_id,
+                    allow_secrets=bool(getattr(args, "allow_secrets", False)),
+                    redact_secrets=bool(getattr(args, "redact_secrets", False)),
                     actor=actor,
                 )
                 if json_mode:
@@ -4249,6 +4420,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     duration_ms=args.duration_ms,
                     commit_sha=args.commit_sha,
                     excerpt=args.excerpt,
+                    allow_secrets=bool(getattr(args, "allow_secrets", False)),
+                    redact_secrets=bool(getattr(args, "redact_secrets", False)),
                     actor=actor,
                 )
                 if json_mode:
@@ -4306,6 +4479,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     duration_ms=elapsed_ms,
                     commit_sha=head_sha,
                     excerpt=combined_out[-2000:],
+                    allow_secrets=bool(getattr(args, "allow_secrets", False)),
+                    redact_secrets=bool(getattr(args, "redact_secrets", False)),
                     actor=actor,
                 )
                 if json_mode:
@@ -4704,9 +4879,14 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 else:
                     sys.stdout.write(f"Milestones ({len(milestones)}):\n")
                     for m in milestones:
+                        cp = m.get("critical_path") or {}
+                        cp_str = ""
+                        if cp.get("length", 0) > 0:
+                            chain_lbl = " -> ".join(f"#{n['number']}" for n in (cp.get("nodes") or []))
+                            cp_str = f" | critical_path({cp['length']}): {chain_lbl}"
                         sys.stdout.write(
                             f"  {m['milestone']}: {m['completed_issues']}/{m['total']} done ({m['completion_pct']}%) "
-                            f"| ready={m['ready']} | checklists={m['checklist_done']}/{m['checklist_total']}\n"
+                            f"| ready={m['ready']} | checklists={m['checklist_done']}/{m['checklist_total']}{cp_str}\n"
                         )
                 return 0
 
@@ -4927,7 +5107,168 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         f"  Checklists: {stats['checklist_summary']['completed']}/{stats['checklist_summary']['total']} "
                         f"({stats['checklist_summary']['completion_pct']}%)\n"
                     )
+                    tis = stats.get("time_in_status") or {}
+                    if tis.get("bottleneck_status"):
+                        b_st = tis["bottleneck_status"]
+                        b_info = (tis.get("by_status") or {}).get(b_st) or {}
+                        sys.stdout.write(
+                            f"  Bottleneck Status: {b_st} (avg={b_info.get('avg_hours')}h, p90={b_info.get('p90_hours')}h, samples={b_info.get('samples')})\n"
+                        )
+                    wcp = stats.get("workspace_critical_path") or {}
+                    if wcp.get("length", 0) > 0:
+                        chain_lbl = " -> ".join(f"#{n['number']}" for n in (wcp.get("nodes") or []))
+                        sys.stdout.write(f"  Workspace Critical Path ({wcp['length']}): {chain_lbl}\n")
                 return 0
+
+            if handler == "pre_commit_check":
+                res = run_pre_commit_check(
+                    store,
+                    repo_path=args.repo,
+                    stage_ledger=bool(args.stage_ledger),
+                    check_secrets=not bool(args.no_secrets_check),
+                )
+                if json_mode:
+                    _print_json(res)
+                else:
+                    verdict = "OK" if res["ok"] else "FAILED"
+                    sys.stdout.write(
+                        f"Pre-Commit Check: {verdict} | staged_data={res['staged_data_changes']} | "
+                        f"integrity={res['integrity_ok']} | ledger_synced={res['ledger_synced']} | "
+                        f"secrets_findings={res['secrets']['findings_count']}\n"
+                    )
+                    for err_msg in res.get("errors") or []:
+                        sys.stdout.write(f"  [ERROR] {err_msg}\n")
+                return 0 if res["ok"] else 1
+
+            if handler == "inbox":
+                eff_inbox_actor = args.inbox_actor if args.inbox_actor is not None else explicit_actor
+                feed = store.get_inbox_feed(actor=eff_inbox_actor, limit=args.limit)
+                if json_mode:
+                    _print_json(feed)
+                else:
+                    c = feed["counts"]
+                    actor_hdr = f" for {feed['actor']}" if feed.get("actor") else ""
+                    sys.stdout.write(
+                        f"Needs My Attention Inbox{actor_hdr}: total={feed['total_attention']} "
+                        f"(reviews={c['pending_reviews']}, failed_verifications={c['failed_verifications']}, "
+                        f"stale_claims={c['stale_claims']}, mentions={c['mentions']}, blocked={c['blocked_issues']})\n"
+                    )
+                    if not feed["items"]:
+                        sys.stdout.write("  All clear — nothing currently needs attention.\n")
+                    else:
+                        for item in feed["items"]:
+                            sys.stdout.write(
+                                f"  [{item['category']}] {item['display_id']} [{item['status']}|{item['priority']}] "
+                                f"{item['summary']} — {item['detail']}\n"
+                            )
+                return 0
+
+            if handler == "secrets_scan":
+                res = scan_workspace_for_secrets(store)
+                if json_mode:
+                    _print_json(res)
+                else:
+                    status_lbl = "CLEAN" if res["clean"] else f"{res['findings_count']} FINDING(S)"
+                    sys.stdout.write(
+                        f"Secrets Scan: {status_lbl} (issues={res['scanned']['issues']}, "
+                        f"comments={res['scanned']['comments']}, verifications={res['scanned']['verifications']})\n"
+                    )
+                    for finding in res["findings"]:
+                        sys.stdout.write(
+                            f"  [!] #{finding['issue_number']} {finding['source']} ({finding['label']}): {finding['preview']}\n"
+                        )
+                return 0 if res["clean"] else 1
+
+            if handler == "backup_create":
+                res = create_backup(store, reason=args.reason, keep=args.keep, actor=actor)
+                if json_mode:
+                    _print_json(res)
+                else:
+                    sys.stdout.write(
+                        f"Backup created: {res['backup_id']} ({res['size_bytes']} bytes, pruned={len(res['pruned'])})\n"
+                        f"  Path: {res['path']}\n"
+                    )
+                return 0
+
+            if handler == "backup_list":
+                res = list_backups(store)
+                if json_mode:
+                    _print_json(res)
+                else:
+                    sys.stdout.write(f"Local Backups ({res['count']}, dir={res['backups_dir']}):\n")
+                    for b in res["backups"]:
+                        sys.stdout.write(
+                            f"  {b['backup_id']} | {b['size_bytes']} bytes | {format_timestamp_seconds(b['created_at'])} | {b['reason']}\n"
+                        )
+                return 0
+
+            if handler == "backup_restore":
+                res = restore_backup(store, args.backup_ref, actor=actor)
+                if json_mode:
+                    _print_json(res)
+                else:
+                    sys.stdout.write(
+                        f"Restored backup {res['restored_from']} (pre-restore safety snapshot: {res['safety_backup']['backup_id']})\n"
+                    )
+                return 0
+
+            if handler == "backup_prune":
+                res = prune_backups(store, keep=args.keep)
+                if json_mode:
+                    _print_json(res)
+                else:
+                    sys.stdout.write(
+                        f"Pruned {res['pruned_count']} old backup(s); remaining={res['remaining_count']} (keep={res['keep']})\n"
+                    )
+                return 0
+
+            if handler == "hook_list":
+                res = list_local_hooks(store.data_dir)
+                if json_mode:
+                    _print_json(res)
+                else:
+                    sys.stdout.write(f"Local Event Hooks ({res['count']}, file={res['hooks_file']}):\n")
+                    for hk in res["hooks"]:
+                        hk_evs = ",".join(hk.get("events") or [])
+                        tgt = f" -> {hk['target']}" if hk.get("target") else ""
+                        sys.stdout.write(f"  [{hk['id']}] {hk['name']} | {hk['action']}{tgt} | events={hk_evs}\n")
+                return 0
+
+            if handler == "hook_add":
+                hook_events = [e.strip() for e in str(args.events).split(",") if e.strip()]
+                res = add_local_hook(
+                    store.data_dir,
+                    name=args.name,
+                    events=hook_events,
+                    action=args.hook_action_type,
+                    target=args.target,
+                )
+                if json_mode:
+                    _print_json(res)
+                else:
+                    hk = res["hook"]
+                    sys.stdout.write(
+                        f"Added local hook [{hk['id']}] {hk['name']} ({hk['action']}) in {res['hooks_file']}\n"
+                    )
+                return 0
+
+            if handler == "hook_remove":
+                res = remove_local_hook(store.data_dir, args.hook_ref)
+                if json_mode:
+                    _print_json(res)
+                else:
+                    sys.stdout.write(f"Removed local hook [{res['removed']['id']}] {res['removed']['name']}.\n")
+                return 0
+
+            if handler == "hook_test":
+                res = test_local_hook(store.data_dir, args.hook_ref, dry_run=bool(args.dry_run))
+                if json_mode:
+                    _print_json(res)
+                else:
+                    sys.stdout.write(
+                        f"Hook test [{res['hook']['id']}] {res['hook']['name']}: ok={res['ok']} ({res['result'].get('status')})\n"
+                    )
+                return 0 if res["ok"] else 1
 
             if handler == "git_sync":
                 res = sync_repo_commits(

@@ -200,6 +200,12 @@ def rebuild_from_ledger(store: IssueStore) -> dict[str, Any]:
     ledger_path = store.data_dir / LEDGER_FILENAME
     if not ledger_path.is_file():
         raise ValidationError(f"Ledger file not found at '{ledger_path}'. Run `itrack.py ledger sync` first.")
+    from .backups import create_backup
+
+    try:
+        create_backup(store, reason="pre-ledger-rebuild", actor="itrack-ledger")
+    except Exception:
+        pass
     entities = _parse_ledger_records(ledger_path.read_text(encoding="utf-8"))
     counts = _apply_records_to_store(store, entities)
     return {"ok": True, "ledger_path": str(ledger_path), "rebuilt_counts": counts}

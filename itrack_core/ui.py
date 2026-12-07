@@ -615,6 +615,18 @@ _SPA_HTML = r"""<!DOCTYPE html>
   .search-hit-card:hover { border-color: var(--primary); }
   .search-snippet { font-size: 13px; color: var(--text); margin-top: 6px; padding: 6px 8px; border-left: 3px solid var(--primary); background: var(--bg); border-radius: 4px; word-break: break-word; }
   .palette-snippet { display: block; font-size: 11px; color: var(--muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .inbox-badge-pill { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 5px; margin-left: 4px; border-radius: 999px; background: #dc2626; color: #fff; font-size: 11px; font-weight: 700; line-height: 1; }
+  .inbox-item-card { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; background: var(--surface); display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+  .inbox-item-card:hover { border-color: var(--primary); }
+  .inline-cell-wrap { display: inline-flex; align-items: center; gap: 4px; flex-wrap: nowrap; }
+  .inline-quick-select { width: auto; max-width: 92px; padding: 2px 4px; font-size: 11px; border: 1px solid var(--border); border-radius: 4px; background: var(--surface); color: var(--text); cursor: pointer; }
+  .inline-edit-btn { border: 1px solid transparent; background: transparent; color: var(--muted); cursor: pointer; padding: 1px 4px; font-size: 11px; border-radius: 4px; line-height: 1.2; }
+  .inline-edit-btn:hover { border-color: var(--border); color: var(--text); background: var(--surface-muted); }
+  .board-col.drag-over { outline: 2px dashed var(--primary); background: var(--surface-muted); }
+  .conflict-banner { border: 1px solid #d97706; background: #fef3c7; color: #92400e; border-radius: 8px; padding: 10px 12px; margin-top: 10px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 13px; }
+  body[data-theme="dark"] .conflict-banner { background: #451a03; color: #fde68a; border-color: #d97706; }
+  .cp-chain { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+  .cp-node { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface-muted); font-size: 12px; }
 </style>
 </head>
 <body>
@@ -623,6 +635,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
       <span>iTrack</span>
       <div class="nav-group">
         <button class="btn btn-nav" data-testid="nav-issues">Issues</button>
+        <button class="btn btn-nav" data-testid="nav-inbox">Inbox <span class="inbox-badge-pill hidden" data-testid="nav-inbox-badge">0</span></button>
         <button class="btn btn-nav" data-testid="nav-search">Search</button>
         <button class="btn btn-nav" data-testid="nav-board">Board</button>
         <button class="btn btn-nav" data-testid="nav-comments">Comments</button>
@@ -923,10 +936,35 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <div class="card" style="margin:0;"><h3 style="margin-top:0;">By Priority</h3><div data-testid="stats-priority-bars"></div></div>
           <div class="card" style="margin:0;"><h3 style="margin-top:0;">By Type</h3><div data-testid="stats-type-bars"></div></div>
         </div>
+        <h3 style="margin-top:18px;">Time-in-Status Bottlenecks</h3>
+        <div data-testid="stats-time-in-status"></div>
+        <h3 style="margin-top:18px;">Critical Path (Longest Blocking Chains)</h3>
+        <div data-testid="stats-critical-path"></div>
         <h3 style="margin-top:18px;">Milestones</h3>
         <div data-testid="stats-milestones-list"></div>
         <h3 style="margin-top:18px;">Actor Throughput (Human vs Agent)</h3>
         <div data-testid="stats-actor-throughput"></div>
+      </div>
+    </section>
+
+    <!-- NEEDS MY ATTENTION INBOX VIEW (v2.2.0) -->
+    <section id="inbox-view" class="hidden" data-testid="inbox-view">
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px;">
+          <div>
+            <h2 style="margin:0;">Needs My Attention Inbox</h2>
+            <div style="font-size:12px; color:var(--muted); margin-top:2px;">
+              Pending reviews, failed verifications, expired claim leases, <code class="mono">@mentions</code>, and blocked issues in one actionable queue.
+            </div>
+          </div>
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+            <input type="text" data-testid="inbox-actor-filter" placeholder="Filter @actor (optional)..." aria-label="Filter inbox by actor" style="width:180px;" />
+            <button type="button" class="btn btn-sm" data-testid="btn-inbox-reap-stale">Reap Stale Claims</button>
+            <button type="button" class="btn btn-sm btn-primary" data-testid="btn-inbox-refresh">Refresh Inbox</button>
+          </div>
+        </div>
+        <div class="resume-summary-grid" data-testid="inbox-summary-counts" style="margin-bottom:12px;"></div>
+        <div data-testid="inbox-items-list"></div>
       </div>
     </section>
 
@@ -1147,6 +1185,45 @@ _SPA_HTML = r"""<!DOCTYPE html>
             <div data-testid="ops-upgrade-status" style="font-size:12px; color:var(--muted);">Click Check Latest Release to compare against GitHub releases, or upgrade offline with <code class="mono">itrack.py upgrade --zip ...</code>.</div>
             <div style="display:flex; gap:8px; flex-wrap:wrap;">
               <button type="button" class="btn btn-sm btn-primary" data-testid="btn-ops-upgrade-check">Check Latest Release</button>
+            </div>
+          </div>
+
+          <!-- Secret Leak Guard & Pre-Commit Check (v2.2.0) -->
+          <div class="ops-card" data-testid="ops-secrets-card">
+            <h3><span>Secret Leak Guard &amp; Pre-Commit</span><span class="badge" data-testid="ops-secrets-badge">-</span></h3>
+            <div data-testid="ops-secrets-list" style="font-size:12px; max-height:150px; overflow:auto; color:var(--muted);">Loading secret scan...</div>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button type="button" class="btn btn-sm btn-primary" data-testid="btn-ops-secrets-scan">Scan Secrets</button>
+              <button type="button" class="btn btn-sm" data-testid="btn-ops-precommit-check">Run Pre-Commit Check</button>
+            </div>
+          </div>
+
+          <!-- Rolling Auto-Backups & Restore (v2.2.0) -->
+          <div class="ops-card" data-testid="ops-backups-card">
+            <h3><span>Rolling Backups &amp; Restore</span><span class="badge" data-testid="ops-backups-count">0</span></h3>
+            <div data-testid="ops-backups-list" style="font-size:12px; max-height:160px; overflow:auto; color:var(--muted);">Loading backups...</div>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button type="button" class="btn btn-sm btn-primary" data-testid="btn-ops-backup-create">Create Backup Now</button>
+              <button type="button" class="btn btn-sm" data-testid="btn-ops-backup-prune">Prune Old (Keep 15)</button>
+            </div>
+          </div>
+
+          <!-- Machine-Local Event Hooks (v2.2.0) -->
+          <div class="ops-card" data-testid="ops-hooks-card">
+            <h3><span>Local Event Hooks (gitignored)</span><span class="badge" data-testid="ops-hooks-count">0</span></h3>
+            <div data-testid="ops-hooks-list" style="font-size:12px; max-height:130px; overflow:auto; color:var(--muted);">Loading local hooks...</div>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <input type="text" data-testid="ops-hook-name-input" placeholder="Hook name" aria-label="Local hook name" style="width:110px;" />
+              <input type="text" data-testid="ops-hook-events-input" placeholder="events CSV or *" aria-label="Local hook events" style="width:125px;" />
+              <select data-testid="ops-hook-action-select" aria-label="Local hook action" style="width:auto;">
+                <option value="desktop_notify">desktop_notify</option>
+                <option value="log_file">log_file</option>
+                <option value="command">command</option>
+              </select>
+              <input type="text" data-testid="ops-hook-target-input" placeholder="Target path/cmd (opt)" aria-label="Local hook target" style="flex:1; min-width:110px;" />
+            </div>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button type="button" class="btn btn-sm btn-primary" data-testid="btn-ops-hook-add">Add Local Hook</button>
             </div>
           </div>
         </div>
@@ -1415,6 +1492,13 @@ _SPA_HTML = r"""<!DOCTYPE html>
             <input type="file" multiple data-testid="edit-attachments-input" style="margin-top:6px;" />
           </div>
           <div class="error-banner hidden" data-testid="edit-validation-error" style="margin-top:10px;"></div>
+          <div class="conflict-banner hidden" data-testid="edit-conflict-banner">
+            <span data-testid="edit-conflict-message">This issue was modified by another human or agent since you opened it.</span>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button type="button" class="btn btn-sm" data-testid="btn-conflict-reload">Reload Latest</button>
+              <button type="button" class="btn btn-sm btn-danger" data-testid="btn-conflict-force">Force Overwrite</button>
+            </div>
+          </div>
           <div style="display:flex; gap:8px; margin-top:12px;">
             <button class="btn btn-primary" data-testid="btn-edit-save">Save Changes</button>
             <button class="btn" data-testid="btn-edit-cancel">Cancel</button>
@@ -1865,12 +1949,13 @@ _SPA_HTML = r"""<!DOCTYPE html>
                 <option value="comments">comments</option>
                 <option value="ops">ops</option>
                 <option value="search">search</option>
+                <option value="inbox">inbox</option>
               </select>
               <button type="button" class="btn btn-sm" data-testid="btn-tui-preview-refresh">Refresh Preview</button>
             </div>
           </div>
           <div style="font-size:12px; color:var(--muted); margin-bottom:6px;">
-            100% CLI &harr; Web GUI &harr; TUI parity over SSH/tmux without starting the HTTP server: <code class="mono">python3 itrack/itrack.py tui</code> (keys: <code class="mono">1-6</code> views, <code class="mono">#</code> jump, <code class="mono">j/k</code> move, <code class="mono">/</code> search, <code class="mono">Space/B/D</code> bulk, <code class="mono">n/e/C/A/D</code> CRUD, <code class="mono">m/g</code> board, <code class="mono">a/S/E/z</code> comments, <code class="mono">l/v/E/M/G/I/W</code> ops, <code class="mono">?</code> help, <code class="mono">q</code> quit).
+            100% CLI &harr; Web GUI &harr; TUI parity over SSH/tmux without starting the HTTP server: <code class="mono">python3 itrack/itrack.py tui</code> (keys: <code class="mono">1-8</code> views, <code class="mono">#</code> jump, <code class="mono">j/k</code> move, <code class="mono">/</code> search, <code class="mono">Q</code> quick-edit, <code class="mono">Space/B/D</code> bulk, <code class="mono">n/e/C/A/D</code> CRUD, <code class="mono">m/g</code> board, <code class="mono">a/S/E/z</code> comments, <code class="mono">l/v/E/M/G/I/W/S/B/K/h</code> ops, <code class="mono">?</code> help, <code class="mono">q</code> quit).
           </div>
           <pre class="onboard-snippet" data-testid="tui-snapshot-preview" style="max-height:220px; overflow:auto; font-size:11px; line-height:1.25;"></pre>
         </section>
@@ -2063,6 +2148,11 @@ _SPA_HTML = r"""<!DOCTYPE html>
     stagedCommentAttachments: [],
     editMarkedRemoveAttachmentIds: new Set(),
     editCommentMarkedRemoveIds: new Set(),
+    editExpectedUpdatedAt: null,
+    inboxActor: "",
+    draggedBoardIssue: null,
+    inlineEditInFlight: false,
+    lastSelfMutationAt: 0,
     listReqSeq: 0,
     detailReqSeq: 0,
     unifiedSearchQuery: "",
@@ -3095,15 +3185,21 @@ _SPA_HTML = r"""<!DOCTYPE html>
           const claimBtn = item.is_ready
             ? ` <button type="button" class="btn btn-sm" data-testid="btn-claim-issue-${item.number}">Claim</button>`
             : "";
+          const INLINE_STATUSES = ["open", "in_progress", "in_review", "blocked", "on_hold", "resolved", "closed", "canceled"];
+          const INLINE_PRIORITIES = ["low", "medium", "high", "critical"];
+          const inlineStatusSelectHtml = item.issue_type !== "repo"
+            ? `<select class="inline-quick-select" data-testid="inline-status-${item.number}" aria-label="Quick change status for #${item.number}">${INLINE_STATUSES.map((s) => `<option value="${s}" ${s === item.status ? "selected" : ""}>${s}</option>`).join("")}</select>`
+            : "";
+          const inlinePrioritySelectHtml = `<select class="inline-quick-select" data-testid="inline-priority-${item.number}" aria-label="Quick change priority for #${item.number}">${INLINE_PRIORITIES.map((p) => `<option value="${p}" ${p === item.priority ? "selected" : ""}>${p}</option>`).join("")}</select>`;
           tr.innerHTML = `
             <td><input type="checkbox" data-testid="issue-checkbox-${item.number}" ${checked} /></td>
             <td><a class="clickable-link" data-testid="issue-number-${item.number}">${esc(item.display_id)}</a></td>
             <td><a class="clickable-link" data-testid="issue-summary-${item.number}">${esc(item.summary)}</a>${item.archived ? ' <span class="badge">archived</span>' : ''}${readyBadge}${clBadge}${parentBadge}${claimBtn}</td>
-            <td><span class="badge status-${esc(item.status)}" data-testid="issue-status-${item.number}">${esc(item.status)}</span></td>
-            <td><span class="badge priority-${esc(item.priority)}" data-testid="issue-priority-${item.number}">${esc(item.priority)}</span></td>
+            <td><div class="inline-cell-wrap"><span class="badge status-${esc(item.status)}" data-testid="issue-status-${item.number}">${esc(item.status)}</span>${inlineStatusSelectHtml}</div></td>
+            <td><div class="inline-cell-wrap"><span class="badge priority-${esc(item.priority)}" data-testid="issue-priority-${item.number}">${esc(item.priority)}</span>${inlinePrioritySelectHtml}</div></td>
             <td><span class="badge type-${esc(item.issue_type)}" data-testid="issue-type-${item.number}">${esc(item.issue_type)}</span></td>
             <td data-testid="issue-labels-${item.number}">${labelsHtml}</td>
-            <td data-testid="issue-assignee-${item.number}">${esc(item.assignee || "-")}</td>
+            <td><div class="inline-cell-wrap"><span data-testid="issue-assignee-${item.number}">${esc(item.assignee || "-")}</span><button type="button" class="inline-edit-btn" data-testid="inline-assignee-btn-${item.number}" aria-label="Quick edit assignee for #${item.number}" title="Quick edit assignee">&#9998;</button></div></td>
             <td data-testid="issue-comments-count-${item.number}">${item.comment_count}</td>
             <td data-testid="issue-attachments-count-${item.number}">${item.attachment_count ?? 0}</td>
             <td class="mono" data-testid="issue-updated-${item.number}" title="Created: ${esc(item.created_at)} | Updated: ${esc(item.updated_at)}">${esc(fmtTsSec(item.updated_at))}</td>
@@ -3115,6 +3211,132 @@ _SPA_HTML = r"""<!DOCTYPE html>
           });
           byTestId(`issue-number-${item.number}`, tr).addEventListener("click", () => openIssueDetail(item.number));
           byTestId(`issue-summary-${item.number}`, tr).addEventListener("click", () => openIssueDetail(item.number));
+          const inlStatus = byTestId(`inline-status-${item.number}`, tr);
+          if (inlStatus) {
+            inlStatus.addEventListener("change", async (e) => {
+              e.stopPropagation();
+              state.inlineEditInFlight = true;
+              try {
+                state.lastSelfMutationAt = Date.now();
+                const updated = await apiFetch(`/api/issues/${item.number}`, {
+                  method: "PATCH",
+                  headers: { "Content-Type": "application/json", "If-Match": String(item.updated_at || "") },
+                  body: JSON.stringify({ status: e.target.value }),
+                });
+                item.status = updated.status;
+                item.updated_at = updated.updated_at;
+                const stBadge = byTestId(`issue-status-${item.number}`, tr);
+                if (stBadge) {
+                  stBadge.textContent = updated.status;
+                  stBadge.className = `badge status-${updated.status}`;
+                }
+                const updCell = byTestId(`issue-updated-${item.number}`, tr);
+                if (updCell) updCell.textContent = fmtTsSec(updated.updated_at);
+                state.lastSelfMutationAt = Date.now();
+                if (state.sseRefreshTimer) {
+                  clearTimeout(state.sseRefreshTimer);
+                  state.sseRefreshTimer = null;
+                }
+                refreshInboxBadge();
+              } catch (err) {
+                showGlobalError(err.message);
+                await loadIssues();
+              } finally {
+                state.inlineEditInFlight = false;
+              }
+            });
+          }
+          const inlPrio = byTestId(`inline-priority-${item.number}`, tr);
+          if (inlPrio) {
+            inlPrio.addEventListener("change", async (e) => {
+              e.stopPropagation();
+              state.inlineEditInFlight = true;
+              try {
+                state.lastSelfMutationAt = Date.now();
+                const updated = await apiFetch(`/api/issues/${item.number}`, {
+                  method: "PATCH",
+                  headers: { "Content-Type": "application/json", "If-Match": String(item.updated_at || "") },
+                  body: JSON.stringify({ priority: e.target.value }),
+                });
+                item.priority = updated.priority;
+                item.updated_at = updated.updated_at;
+                const prBadge = byTestId(`issue-priority-${item.number}`, tr);
+                if (prBadge) {
+                  prBadge.textContent = updated.priority;
+                  prBadge.className = `badge priority-${updated.priority}`;
+                }
+                const updCell = byTestId(`issue-updated-${item.number}`, tr);
+                if (updCell) updCell.textContent = fmtTsSec(updated.updated_at);
+                state.lastSelfMutationAt = Date.now();
+                if (state.sseRefreshTimer) {
+                  clearTimeout(state.sseRefreshTimer);
+                  state.sseRefreshTimer = null;
+                }
+              } catch (err) {
+                showGlobalError(err.message);
+                await loadIssues();
+              } finally {
+                state.inlineEditInFlight = false;
+              }
+            });
+          }
+          const inlAssBtn = byTestId(`inline-assignee-btn-${item.number}`, tr);
+          if (inlAssBtn) {
+            inlAssBtn.addEventListener("click", (e) => {
+              e.stopPropagation();
+              const wrap = inlAssBtn.parentElement;
+              if (!wrap || wrap.querySelector("input")) return;
+              const inp = document.createElement("input");
+              inp.type = "text";
+              inp.value = item.assignee || "";
+              inp.placeholder = "assignee";
+              inp.setAttribute("data-testid", `inline-assignee-input-${item.number}`);
+              inp.setAttribute("aria-label", `Assignee for #${item.number}`);
+              inp.style.width = "88px";
+              inp.style.padding = "2px 4px";
+              inp.style.fontSize = "11px";
+              let saved = false;
+              const commitAssignee = async () => {
+                if (saved) return;
+                saved = true;
+                state.inlineEditInFlight = true;
+                const val = inp.value.trim();
+                try {
+                  state.lastSelfMutationAt = Date.now();
+                  const updated = await apiFetch(`/api/issues/${item.number}`, {
+                    method: "PATCH",
+                    headers: { "Content-Type": "application/json", "If-Match": String(item.updated_at || "") },
+                    body: JSON.stringify({ assignee: val || null }),
+                  });
+                  item.assignee = updated.assignee;
+                  item.updated_at = updated.updated_at;
+                  const assSpan = byTestId(`issue-assignee-${item.number}`, tr);
+                  if (assSpan) assSpan.textContent = updated.assignee || "-";
+                  const updCell = byTestId(`issue-updated-${item.number}`, tr);
+                  if (updCell) updCell.textContent = fmtTsSec(updated.updated_at);
+                  if (inp.parentElement) inp.remove();
+                  state.lastSelfMutationAt = Date.now();
+                  if (state.sseRefreshTimer) {
+                    clearTimeout(state.sseRefreshTimer);
+                    state.sseRefreshTimer = null;
+                  }
+                } catch (err) {
+                  showGlobalError(err.message);
+                  await loadIssues();
+                } finally {
+                  state.inlineEditInFlight = false;
+                }
+              };
+              inp.addEventListener("keydown", (ev) => {
+                if (ev.key === "Enter") { ev.preventDefault(); commitAssignee(); }
+                else if (ev.key === "Escape") { saved = true; loadIssues(); }
+              });
+              inp.addEventListener("blur", () => { commitAssignee(); });
+              wrap.appendChild(inp);
+              inp.focus();
+              inp.select();
+            });
+          }
           const cBtn = byTestId(`btn-claim-issue-${item.number}`, tr);
           if (cBtn) {
             cBtn.addEventListener("click", async (e) => {
@@ -3157,7 +3379,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
   }
 
   function showOnlySection(sectionId) {
-    ["#list-view", "#search-view", "#board-view", "#stats-view", "#comments-view", "#resume-view", "#ops-view", "#detail-view"].forEach((id) => {
+    ["#list-view", "#inbox-view", "#search-view", "#board-view", "#stats-view", "#comments-view", "#resume-view", "#ops-view", "#detail-view"].forEach((id) => {
       const el = qs(id);
       if (el) {
         if (id === sectionId) el.classList.remove("hidden");
@@ -3166,11 +3388,167 @@ _SPA_HTML = r"""<!DOCTYPE html>
     });
   }
 
+  async function refreshInboxBadge() {
+    try {
+      const actorParam = state.inboxActor ? `?actor=${encodeURIComponent(state.inboxActor)}` : "";
+      const feed = await apiFetch(`/api/inbox${actorParam}`);
+      const badge = byTestId("nav-inbox-badge");
+      if (badge) {
+        const cnt = Number(feed.total_attention || 0);
+        badge.textContent = String(cnt);
+        if (cnt > 0) badge.classList.remove("hidden");
+        else badge.classList.add("hidden");
+      }
+      return feed;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function showInboxView(opts = {}) {
+    state.detailReqSeq += 1;
+    state.activeView = "inbox";
+    clearNotFoundError();
+    resetDetailTransientState(true);
+    showOnlySection("#inbox-view");
+    state.currentIssue = null;
+    if (!opts.skipHash) setHashRoute("#/inbox");
+    loadInboxView();
+  }
+
+  async function loadInboxView() {
+    clearGlobalError();
+    const actorInput = byTestId("inbox-actor-filter");
+    const actorVal = actorInput ? actorInput.value.trim() : "";
+    state.inboxActor = actorVal;
+    const qsStr = actorVal ? `?actor=${encodeURIComponent(actorVal)}` : "";
+    try {
+      const feed = await apiFetch(`/api/inbox${qsStr}`);
+      const badge = byTestId("nav-inbox-badge");
+      if (badge) {
+        const cnt = Number(feed.total_attention || 0);
+        badge.textContent = String(cnt);
+        if (cnt > 0) badge.classList.remove("hidden");
+        else badge.classList.add("hidden");
+      }
+      const sumHost = byTestId("inbox-summary-counts");
+      const c = feed.counts || {};
+      if (sumHost) {
+        sumHost.innerHTML = `
+          <div class="stat-card"><div style="font-size:12px; color:var(--muted);">Total Attention</div><div class="stat-val" data-testid="inbox-total-count">${esc(feed.total_attention ?? 0)}</div></div>
+          <div class="stat-card"><div style="font-size:12px; color:var(--muted);">Pending Reviews</div><div class="stat-val" data-testid="inbox-reviews-count">${esc(c.pending_reviews ?? 0)}</div></div>
+          <div class="stat-card"><div style="font-size:12px; color:var(--muted);">Failed Verifications</div><div class="stat-val" data-testid="inbox-failed-verif-count">${esc(c.failed_verifications ?? 0)}</div></div>
+          <div class="stat-card"><div style="font-size:12px; color:var(--muted);">Stale Claims</div><div class="stat-val" data-testid="inbox-stale-claims-count">${esc(c.stale_claims ?? 0)}</div></div>
+          <div class="stat-card"><div style="font-size:12px; color:var(--muted);">@Mentions</div><div class="stat-val" data-testid="inbox-mentions-count">${esc(c.mentions ?? 0)}</div></div>
+          <div class="stat-card"><div style="font-size:12px; color:var(--muted);">Blocked</div><div class="stat-val" data-testid="inbox-blocked-count">${esc(c.blocked_issues ?? 0)}</div></div>
+        `;
+      }
+      const listHost = byTestId("inbox-items-list");
+      if (!listHost) return;
+      listHost.innerHTML = "";
+      const items = feed.items || [];
+      if (items.length === 0) {
+        listHost.innerHTML = `<div style="padding:18px; text-align:center; color:var(--muted);" data-testid="inbox-empty">All clear &mdash; nothing currently needs your attention.</div>`;
+        return;
+      }
+      const CAT_LABELS = {
+        pending_review: "Pending Review",
+        failed_verification: "Failed Verification",
+        stale_claim: "Stale Claim",
+        mention: "@Mention",
+        blocked: "Blocked",
+      };
+      for (const it of items) {
+        const card = document.createElement("div");
+        card.className = "inbox-item-card";
+        card.setAttribute("data-testid", `inbox-item-${it.category}-${it.issue_number}`);
+        const catLbl = CAT_LABELS[it.category] || it.category;
+        let actionBtns = `<button type="button" class="btn btn-sm" data-testid="inbox-open-${it.category}-${it.issue_number}">Open</button>`;
+        if (it.category === "pending_review") {
+          actionBtns = `
+            <button type="button" class="btn btn-sm btn-primary" data-testid="btn-inbox-approve-${it.issue_number}">Approve</button>
+            <button type="button" class="btn btn-sm" data-testid="btn-inbox-changes-${it.issue_number}">Request Changes</button>
+            ${actionBtns}
+          `;
+        } else if (it.category === "stale_claim") {
+          actionBtns = `
+            <button type="button" class="btn btn-sm" data-testid="btn-inbox-reap-${it.issue_number}">Reap Stale</button>
+            ${actionBtns}
+          `;
+        }
+        card.innerHTML = `
+          <div style="flex:1; min-width:220px;">
+            <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-bottom:4px;">
+              <span class="badge">${esc(catLbl)}</span>
+              <strong class="mono">${esc(it.display_id)}</strong>
+              <span class="badge status-${esc(it.status)}">${esc(it.status)}</span>
+              <span class="badge priority-${esc(it.priority)}">${esc(it.priority)}</span>
+            </div>
+            <div style="font-weight:600; font-size:14px;">${esc(it.summary)}</div>
+            <div style="font-size:12px; color:var(--muted); margin-top:2px;">${esc(it.detail || "")}</div>
+          </div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">${actionBtns}</div>
+        `;
+        byTestId(`inbox-open-${it.category}-${it.issue_number}`, card).addEventListener("click", () => {
+          if (it.comment_id) {
+            openIssueDetail(it.issue_number, { highlightCommentId: Number(it.comment_id) });
+          } else {
+            openIssueDetail(it.issue_number);
+          }
+        });
+        const appBtn = byTestId(`btn-inbox-approve-${it.issue_number}`, card);
+        if (appBtn) {
+          appBtn.addEventListener("click", async () => {
+            try {
+              await apiFetch(`/api/issues/${it.issue_number}/review`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ action: "approve", note: "Approved from Inbox" }),
+              });
+              await loadInboxView();
+            } catch (err) { showGlobalError(err.message); }
+          });
+        }
+        const chgBtn = byTestId(`btn-inbox-changes-${it.issue_number}`, card);
+        if (chgBtn) {
+          chgBtn.addEventListener("click", async () => {
+            try {
+              await apiFetch(`/api/issues/${it.issue_number}/review`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ action: "changes_requested", note: "Changes requested from Inbox", move_to_in_progress: true }),
+              });
+              await loadInboxView();
+            } catch (err) { showGlobalError(err.message); }
+          });
+        }
+        const reapBtn = byTestId(`btn-inbox-reap-${it.issue_number}`, card);
+        if (reapBtn) {
+          reapBtn.addEventListener("click", async () => {
+            try {
+              await apiFetch("/api/claims/reap-stale", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ dry_run: false, reset_status: "open" }),
+              });
+              await loadInboxView();
+            } catch (err) { showGlobalError(err.message); }
+          });
+        }
+        listHost.appendChild(card);
+      }
+    } catch (err) {
+      showGlobalError(err.message);
+    }
+  }
+
   function showListView(opts = {}) {
     state.detailReqSeq += 1;
     state.activeView = "list";
     clearNotFoundError();
     resetDetailTransientState(true);
+    const tbody = qs("#issue-table-body");
+    if (tbody) tbody.innerHTML = "";
     showOnlySection("#list-view");
     state.currentIssue = null;
     if (!opts.skipHash) setHashRoute("#/");
@@ -3919,6 +4297,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
   function syncOpenEditForm(iss) {
     const form = byTestId("edit-issue-form");
     if (!form || form.classList.contains("hidden")) return;
+    if (iss && iss.updated_at) state.editExpectedUpdatedAt = iss.updated_at;
     byTestId("edit-status-select").value = iss.status;
     byTestId("edit-type-select").value = iss.issue_type;
     byTestId("edit-labels-input").value = (iss.labels || []).join(", ");
@@ -5073,30 +5452,48 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <span data-testid="board-column-count-${esc(st)}">${items.length}</span>
         </div>
       `;
-      col.addEventListener("dragover", (e) => e.preventDefault());
+      col.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        col.classList.add("drag-over");
+      });
+      col.addEventListener("dragleave", () => {
+        col.classList.remove("drag-over");
+      });
       col.addEventListener("drop", async (e) => {
         e.preventDefault();
+        col.classList.remove("drag-over");
         const numStr = e.dataTransfer ? e.dataTransfer.getData("text/plain") : "";
         if (!numStr) return;
+        const headers = { "Content-Type": "application/json" };
+        if (state.draggedBoardIssue && String(state.draggedBoardIssue.number) === String(numStr) && state.draggedBoardIssue.updated_at) {
+          headers["If-Match"] = String(state.draggedBoardIssue.updated_at);
+        }
+        state.draggedBoardIssue = null;
         try {
           await apiFetch(`/api/issues/${encodeURIComponent(numStr)}`, {
             method: "PATCH",
-            headers: { "Content-Type": "application/json" },
+            headers,
             body: JSON.stringify({ status: st }),
           });
           await loadBoard();
+          refreshInboxBadge();
         } catch (err) {
           showGlobalError(err.message);
+          await loadBoard();
         }
       });
 
       for (const item of items) {
         const card = document.createElement("div");
         card.className = "board-card";
-        card.draggable = true;
+        card.draggable = item.issue_type !== "repo";
         card.setAttribute("data-testid", `board-card-${item.number}`);
         card.addEventListener("dragstart", (e) => {
+          state.draggedBoardIssue = { number: item.number, updated_at: item.updated_at };
           if (e.dataTransfer) e.dataTransfer.setData("text/plain", String(item.number));
+        });
+        card.addEventListener("dragend", () => {
+          state.draggedBoardIssue = null;
         });
         const cl = item.checklist_progress || { done: 0, total: 0 };
         const clHtml = cl.total > 0
@@ -5105,6 +5502,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         const claimHtml = item.is_ready
           ? `<button type="button" class="btn btn-sm" data-testid="board-card-claim-${item.number}">Claim</button>`
           : "";
+        const BOARD_PRIORITIES = ["low", "medium", "high", "critical"];
         card.innerHTML = `
           <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
             <a class="clickable-link" data-testid="board-card-open-${item.number}">${esc(item.display_id)}</a>
@@ -5116,9 +5514,14 @@ _SPA_HTML = r"""<!DOCTYPE html>
             ${clHtml}
             ${claimHtml}
           </div>
-          <select data-testid="board-card-status-select-${item.number}" style="font-size:12px;">
-            ${statuses.map((s) => `<option value="${s}" ${s === item.status ? "selected" : ""}>${s}</option>`).join("")}
-          </select>
+          <div style="display:flex; gap:4px; align-items:center;">
+            <select data-testid="board-card-status-select-${item.number}" aria-label="Status for #${item.number}" style="font-size:12px; flex:1;" ${item.issue_type === "repo" ? "disabled" : ""}>
+              ${statuses.map((s) => `<option value="${s}" ${s === item.status ? "selected" : ""}>${s}</option>`).join("")}
+            </select>
+            <select data-testid="board-card-priority-select-${item.number}" aria-label="Priority for #${item.number}" style="font-size:12px; width:auto;">
+              ${BOARD_PRIORITIES.map((p) => `<option value="${p}" ${p === item.priority ? "selected" : ""}>${p}</option>`).join("")}
+            </select>
+          </div>
         `;
         byTestId(`board-card-open-${item.number}`, card).addEventListener("click", () => openIssueDetail(item.number));
         const cBtn = byTestId(`board-card-claim-${item.number}`, card);
@@ -5136,12 +5539,27 @@ _SPA_HTML = r"""<!DOCTYPE html>
           try {
             await apiFetch(`/api/issues/${item.number}`, {
               method: "PATCH",
-              headers: { "Content-Type": "application/json" },
+              headers: { "Content-Type": "application/json", "If-Match": String(item.updated_at || "") },
               body: JSON.stringify({ status: e.target.value }),
+            });
+            await loadBoard();
+            refreshInboxBadge();
+          } catch (err) {
+            showGlobalError(err.message);
+            await loadBoard();
+          }
+        });
+        byTestId(`board-card-priority-select-${item.number}`, card).addEventListener("change", async (e) => {
+          try {
+            await apiFetch(`/api/issues/${item.number}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json", "If-Match": String(item.updated_at || "") },
+              body: JSON.stringify({ priority: e.target.value }),
             });
             await loadBoard();
           } catch (err) {
             showGlobalError(err.message);
+            await loadBoard();
           }
         });
         col.appendChild(card);
@@ -5216,14 +5634,65 @@ _SPA_HTML = r"""<!DOCTYPE html>
       renderBars("stats-priority-bars", s.priority_counts, s.total_issues);
       renderBars("stats-type-bars", s.type_counts, s.total_issues);
 
+      const tisHost = byTestId("stats-time-in-status");
+      if (tisHost) {
+        tisHost.innerHTML = "";
+        const tis = s.time_in_status || { by_status: {}, bottleneck_status: null };
+        const entries = Object.entries(tis.by_status || {});
+        if (entries.length === 0) {
+          tisHost.innerHTML = `<div style="color:var(--muted); font-size:12px;">Not enough status transitions recorded yet.</div>`;
+        } else {
+          if (tis.bottleneck_status) {
+            const bBanner = document.createElement("div");
+            bBanner.style.marginBottom = "8px";
+            bBanner.innerHTML = `<strong>Primary Bottleneck:</strong> <span class="badge status-${esc(tis.bottleneck_status)}">${esc(tis.bottleneck_status)}</span>`;
+            tisHost.appendChild(bBanner);
+          }
+          for (const [stKey, metrics] of entries) {
+            const row = document.createElement("div");
+            row.className = "rel-row";
+            row.setAttribute("data-testid", `stats-tis-row-${stKey}`);
+            row.innerHTML = `
+              <span><span class="badge status-${esc(stKey)}">${esc(stKey)}</span>${stKey === tis.bottleneck_status ? ' <span class="badge priority-high">bottleneck</span>' : ""}</span>
+              <span class="mono">avg=${esc(metrics.avg_hours)}h | p90=${esc(metrics.p90_hours)}h | max=${esc(metrics.max_hours)}h (n=${esc(metrics.samples)})</span>
+            `;
+            tisHost.appendChild(row);
+          }
+        }
+      }
+
+      const cpHost = byTestId("stats-critical-path");
+      if (cpHost) {
+        cpHost.innerHTML = "";
+        const wcp = s.workspace_critical_path || { length: 0, nodes: [] };
+        if (wcp.length > 0) {
+          const wrap = document.createElement("div");
+          wrap.className = "rel-row";
+          wrap.style.flexDirection = "column";
+          wrap.style.alignItems = "flex-start";
+          wrap.setAttribute("data-testid", "stats-workspace-critical-path");
+          const chainHtml = (wcp.nodes || [])
+            .map((n) => `<span class="cp-node"><strong class="mono">#${esc(n.number)}</strong> ${esc(n.summary)} <span class="badge status-${esc(n.status)}">${esc(n.status)}</span></span>`)
+            .join(" <span>&rarr;</span> ");
+          wrap.innerHTML = `<div><strong>Workspace Critical Path (${esc(wcp.length)} open issue${wcp.length === 1 ? "" : "s"}):</strong></div><div class="cp-chain">${chainHtml}</div>`;
+          cpHost.appendChild(wrap);
+        } else {
+          cpHost.innerHTML = `<div style="color:var(--muted); font-size:12px;">No open blocking dependency chains.</div>`;
+        }
+      }
+
       const msHost = byTestId("stats-milestones-list");
       msHost.innerHTML = "";
       for (const m of s.milestones || []) {
         const row = document.createElement("div");
         row.className = "rel-row";
         row.setAttribute("data-testid", `stats-milestone-row-${m.milestone}`);
+        const mcp = m.critical_path || { length: 0, nodes: [] };
+        const mcpText = mcp.length > 0
+          ? ` &bull; critical path (${mcp.length}): ${(mcp.nodes || []).map((n) => `#${n.number}`).join(" -> ")}`
+          : "";
         row.innerHTML = `
-          <span><strong>${esc(m.milestone)}</strong> (${m.completed_issues}/${m.total} done &bull; ${m.completion_pct}% &bull; ready: ${m.ready})</span>
+          <span><strong>${esc(m.milestone)}</strong> (${m.completed_issues}/${m.total} done &bull; ${m.completion_pct}% &bull; ready: ${m.ready}${esc(mcpText)})</span>
           <span class="mono">checklists ${m.checklist_done}/${m.checklist_total}</span>
         `;
         msHost.appendChild(row);
@@ -5254,6 +5723,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
   function buildPaletteCommands() {
     const cmds = [
       { label: "Go to Issues List", action: () => showListView() },
+      { label: "Go to Inbox (Needs My Attention)", action: () => showInboxView() },
       { label: "Go to Unified Search", action: () => showSearchView() },
       { label: "Go to Kanban Board", action: () => showBoardView() },
       { label: "Go to All Comments", action: () => showCommentsView() },
@@ -5378,6 +5848,10 @@ _SPA_HTML = r"""<!DOCTYPE html>
         skipHash: true,
         highlightCommentId: issueMatch[2] ? Number(issueMatch[2]) : null,
       });
+      return true;
+    }
+    if (h === "#/inbox") {
+      showInboxView({ skipHash: true });
       return true;
     }
     if (h === "#/board") {
@@ -5518,7 +5992,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
   async function loadOpsView() {
     clearGlobalError();
     try {
-      const [repoRes, docRes, ledRes, mdRes, gcRes, tplRes, remRes, metaRes] = await Promise.all([
+      const [repoRes, docRes, ledRes, mdRes, gcRes, tplRes, remRes, metaRes, secRes, bakRes, hkRes, ghRes] = await Promise.all([
         apiFetch("/api/repo"),
         apiFetch("/api/doctor"),
         apiFetch("/api/ledger/status"),
@@ -5527,6 +6001,10 @@ _SPA_HTML = r"""<!DOCTYPE html>
         apiFetch("/api/templates"),
         apiFetch("/api/remote/status"),
         apiFetch("/api/meta"),
+        apiFetch("/api/secrets/scan"),
+        apiFetch("/api/backups"),
+        apiFetch("/api/hooks"),
+        apiFetch("/api/git-hook").catch(() => null),
       ]);
       const repoEl = byTestId("ops-repo-status");
       if (repoEl) {
@@ -5545,7 +6023,10 @@ _SPA_HTML = r"""<!DOCTYPE html>
         ledBadge.className = `badge ${st === "in-sync" ? "status-resolved" : "status-on_hold"}`;
       }
       if (ledEl) {
-        ledEl.textContent = `Ledger records: ${(ledRes && ledRes.actual_records) || 0}/${(ledRes && ledRes.expected_records) || 0} | Git merge driver: ${(mdRes && mdRes.installed) ? "INSTALLED" : "not installed"}`;
+        const ghSummary = ghRes
+          ? ` | Git hooks: post-commit=${ghRes.installed ? "ON" : "off"}, pre-commit=${ghRes.pre_commit_installed ? "ON" : "off"}`
+          : "";
+        ledEl.textContent = `Ledger records: ${(ledRes && ledRes.actual_records) || 0}/${(ledRes && ledRes.expected_records) || 0} | Git merge driver: ${(mdRes && mdRes.installed) ? "INSTALLED" : "not installed"}${ghSummary}`;
       }
       const gcBadge = byTestId("ops-gc-badge");
       const gcEl = byTestId("ops-gc-status");
@@ -5565,6 +6046,100 @@ _SPA_HTML = r"""<!DOCTYPE html>
       }
       const upgVer = byTestId("ops-upgrade-version");
       if (upgVer && metaRes && metaRes.version) upgVer.textContent = `v${metaRes.version}`;
+
+      // Secrets Guard card
+      const secBadge = byTestId("ops-secrets-badge");
+      const secList = byTestId("ops-secrets-list");
+      const secFindings = (secRes && secRes.findings) || [];
+      if (secBadge) {
+        secBadge.textContent = secRes && secRes.clean ? "CLEAN" : `${secFindings.length} finding(s)`;
+        secBadge.className = `badge ${secRes && secRes.clean ? "status-resolved" : "priority-critical"}`;
+      }
+      if (secList) {
+        if (secFindings.length === 0) {
+          secList.innerHTML = `<div style="color:var(--muted);">No leaked secrets detected across issues, comments, or verifications.</div>`;
+        } else {
+          secList.innerHTML = secFindings.map((f) => `<div><strong>#${esc(f.issue_number)}</strong> [${esc(f.source)}] ${esc(f.label)}: <code class="mono">${esc(f.preview)}</code></div>`).join("");
+        }
+      }
+
+      // Rolling Backups card
+      const bakCnt = byTestId("ops-backups-count");
+      const bakList = byTestId("ops-backups-list");
+      const backups = (bakRes && bakRes.backups) || [];
+      if (bakCnt) bakCnt.textContent = `${backups.length}`;
+      if (bakList) {
+        bakList.innerHTML = "";
+        if (backups.length === 0) {
+          bakList.innerHTML = `<div style="color:var(--muted);">No local backups yet. Backups are created automatically before destructive operations or via Create Backup Now.</div>`;
+        } else {
+          for (const b of backups.slice(0, 10)) {
+            const row = document.createElement("div");
+            row.style.display = "flex";
+            row.style.justifyContent = "space-between";
+            row.style.alignItems = "center";
+            row.style.gap = "6px";
+            row.style.marginBottom = "4px";
+            row.innerHTML = `
+              <span class="mono" style="font-size:11px; overflow:hidden; text-overflow:ellipsis;">${esc(b.backup_id)} (${esc(b.reason)})</span>
+              <button type="button" class="btn btn-sm" data-testid="btn-ops-backup-restore-${esc(b.backup_id)}">Restore</button>
+            `;
+            byTestId(`btn-ops-backup-restore-${b.backup_id}`, row).addEventListener("click", async () => {
+              try {
+                await apiFetch(`/api/backups/${encodeURIComponent(b.backup_id)}/restore`, { method: "POST" });
+                await loadOpsView();
+              } catch (err) { showGlobalError(err.message); }
+            });
+            bakList.appendChild(row);
+          }
+        }
+      }
+
+      // Machine-Local Event Hooks card
+      const hkCnt = byTestId("ops-hooks-count");
+      const hkList = byTestId("ops-hooks-list");
+      const hooks = (hkRes && hkRes.hooks) || [];
+      if (hkCnt) hkCnt.textContent = `${hooks.length}`;
+      if (hkList) {
+        hkList.innerHTML = "";
+        if (hooks.length === 0) {
+          hkList.innerHTML = `<div style="color:var(--muted);">No machine-local hooks configured in gitignored <code class="mono">local-hooks.json</code>.</div>`;
+        } else {
+          for (const hk of hooks) {
+            const row = document.createElement("div");
+            row.style.display = "flex";
+            row.style.justifyContent = "space-between";
+            row.style.alignItems = "center";
+            row.style.gap = "6px";
+            row.style.marginBottom = "4px";
+            row.setAttribute("data-testid", `ops-hook-row-${hk.id}`);
+            row.innerHTML = `
+              <span style="font-size:11px;"><strong>${esc(hk.name)}</strong> (${esc(hk.action)}) [${esc((hk.events || []).join(","))}]</span>
+              <span style="display:flex; gap:4px;">
+                <button type="button" class="btn btn-sm" data-testid="btn-ops-hook-test-${esc(hk.id)}">Test</button>
+                <button type="button" class="btn btn-sm btn-danger" data-testid="btn-ops-hook-remove-${esc(hk.id)}">Del</button>
+              </span>
+            `;
+            byTestId(`btn-ops-hook-test-${hk.id}`, row).addEventListener("click", async () => {
+              try {
+                await apiFetch(`/api/hooks/${encodeURIComponent(hk.id)}/test`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ dry_run: true }),
+                });
+                await loadOpsView();
+              } catch (err) { showGlobalError(err.message); }
+            });
+            byTestId(`btn-ops-hook-remove-${hk.id}`, row).addEventListener("click", async () => {
+              try {
+                await apiFetch(`/api/hooks/${encodeURIComponent(hk.id)}`, { method: "DELETE" });
+                await loadOpsView();
+              } catch (err) { showGlobalError(err.message); }
+            });
+            hkList.appendChild(row);
+          }
+        }
+      }
     } catch (err) {
       showGlobalError(err.message);
     }
@@ -5622,7 +6197,13 @@ _SPA_HTML = r"""<!DOCTYPE html>
       state.sseRefreshTimer = setTimeout(() => {
         state.sseRefreshTimer = null;
         loadSavedViews();
-        if (state.activeView === "list") loadIssues();
+        refreshInboxBadge();
+        if (state.activeView === "list") {
+          const recentSelf = (Date.now() - (state.lastSelfMutationAt || 0)) < 750;
+          const inlineEditing = Boolean(recentSelf || state.inlineEditInFlight || qs('#issue-table-body input[data-testid^="inline-assignee-input-"]') || (document.activeElement && document.activeElement.classList && document.activeElement.classList.contains("inline-quick-select")));
+          if (!inlineEditing) loadIssues();
+        }
+        else if (state.activeView === "inbox") loadInboxView();
         else if (state.activeView === "board") loadBoard();
         else if (state.activeView === "comments") loadAllComments();
         else if (state.activeView === "resume") loadResumeView();
@@ -5647,6 +6228,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
       "attachment_added", "attachment_removed",
       "label_created", "label_renamed", "label_deleted",
       "bulk_updated", "bulk_deleted", "imported",
+      "review_requested", "review_approved", "review_changes_requested",
+      "verification_recorded", "stale_claims_reaped",
     ].forEach((evtType) => es.addEventListener(evtType, scheduleRefresh));
   }
 
@@ -5848,6 +6431,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
     qs("#btn-dismiss-not-found").addEventListener("click", clearNotFoundError);
 
     byTestId("nav-issues").addEventListener("click", () => showListView());
+    byTestId("nav-inbox").addEventListener("click", () => showInboxView());
     byTestId("nav-search").addEventListener("click", () => showSearchView());
     byTestId("nav-board").addEventListener("click", () => showBoardView());
     byTestId("nav-comments").addEventListener("click", () => showCommentsView());
@@ -6114,6 +6698,80 @@ _SPA_HTML = r"""<!DOCTYPE html>
       } catch (err) {
         if (stEl) stEl.textContent = `Check failed: ${err.message}`;
       }
+    });
+
+    // v2.2.0 Inbox listeners
+    byTestId("btn-inbox-refresh").addEventListener("click", () => loadInboxView());
+    byTestId("inbox-actor-filter").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") loadInboxView();
+    });
+    byTestId("btn-inbox-reap-stale").addEventListener("click", async () => {
+      try {
+        await apiFetch("/api/claims/reap-stale", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ dry_run: false, reset_status: "open" }),
+        });
+        await loadInboxView();
+      } catch (err) { showGlobalError(err.message); }
+    });
+
+    // v2.2.0 Ops listeners (Secrets, Pre-Commit, Backups, Local Hooks)
+    byTestId("btn-ops-secrets-scan").addEventListener("click", async () => {
+      await loadOpsView();
+    });
+    byTestId("btn-ops-precommit-check").addEventListener("click", async () => {
+      try {
+        const res = await apiFetch("/api/pre-commit-check", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ stage_ledger: false, check_secrets: true }),
+        });
+        const secList = byTestId("ops-secrets-list");
+        if (secList) {
+          const v = res.ok ? "PRE-COMMIT OK" : "PRE-COMMIT FAILED";
+          secList.innerHTML = `<div><strong>${esc(v)}</strong> &mdash; integrity=${esc(res.integrity_ok)}, ledger_synced=${esc(res.ledger_synced)}, secrets_findings=${esc((res.secrets && res.secrets.findings_count) || 0)}</div>`;
+        }
+      } catch (err) { showGlobalError(err.message); }
+    });
+    byTestId("btn-ops-backup-create").addEventListener("click", async () => {
+      try {
+        await apiFetch("/api/backups", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ reason: "ui-manual" }),
+        });
+        await loadOpsView();
+      } catch (err) { showGlobalError(err.message); }
+    });
+    byTestId("btn-ops-backup-prune").addEventListener("click", async () => {
+      try {
+        await apiFetch("/api/backups/prune", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ keep: 15 }),
+        });
+        await loadOpsView();
+      } catch (err) { showGlobalError(err.message); }
+    });
+    byTestId("btn-ops-hook-add").addEventListener("click", async () => {
+      const name = byTestId("ops-hook-name-input").value.trim();
+      const eventsRaw = byTestId("ops-hook-events-input").value.trim() || "*";
+      const action = byTestId("ops-hook-action-select").value;
+      const target = byTestId("ops-hook-target-input").value.trim();
+      if (!name) { showGlobalError("Local hook name is required."); return; }
+      const events = eventsRaw.split(",").map((s) => s.trim()).filter(Boolean);
+      try {
+        await apiFetch("/api/hooks", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name, events, action, target }),
+        });
+        byTestId("ops-hook-name-input").value = "";
+        byTestId("ops-hook-events-input").value = "";
+        byTestId("ops-hook-target-input").value = "";
+        await loadOpsView();
+      } catch (err) { showGlobalError(err.message); }
     });
 
     // Lightbox Before/After comparison controls (#9)
@@ -7001,21 +7659,27 @@ _SPA_HTML = r"""<!DOCTYPE html>
       editors["edit-desc"].discardUploads();
       editors["edit-desc"].setValue(iss.description || "");
       state.editMarkedRemoveAttachmentIds.clear();
+      state.editExpectedUpdatedAt = iss.updated_at || null;
       byTestId("edit-attachments-input").value = "";
       renderEditFormAttachments(iss);
       byTestId("edit-validation-error").classList.add("hidden");
+      byTestId("edit-conflict-banner").classList.add("hidden");
       byTestId("edit-issue-form").classList.remove("hidden");
     });
     byTestId("btn-edit-cancel").addEventListener("click", () => {
       editors["edit-desc"].discardUploads();
       state.editMarkedRemoveAttachmentIds.clear();
+      state.editExpectedUpdatedAt = null;
       byTestId("edit-attachments-input").value = "";
+      byTestId("edit-conflict-banner").classList.add("hidden");
       byTestId("edit-issue-form").classList.add("hidden");
     });
-    byTestId("btn-edit-save").addEventListener("click", async () => {
+    async function submitEditIssueForm(forceOverwrite = false) {
       if (!state.currentIssue) return;
       const errBox = byTestId("edit-validation-error");
+      const conflictBox = byTestId("edit-conflict-banner");
       errBox.classList.add("hidden");
+      if (conflictBox) conflictBox.classList.add("hidden");
       const editAttInput = byTestId("edit-attachments-input");
       const newFiles = Array.from((editAttInput && editAttInput.files) || []);
       if (newFiles.some((f) => f.size === 0)) {
@@ -7041,13 +7705,17 @@ _SPA_HTML = r"""<!DOCTYPE html>
         if (pVal) payload.parent_number = pVal;
         else payload.clear_parent = true;
       }
+      const headers = { "Content-Type": "application/json" };
+      if (!forceOverwrite && state.editExpectedUpdatedAt) {
+        headers["If-Match"] = String(state.editExpectedUpdatedAt);
+      }
       let patchDone = false;
       let removedCount = 0;
       try {
         const num = state.currentIssue.number;
         let updated = await apiFetch(`/api/issues/${num}`, {
           method: "PATCH",
-          headers: { "Content-Type": "application/json" },
+          headers,
           body: JSON.stringify(payload),
         });
         patchDone = true;
@@ -7064,10 +7732,18 @@ _SPA_HTML = r"""<!DOCTYPE html>
           updated = await apiFetch(`/api/issues/${num}`);
         }
         state.editMarkedRemoveAttachmentIds.clear();
+        state.editExpectedUpdatedAt = null;
         if (editAttInput) editAttInput.value = "";
         byTestId("edit-issue-form").classList.add("hidden");
         renderIssueDetail(updated);
+        refreshInboxBadge();
       } catch (err) {
+        if (err.status === 409 && err.payload && err.payload.error === "stale_version" && conflictBox) {
+          const msgEl = byTestId("edit-conflict-message");
+          if (msgEl) msgEl.textContent = err.message || "Issue was modified elsewhere since you opened it.";
+          conflictBox.classList.remove("hidden");
+          return;
+        }
         if (patchDone) {
           try {
             const refreshed = await apiFetch(`/api/issues/${state.currentIssue.number}`);
@@ -7077,6 +7753,33 @@ _SPA_HTML = r"""<!DOCTYPE html>
         }
         errBox.textContent = err.message;
         errBox.classList.remove("hidden");
+      }
+    }
+    byTestId("btn-edit-save").addEventListener("click", () => submitEditIssueForm(false));
+    byTestId("btn-conflict-force").addEventListener("click", () => submitEditIssueForm(true));
+    byTestId("btn-conflict-reload").addEventListener("click", async () => {
+      if (!state.currentIssue) return;
+      try {
+        const refreshed = await apiFetch(`/api/issues/${state.currentIssue.number}`);
+        renderIssueDetail(refreshed);
+        state.editExpectedUpdatedAt = refreshed.updated_at || null;
+        byTestId("edit-summary-input").value = refreshed.summary || "";
+        byTestId("edit-status-select").value = refreshed.status;
+        byTestId("edit-priority-select").value = refreshed.priority;
+        byTestId("edit-type-select").value = refreshed.issue_type;
+        byTestId("edit-assignee-input").value = refreshed.assignee || "";
+        byTestId("edit-reporter-input").value = refreshed.reporter || "";
+        byTestId("edit-milestone-input").value = refreshed.milestone || "";
+        byTestId("edit-due-date-input").value = refreshed.due_date || "";
+        byTestId("edit-labels-input").value = (refreshed.labels || []).join(", ");
+        if (byTestId("edit-parent-input")) {
+          byTestId("edit-parent-input").value = refreshed.parent_number ? String(refreshed.parent_number) : "";
+        }
+        editors["edit-desc"].setValue(refreshed.description || "");
+        renderEditFormAttachments(refreshed);
+        byTestId("edit-conflict-banner").classList.add("hidden");
+      } catch (err) {
+        showGlobalError(err.message);
       }
     });
 
@@ -7507,6 +8210,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
 
     initTheme();
     loadSavedViews();
+    refreshInboxBadge();
     const navEntries = (window.performance && window.performance.getEntriesByType)
       ? window.performance.getEntriesByType("navigation")
       : [];

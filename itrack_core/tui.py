@@ -1,7 +1,7 @@
 """Zero-dependency stdlib curses Terminal UI (TUI) for iTrack — 100% CLI & Web GUI Feature Parity.
 
-Provides an interactive 7-view terminal dashboard (`resume`, `issues`, `board`,
-`detail`, `comments`, `ops`, `search`) backed directly by `IssueStore`, with a
+Provides an interactive 8-view terminal dashboard (`resume`, `issues`, `board`,
+`detail`, `comments`, `ops`, `search`, `inbox`) backed directly by `IssueStore`, with a
 completely headless-testable `TuiController` + text-buffer renderer and a
 deterministic non-interactive `--snapshot` mode for CI, pipes, Web UI preview,
 MCP, and AI agents.
@@ -16,6 +16,7 @@ import textwrap
 from typing import Any, Literal, cast
 
 from itrack_core.analytics import compute_workspace_stats
+from itrack_core.backups import create_backup, list_backups, restore_backup
 from itrack_core.changelog import generate_changelog
 from itrack_core.context_packer import pack_compact_issue_context
 from itrack_core.exporter import export_issues, import_issues_json
@@ -27,6 +28,12 @@ from itrack_core.git_tracker import (
     inspect_git_head,
     resolve_comment_traceability_with_git,
     sync_repo_commits,
+)
+from itrack_core.hooks import (
+    add_local_hook,
+    list_local_hooks,
+    remove_local_hook,
+    test_local_hook,
 )
 from itrack_core.ledger import (
     get_ledger_status,
@@ -47,6 +54,7 @@ from itrack_core.models import (
     VALID_BOARD_GROUP_BY,
     VALID_COMMENT_TAGS,
     VALID_EXPORT_FORMATS,
+    VALID_HOOK_ACTIONS,
     VALID_ISSUE_TYPES,
     VALID_PRIORITIES,
     VALID_RELATIONSHIP_TYPES,
@@ -75,6 +83,7 @@ from itrack_core.onboarding import (
 from itrack_core.remote_sync import get_remote_status
 from itrack_core.richtext import render_rich_html_for_cli
 from itrack_core.search_engine import execute_unified_search
+from itrack_core.secrets_guard import scan_workspace_for_secrets
 from itrack_core.server_ctl import get_server_status, start_server, stop_server
 from itrack_core.similarity import find_similar_issues
 from itrack_core.storage import IssueStore
@@ -91,21 +100,22 @@ BOARD_STATUS_ORDER: tuple[str, ...] = (
 )
 
 TUI_KEYBINDINGS: tuple[tuple[str, str, str], ...] = (
-    ("Global", "1-7 / Tab / #", "Views: 1=Resume, 2=Issues, 3=Board, 4=Detail, 5=Comments, 6=Ops, 7=Search | #=Jump"),
+    ("Global", "1-8 / Tab / #", "Views: 1=Resume, 2=Issues, 3=Board, 4=Detail, 5=Comments, 6=Ops, 7=Search, 8=Inbox | #=Jump"),
     ("Global", "r / ? / q", "Refresh live store / Toggle Help & Features overlay / Quit TUI"),
     ("Navigation", "j/k, Up/Down, PgUp/Dn", "Move selection or scroll; g/G top/bottom; Enter open; b/Esc back"),
     ("Resume", "c / R / Z / Enter", "Claim next ready / Open or ensure singleton 'repo' log / Reap stale claims / Open issue"),
     ("Issues", "/ F f P t L A M u H", "Search (DSL) / Find Similar / Status / Priority / Type / Label / Assignee / Milestone / Ready / Arch"),
-    ("Issues", "s / o / x / n / W / V", "Sort field / Order / Clear filters / Create / Create from Template / Saved View"),
+    ("Issues", "s / o / x / n / W / V / Q", "Sort field / Order / Clear filters / Create / Template / Saved View / Quick-Edit (If-Match)"),
     ("Issues", "Space / B / D", "Multi-select issue / Bulk Update selected / Bulk Delete selected (yes confirm)"),
     ("Board", "h/l, j/k, m/>/<, g", "Switch cols/cards, move card across workflow cols, cycle swimlane group-by"),
-    ("Detail", "e s p T c h X C A D", "Edit / Status / Priority / Type / Claim / Heartbeat / Close-Reopen / Clone / Archive / Delete"),
+    ("Detail", "e s p T c h X C A D", "Edit (If-Match) / Status / Priority / Type / Claim / Heartbeat / Close-Reopen / Clone / Archive / Delete"),
     ("Detail", "O v V x t N L U d", "File Scopes / Review Gate / Verify Record / Compact Context / Tag Filter / Sub / Link / DAG"),
     ("Detail", "+ Space - a S M E z F R K H", "Checklist +/-/Toggle / Comment / [SYNC-POINT] / Tagged+DiffStat / Edit / Del / Attach / Commit / Log"),
     ("Comments", "[ / ] / / A t o x Enter", "Prev/Next page / Search / Author / Tag filter / Sort / Clear / Jump to issue #N"),
     ("Ops", "R d D y Y c C T P b u", "Repo Log / Doctor / Auto-Fix / Ledger Sync / Merge Driver / GC / Templates / Changelog / Remote / Upgrade"),
-    ("Ops", "l v E M G I U W", "Labels mgr / Views mgr / Export / Import / Git-Sync / Onboard +/- / Web Server"),
+    ("Ops", "l v E M G I U W S B K h", "Labels / Views / Export / Import / Git-Sync / Onboard / Web / Secrets Scan / Backup / Restore / Local Hooks"),
     ("Search", "/ m x z E t a H C V c", "Query / Mode(grouped|hits) / Regex / Fuzzy / Explain / Entity / Apply DYM / History / Clear / SaveView / Reset"),
+    ("Inbox", "j/k Enter A X Z @ c", "Move / Open Issue / Approve Review / Request Changes / Reap Stale / Filter @actor / Clear filter"),
 )
 
 
@@ -237,7 +247,13 @@ class TuiController:
         self.uni_search_data: dict[str, Any] = {}
         self.uni_search_history: list[dict[str, Any]] = []
 
-        # Info modal overlay (Compact Context, Similar Issues, Changelog, Doctor, Upgrade)
+        # Inbox view state (v2.2.0)
+        self.inbox_actor: str = ""
+        self.inbox_idx: int = 0
+        self.inbox_data: dict[str, Any] = {}
+        self._quick_edit_target: tuple[int, str] | None = None
+
+        # Info modal overlay (Compact Context, Similar Issues, Changelog, Doctor, Upgrade, Secrets, Hooks)
         self.info_overlay_title: str | None = None
         self.info_overlay_lines: list[str] = []
         self.info_overlay_scroll: int = 0
@@ -254,7 +270,7 @@ class TuiController:
         # Overlays / prompts / status feedback
         self.show_help: bool = False
         self.prompt: _PromptSession | None = None
-        self.status_message: str = "Ready. Press ? for keybindings, 1-7 to switch views, # to jump, q to quit."
+        self.status_message: str = "Ready. Press ? for keybindings, 1-8 to switch views, # to jump, q to quit."
         self.status_level: str = "normal"
         self.should_quit: bool = False
 
@@ -360,6 +376,15 @@ class TuiController:
             self.detail_scope_conflicts = None
 
         self._refresh_ops_data()
+        self._refresh_inbox_data()
+
+    def _refresh_inbox_data(self) -> None:
+        self.inbox_data = self.store.get_inbox_feed(
+            actor=self.inbox_actor.strip() or None,
+            limit=50,
+        )
+        inbox_items = self.inbox_data.get("items") or []
+        self.inbox_idx = max(0, min(self.inbox_idx, len(inbox_items) - 1)) if inbox_items else 0
 
     def _refresh_ops_data(self) -> None:
         stats = compute_workspace_stats(self.store)
@@ -410,6 +435,18 @@ class TuiController:
         repo_iss = self.store.get_repo_issue()
         stale_claims = self.store.list_stale_claims()
         pending_reviews = self.store.list_reviews(state="pending")
+        try:
+            backups_info = list_backups(self.store)
+        except Exception:  # pragma: no cover
+            backups_info = {"count": 0, "backups": []}
+        try:
+            hooks_info = list_local_hooks(self.store.data_dir)
+        except Exception:  # pragma: no cover
+            hooks_info = {"count": 0, "hooks": []}
+        try:
+            secrets_info = scan_workspace_for_secrets(self.store)
+        except Exception:  # pragma: no cover
+            secrets_info = {"clean": True, "findings_count": 0, "findings": []}
         self.ops_data = {
             "stats": stats,
             "milestones": milestones,
@@ -434,6 +471,9 @@ class TuiController:
             "repo_issue": repo_iss,
             "stale_claims": stale_claims,
             "pending_reviews": pending_reviews,
+            "backups": backups_info,
+            "hooks": hooks_info,
+            "secrets": secrets_info,
         }
 
     def _refresh_unified_search(self, *, record_history: bool = False) -> None:
@@ -609,6 +649,8 @@ class TuiController:
             elif kind == "edit_issue" and self.selected_issue_number is not None:
                 num = int(self.selected_issue_number)
                 upd_kwargs: dict[str, Any] = {"actor": self.actor}
+                if self.detail_issue and self.detail_issue.get("updated_at"):
+                    upd_kwargs["expected_updated_at"] = str(self.detail_issue["updated_at"])
                 if vals.get("summary", "").strip():
                     upd_kwargs["summary"] = vals["summary"].strip()
                 if vals.get("description", "").strip():
@@ -1043,6 +1085,72 @@ class TuiController:
                 )
                 self.refresh()
                 self._set_status(f"Saved search as view '{sv['name']}'.", "ok")
+            elif kind == "quick_edit_issue" and self._quick_edit_target is not None:
+                q_num, q_updated = self._quick_edit_target
+                self._quick_edit_target = None
+                q_kw: dict[str, Any] = {"actor": self.actor, "expected_updated_at": q_updated}
+                st_v = vals.get("status", "").strip().lower()
+                if st_v:
+                    q_kw["status"] = st_v
+                pr_v = vals.get("priority", "").strip().lower()
+                if pr_v:
+                    q_kw["priority"] = pr_v
+                as_v = vals.get("assignee", "").strip()
+                if as_v:
+                    q_kw["assignee"] = None if as_v.lower() in ("none", "clear", "-") else as_v
+                updated = self.store.update_issue(q_num, **q_kw)
+                self.refresh()
+                self._set_status(
+                    f"Quick-edited #{updated['number']} -> {updated['status']} | {updated['priority']} | {updated.get('assignee') or '-'}.",
+                    "ok",
+                )
+            elif kind == "inbox_actor_filter":
+                self.inbox_actor = vals.get("actor", "").strip()
+                self.inbox_idx = 0
+                self._refresh_inbox_data()
+                self._set_status(
+                    f"Inbox actor filter: {self.inbox_actor or '(all)'} ({self.inbox_data.get('total_attention', 0)} item(s)).",
+                    "ok",
+                )
+            elif kind == "inbox_request_changes":
+                inum = parse_issue_number(vals.get("issue_number", ""))
+                note = vals.get("note", "").strip() or "Changes requested from TUI Inbox"
+                self.store.request_changes(inum, note=note, move_to_in_progress=True, actor=self.actor)
+                self.refresh()
+                self._set_status(f"Requested changes on #{inum} and moved to in_progress.", "ok")
+            elif kind == "backup_restore_prompt":
+                bref = vals.get("backup_ref", "").strip() or "latest"
+                res = restore_backup(self.store, bref, actor=self.actor)
+                self.refresh()
+                self._set_status(
+                    f"Restored backup {res['restored_from']} (safety={res['safety_backup']['backup_id']}).",
+                    "ok",
+                )
+            elif kind == "hook_manage_prompt":
+                hact = vals.get("action", "list").strip().lower()
+                if hact == "add":
+                    evs = [e.strip() for e in vals.get("events", "*").split(",") if e.strip()] or ["*"]
+                    added = add_local_hook(
+                        self.store.data_dir,
+                        name=vals.get("name", "").strip(),
+                        events=evs,
+                        action=vals.get("hook_action", "desktop_notify").strip().lower(),
+                        target=vals.get("target", "").strip(),
+                    )
+                    self.refresh()
+                    self._set_status(f"Added local hook [{added['hook']['id']}] {added['hook']['name']}.", "ok")
+                elif hact == "remove":
+                    rem = remove_local_hook(self.store.data_dir, vals.get("name", "").strip())
+                    self.refresh()
+                    self._set_status(f"Removed local hook [{rem['removed']['id']}] {rem['removed']['name']}.", "ok")
+                elif hact == "test":
+                    tst = test_local_hook(self.store.data_dir, vals.get("name", "").strip(), dry_run=True)
+                    self._set_status(f"Tested hook {tst['hook']['name']}: ok={tst['ok']}.", "ok")
+                else:
+                    hks = list_local_hooks(self.store.data_dir).get("hooks") or []
+                    lines_h = [f"[{h['id']}] {h['name']} | {h['action']} | events={','.join(h.get('events') or [])} | target={h.get('target') or '-'}" for h in hks] or ["(no local hooks configured in gitignored local-hooks.json)"]
+                    self._open_info_overlay(f"Local Event Hooks ({len(hks)})", lines_h)
+                    self._set_status(f"Showing {len(hks)} local event hook(s).", "ok")
         except ITrackError as err:
             self._set_status(f"Error: {err.message}", "error")
         except OSError as exc:
@@ -1105,7 +1213,7 @@ class TuiController:
             self.refresh()
             self._set_status("Refreshed live data from SQLite.", "ok")
             return True
-        if key in ("1", "2", "3", "4", "5", "6", "7"):
+        if key in ("1", "2", "3", "4", "5", "6", "7", "8"):
             idx = int(key) - 1
             if idx < len(VALID_TUI_VIEWS):
                 self.switch_view(VALID_TUI_VIEWS[idx])
@@ -1134,6 +1242,75 @@ class TuiController:
             return self._handle_ops_key(key)
         if self.view == "search":
             return self._handle_search_key(key)
+        if self.view == "inbox":
+            return self._handle_inbox_key(key)
+        return False
+
+    def _handle_inbox_key(self, key: str) -> bool:
+        items = self.inbox_data.get("items") or []
+        if key in ("j", "DOWN"):
+            if items:
+                self.inbox_idx = min(len(items) - 1, self.inbox_idx + 1)
+            return True
+        if key in ("k", "UP"):
+            if items:
+                self.inbox_idx = max(0, self.inbox_idx - 1)
+            return True
+        if key == "g":
+            self.inbox_idx = 0
+            return True
+        if key == "G":
+            if items:
+                self.inbox_idx = len(items) - 1
+            return True
+        if key in ("ENTER", "\n", "\r"):
+            if items and 0 <= self.inbox_idx < len(items):
+                self.open_issue(int(items[self.inbox_idx]["issue_number"]))
+            return True
+        if key == "A":
+            if items and 0 <= self.inbox_idx < len(items):
+                sel = items[self.inbox_idx]
+                if sel.get("category") == "pending_review":
+                    try:
+                        self.store.approve_review(int(sel["issue_number"]), note="Approved from TUI Inbox", actor=self.actor)
+                        self.refresh()
+                        self._set_status(f"Approved review for #{sel['issue_number']}.", "ok")
+                    except ITrackError as err:
+                        self._set_status(f"Approve failed: {err.message}", "error")
+                else:
+                    self._set_status("Select a pending_review item to approve.", "warn")
+            return True
+        if key == "X":
+            if items and 0 <= self.inbox_idx < len(items):
+                sel = items[self.inbox_idx]
+                if sel.get("category") == "pending_review":
+                    self._start_prompt(
+                        "inbox_request_changes",
+                        [
+                            ("issue_number", "Issue #N", str(sel["issue_number"])),
+                            ("note", "Requested changes feedback", ""),
+                        ],
+                    )
+                else:
+                    self._set_status("Select a pending_review item to request changes.", "warn")
+            return True
+        if key == "Z":
+            try:
+                res = self.store.reap_stale_claims(dry_run=False, reset_status="open", actor=self.actor)
+                self.refresh()
+                self._set_status(f"Reaped {res['reaped_count']} stale claim(s).", "ok")
+            except ITrackError as err:
+                self._set_status(f"Reap stale failed: {err.message}", "error")
+            return True
+        if key == "@":
+            self._start_prompt("inbox_actor_filter", [("actor", "Filter Inbox by @actor (blank=all)", self.inbox_actor)])
+            return True
+        if key == "c":
+            self.inbox_actor = ""
+            self.inbox_idx = 0
+            self._refresh_inbox_data()
+            self._set_status("Cleared Inbox actor filter.", "ok")
+            return True
         return False
 
     def _handle_search_key(self, key: str) -> bool:
@@ -1445,6 +1622,18 @@ class TuiController:
                     ("file_scopes", "File scopes CSV (optional, e.g. src/auth/**)", ""),
                 ],
             )
+            return True
+        if key == "Q":
+            if self.issues_items and 0 <= self.issues_idx < len(self.issues_items):
+                sel = self.issues_items[self.issues_idx]
+                self._quick_edit_target = (int(sel["number"]), str(sel.get("updated_at") or ""))
+                steps = [
+                    ("priority", f"Priority ({'/'.join(VALID_PRIORITIES)}, blank=keep)", str(sel.get("priority") or "")),
+                    ("assignee", "Assignee (blank=keep, 'clear' to unassign)", str(sel.get("assignee") or "")),
+                ]
+                if sel.get("issue_type") != "repo":
+                    steps.insert(0, ("status", f"Status ({'/'.join(VALID_STATUSES)}, blank=keep)", str(sel.get("status") or "")))
+                self._start_prompt("quick_edit_issue", steps)
             return True
         return False
 
@@ -2061,6 +2250,53 @@ class TuiController:
             except ITrackError as err:
                 self._set_status(f"Upgrade check: {err.message}", "warn")
             return True
+        if key == "S":
+            try:
+                sec = scan_workspace_for_secrets(self.store)
+                sec_status = "CLEAN" if sec["clean"] else f"{sec['findings_count']} FINDING(S)"
+                lines_sec = [
+                    f"Status: {sec_status}",
+                    f"Scanned: issues={sec['scanned']['issues']}, comments={sec['scanned']['comments']}, verifications={sec['scanned']['verifications']}",
+                    "",
+                ]
+                for f in sec.get("findings") or []:
+                    lines_sec.append(f"[!] #{f['issue_number']} {f['source']} ({f['label']}): {f['preview']}")
+                if sec["clean"]:
+                    lines_sec.append("No high-confidence secrets detected.")
+                self._open_info_overlay("Secret Leak Guard Scan", lines_sec)
+                self._set_status(
+                    "Secrets scan: CLEAN." if sec["clean"] else f"Secrets scan: {sec['findings_count']} finding(s)!",
+                    "ok" if sec["clean"] else "warn",
+                )
+            except ITrackError as err:
+                self._set_status(f"Secrets scan failed: {err.message}", "error")
+            return True
+        if key == "B":
+            try:
+                res = create_backup(self.store, reason="tui-manual", actor=self.actor)
+                self.refresh()
+                self._set_status(f"Created backup {res['backup_id']} ({res['size_bytes']} bytes).", "ok")
+            except ITrackError as err:
+                self._set_status(f"Backup failed: {err.message}", "error")
+            return True
+        if key == "K":
+            self._start_prompt(
+                "backup_restore_prompt",
+                [("backup_ref", "Backup ID/filename or 'latest'", "latest")],
+            )
+            return True
+        if key == "h":
+            self._start_prompt(
+                "hook_manage_prompt",
+                [
+                    ("action", "Local hook action (list/add/remove/test)", "list"),
+                    ("name", "Hook name or ID (for add/remove/test)", ""),
+                    ("events", "Events CSV or * (for add)", "*"),
+                    ("hook_action", f"Action ({'/'.join(VALID_HOOK_ACTIONS)}, for add)", "desktop_notify"),
+                    ("target", "Target log path or command (for add)", ""),
+                ],
+            )
+            return True
         return False
 
     # ------------------------------------------------------------------
@@ -2068,9 +2304,12 @@ class TuiController:
     # ------------------------------------------------------------------
     def _render_header(self, width: int) -> list[_StyledLine]:
         title = f" iTrack v{VERSION} TUI  |  {self.store.data_dir.name} "
+        inbox_cnt = int(self.inbox_data.get("total_attention") or 0)
         tabs: list[str] = []
         for idx, name in enumerate(VALID_TUI_VIEWS, 1):
             label = f"{idx}:{name.capitalize()}"
+            if name == "inbox" and inbox_cnt > 0:
+                label = f"{label}({inbox_cnt})"
             tabs.append(f"[{label}]" if name == self.view else f" {label} ")
         tab_bar = " ".join(tabs)
         right = " #:Jump  ?:Help  q:Quit "
@@ -2089,13 +2328,14 @@ class TuiController:
                 _StyledLine(_pad(prompt_bar, width), "header"),
             ]
         hints_by_view = {
-            "resume": "j/k:Move Enter:Open c:Claim R:RepoLog Z:ReapStale #:Jump r:Refresh 1-6:Views ?:Help q:Quit",
-            "issues": "j/k:Move Enter:Open /:Find F:Similar f/P/t/L/A/M/u/H:Filter Space:Sel B/D:Bulk n:New V:Views x:Clear",
-            "board": "h/l:Col  j/k:Card  Enter:Open  m/>:Next Col  <:Prev Col  g:GroupBy  r:Refresh  1-6:Views",
+            "resume": "j/k:Move Enter:Open c:Claim R:RepoLog Z:ReapStale #:Jump r:Refresh 1-8:Views ?:Help q:Quit",
+            "issues": "j/k:Move Enter:Open /:Find F:Similar Q:QuickEdit f/P/t/L/A/M/u/H:Filter Space:Sel B/D:Bulk n:New V:Views",
+            "board": "h/l:Col  j/k:Card  Enter:Open  m/>:Next Col  <:Prev Col  g:GroupBy  r:Refresh  1-8:Views",
             "detail": "e:Edit s/p/T/c/h/X O:Scope v:Rev V:Verify x:Compact t:Tag a/S/E/z:Cmt +/-/Spc:Chk F/R:Att K:Git H:Log",
-            "comments": "j/k:Move  [/]:Page  /:Search  A:Author  t:Tag  o:Sort  x:Clear  Enter:Open Issue  1-7:Views",
-            "ops": "j/k:Scroll R:Repo d/D:Doctor y/Y:Ledger c/C:GC T:Tpl P:Changelog b:Remote u:Upgr l:Lbl v:View G:Git W:Web",
+            "comments": "j/k:Move  [/]:Page  /:Search  A:Author  t:Tag  o:Sort  x:Clear  Enter:Open Issue  1-8:Views",
+            "ops": "j/k:Scroll R:Repo d/D:Doc y/Y:Led c/C:GC T:Tpl P:Chg S:Secrets B/K:Backup h:Hooks G:Git W:Web 1-8:Views",
             "search": "/:Query m:Mode x:Regex z:Fuzzy E:Explain t:Entity a:ApplyDYM H:History C:ClrHist V:SaveView c:Reset Enter:Open",
+            "inbox": "j/k:Move  Enter:Open  A:ApproveReview  X:RequestChanges  Z:ReapStale  @:FilterActor  c:Clear  1-8:Views",
         }
         return [
             _StyledLine("-" * width, "dim"),
@@ -2668,6 +2908,20 @@ class TuiController:
         if milestones:
             ms_str = ", ".join(f"{m['milestone']}({m.get('completed_issues', 0)}/{m.get('total', 0)})" for m in milestones[:6])
             lines.append(_StyledLine(_pad(f"   Milestones : {ms_str}", width), "normal"))
+        tis = stats.get("time_in_status") or {}
+        if tis.get("bottleneck_status"):
+            b_st = tis["bottleneck_status"]
+            b_m = (tis.get("by_status") or {}).get(b_st) or {}
+            lines.append(
+                _StyledLine(
+                    _pad(f"   Bottleneck : {b_st} (avg={b_m.get('avg_hours')}h, p90={b_m.get('p90_hours')}h, n={b_m.get('samples')})", width),
+                    "warn",
+                )
+            )
+        wcp = stats.get("workspace_critical_path") or {}
+        if wcp.get("length", 0) > 0:
+            cp_chain = " -> ".join(f"#{n['number']}" for n in (wcp.get("nodes") or []))
+            lines.append(_StyledLine(_pad(f"   Crit Path  : ({wcp['length']}) {cp_chain}", width), "accent"))
 
         lines.append(_StyledLine("", "normal"))
         lines.append(_StyledLine(_pad(f" [Labels ({len(labels)}) & Saved Views ({len(saved_views)})]  (l:Labels Mgr  v:Views Mgr)", width), "tab"))
@@ -2691,7 +2945,8 @@ class TuiController:
         lines.append(
             _StyledLine(
                 _pad(
-                    f"   Git Hook   : {'INSTALLED' if git_hook.get('installed') else 'not installed'}",
+                    f"   Git Hooks  : post-commit={'INSTALLED' if git_hook.get('installed') else 'off'}  |  "
+                    f"pre-commit={'INSTALLED' if git_hook.get('pre_commit_installed') else 'off'}",
                     width,
                 ),
                 "ok" if git_hook.get("installed") else "warn",
@@ -2781,6 +3036,22 @@ class TuiController:
                     width,
                 ),
                 "normal",
+            )
+        )
+        sec_info = ops.get("secrets") or {}
+        bak_info = ops.get("backups") or {}
+        hk_info = ops.get("hooks") or {}
+        lines.append(_StyledLine("", "normal"))
+        lines.append(_StyledLine(_pad(" [v2.2 Hardening: Secrets Guard, Rolling Backups & Local Hooks]  (S:Scan  B:Backup  K:Restore  h:Hooks)", width), "tab"))
+        sec_lbl = "CLEAN" if sec_info.get("clean", True) else f"{sec_info.get('findings_count', 0)} FINDING(S)"
+        lines.append(
+            _StyledLine(
+                _pad(
+                    f"   Secrets     : {sec_lbl}  |  Backups: {bak_info.get('count', 0)} snapshot(s)  |  "
+                    f"Local Hooks: {hk_info.get('count', 0)} configured",
+                    width,
+                ),
+                "ok" if sec_info.get("clean", True) else "warn",
             )
         )
 
@@ -2902,12 +3173,50 @@ class TuiController:
             body = self._render_comments_body(w, body_h)
         elif self.view == "search":
             body = self._render_search_body(w, body_h)
+        elif self.view == "inbox":
+            body = self._render_inbox_body(w, body_h)
         else:
             body = self._render_ops_body(w, body_h)
 
         while len(body) < body_h:
             body.append(_StyledLine(" " * w, "normal"))
         return [*header, *body[:body_h], *footer]
+
+    def _render_inbox_body(self, width: int, body_h: int) -> list[_StyledLine]:
+        feed = self.inbox_data or {}
+        counts = feed.get("counts") or {}
+        items = feed.get("items") or []
+        actor_lbl = f" @{feed['actor']}" if feed.get("actor") else " (all actors)"
+        lines: list[_StyledLine] = [
+            _StyledLine(
+                _pad(
+                    f" Needs My Attention Inbox{actor_lbl}  |  Total={feed.get('total_attention', 0)}  "
+                    f"(Reviews={counts.get('pending_reviews', 0)}, FailedVerify={counts.get('failed_verifications', 0)}, "
+                    f"StaleClaims={counts.get('stale_claims', 0)}, Mentions={counts.get('mentions', 0)}, "
+                    f"Blocked={counts.get('blocked_issues', 0)})",
+                    width,
+                ),
+                "accent",
+            ),
+            _StyledLine("-" * width, "dim"),
+        ]
+        if not items:
+            lines.append(_StyledLine(_pad("  All clear — nothing currently needs attention.", width), "ok"))
+            return lines[:body_h]
+        avail_rows = max(1, (body_h - len(lines)) // 2)
+        start = max(0, min(self.inbox_idx - avail_rows + 1, len(items) - avail_rows))
+        for idx in range(start, min(len(items), start + avail_rows)):
+            it = items[idx]
+            is_sel = idx == self.inbox_idx
+            prefix = ">" if is_sel else " "
+            row1 = (
+                f"{prefix} [{it['category']}] {it['display_id']} [{it['status']} | {it['priority']}] "
+                f"{it['summary']}"
+            )
+            row2 = f"    -> {it.get('detail') or ''}"
+            lines.append(_StyledLine(_pad(row1, width), "selected" if is_sel else _status_style(str(it.get("status") or ""))))
+            lines.append(_StyledLine(_pad(row2, width), "selected" if is_sel else "dim"))
+        return lines[:body_h]
 
     def render_lines(self, width: int = 120, height: int = 36) -> list[str]:
         """Return plain text lines representing the current TUI screen."""
@@ -2930,6 +3239,7 @@ class TuiController:
                 "issues_total": self.issues_total,
                 "comments_total": int(self.comments_data.get("total") or 0),
                 "search_total": int(self.uni_search_data.get("total") or 0),
+                "inbox_total": int(self.inbox_data.get("total_attention") or 0),
                 "board_columns": {st: len(self.board_columns.get(st) or []) for st in BOARD_STATUS_ORDER},
             },
             "keybindings": [

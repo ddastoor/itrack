@@ -2,6 +2,7 @@
 
 from itrack_core.models import (
     ConflictError,
+    DEFAULT_BACKUP_KEEP,
     DEFAULT_DISPLAY_MODE,
     DEFAULT_ISSUE_TYPE,
     DEFAULT_ONBOARD_FILES,
@@ -29,6 +30,7 @@ from itrack_core.models import (
     VALID_DISPLAY_MODES,
     VALID_EVENT_TYPES,
     VALID_EXPORT_FORMATS,
+    VALID_HOOK_ACTIONS,
     VALID_ISSUE_TYPES,
     VALID_PRIORITIES,
     VALID_RELATIONSHIP_TYPES,
@@ -69,6 +71,7 @@ from itrack_core.models import (
     validate_view_name,
 )
 from itrack_core.analytics import compute_milestone_rollups, compute_workspace_stats
+from itrack_core.backups import create_backup, list_backups, prune_backups, restore_backup
 from itrack_core.changelog import generate_changelog
 from itrack_core.context_packer import estimate_tokens, pack_compact_issue_context
 from itrack_core.git_tracker import (
@@ -85,8 +88,17 @@ from itrack_core.git_tracker import (
     parse_vcs_repo_url,
     remove_git_hook,
     resolve_git_ref_timestamp,
+    run_pre_commit_check,
     scan_git_commits,
     sync_repo_commits,
+)
+from itrack_core.hooks import (
+    LOCAL_HOOKS_FILENAME,
+    add_local_hook,
+    dispatch_local_hooks,
+    list_local_hooks,
+    remove_local_hook,
+    test_local_hook,
 )
 from itrack_core.ledger import (
     LEDGER_FILENAME,
@@ -126,6 +138,12 @@ from itrack_core.search_engine import (
     execute_unified_search,
     filter_issue_numbers_by_search_dsl,
     parse_search_query,
+)
+from itrack_core.secrets_guard import (
+    enforce_secrets_policy,
+    redact_secrets_in_text,
+    scan_text_for_secrets,
+    scan_workspace_for_secrets,
 )
 from itrack_core.similarity import find_similar_issues
 from itrack_core.storage import (
@@ -176,6 +194,7 @@ __all__ = [
     "BUILTIN_ISSUE_TEMPLATES",
     "ConflictError",
     "DATA_DIR_GITIGNORE_FILENAME",
+    "DEFAULT_BACKUP_KEEP",
     "DEFAULT_DATA_DIR_NAME",
     "DEFAULT_DISPLAY_MODE",
     "DEFAULT_ISSUE_TYPE",
@@ -190,6 +209,7 @@ __all__ = [
     "ITrackError",
     "IssueStore",
     "LEDGER_FILENAME",
+    "LOCAL_HOOKS_FILENAME",
     "MCP_TOOLS_CATALOG",
     "MERGE_DRIVER_NAME",
     "NotFoundError",
@@ -217,6 +237,7 @@ __all__ = [
     "VALID_DISPLAY_MODES",
     "VALID_EVENT_TYPES",
     "VALID_EXPORT_FORMATS",
+    "VALID_HOOK_ACTIONS",
     "VALID_ISSUE_TYPES",
     "VALID_PRIORITIES",
     "VALID_RELATIONSHIP_TYPES",
@@ -238,6 +259,7 @@ __all__ = [
     "WORK_ISSUE_TYPES",
     "ValidationError",
     "ZERO_ARG_TEXT",
+    "add_local_hook",
     "apply_upgrade",
     "attach_http_urls_to_media",
     "build_options_payload",
@@ -247,10 +269,13 @@ __all__ = [
     "compute_milestone_rollups",
     "compute_workspace_stats",
     "create_app",
+    "create_backup",
     "derive_github_traceability_urls",
     "derive_vcs_traceability_urls",
     "detect_before_after_pairs",
     "detect_caller_surface",
+    "dispatch_local_hooks",
+    "enforce_secrets_policy",
     "ensure_data_dir_gitignore",
     "ensure_itrack_directory",
     "estimate_tokens",
@@ -283,6 +308,8 @@ __all__ = [
     "install_git_hook",
     "install_merge_driver",
     "install_repo_onboarding",
+    "list_backups",
+    "list_local_hooks",
     "markdown_or_html_to_safe_html",
     "normalize_comment_tags",
     "normalize_file_scopes",
@@ -294,10 +321,13 @@ __all__ = [
     "parse_issue_refs",
     "parse_search_query",
     "parse_vcs_repo_url",
+    "prune_backups",
     "pull_remote_issues",
     "push_remote_issue",
     "rebuild_from_ledger",
+    "redact_secrets_in_text",
     "remove_git_hook",
+    "remove_local_hook",
     "remove_merge_driver",
     "remove_repo_onboarding",
     "render_continuation_instructions",
@@ -308,19 +338,24 @@ __all__ = [
     "resolve_data_dir",
     "resolve_git_ref_timestamp",
     "restart_server",
+    "restore_backup",
     "run_cli",
     "run_curses_tui",
     "run_mcp_stdio_server",
+    "run_pre_commit_check",
     "run_three_way_merge",
     "run_workspace_doctor",
     "run_workspace_gc",
     "sanitize_attachment_filename",
     "sanitize_rich_html",
     "scan_git_commits",
+    "scan_text_for_secrets",
+    "scan_workspace_for_secrets",
     "start_server",
     "stop_server",
     "sync_ledger",
     "sync_repo_commits",
+    "test_local_hook",
     "validate_checklist_text",
     "validate_git_sha",
     "validate_iso_date",

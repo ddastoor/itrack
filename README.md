@@ -15,7 +15,7 @@ When a user tells an AI agent in a brand-new project:
 
 The agent executes **Bootstrap Mode** once:
 
-1. **Download and unpack the latest release bundle (`itrack-v2.1.1.zip`) into `./itrack/` at the host project root:**
+1. **Download and unpack the latest release bundle (`itrack-v2.2.0.zip`) into `./itrack/` at the host project root:**
    ```bash
    gh release download --repo ddastoor/itrack --pattern 'itrack-v*.zip' --dir .
    unzip -o itrack-v*.zip

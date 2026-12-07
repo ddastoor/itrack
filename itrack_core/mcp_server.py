@@ -8,12 +8,20 @@ import sys
 from typing import Any, BinaryIO, TextIO
 
 from itrack_core.analytics import compute_workspace_stats
+from itrack_core.backups import create_backup, list_backups, prune_backups, restore_backup
 from itrack_core.changelog import generate_changelog
 from itrack_core.context_packer import pack_compact_issue_context
 from itrack_core.git_tracker import (
     inspect_git_head,
     resolve_comment_traceability_with_git,
+    run_pre_commit_check,
     sync_repo_commits,
+)
+from itrack_core.hooks import (
+    add_local_hook,
+    list_local_hooks,
+    remove_local_hook,
+    test_local_hook,
 )
 from itrack_core.ledger import (
     get_ledger_status,
@@ -30,6 +38,7 @@ from itrack_core.onboarding import (
 )
 from itrack_core.remote_sync import get_remote_status, pull_remote_issues, push_remote_issue
 from itrack_core.search_engine import SEARCH_SYNTAX_GUIDE, execute_unified_search
+from itrack_core.secrets_guard import scan_workspace_for_secrets
 from itrack_core.similarity import find_similar_issues
 from itrack_core.models import (
     ITrackError,
@@ -231,6 +240,8 @@ MCP_TOOLS_CATALOG: list[dict[str, Any]] = [
                 "release_url": {"type": "string"},
                 "auto_git": {"type": "boolean", "default": False},
                 "repo_path": {"type": "string"},
+                "allow_secrets": {"type": "boolean", "default": False},
+                "redact_secrets": {"type": "boolean", "default": False},
             },
             "required": ["issue_number", "body"],
         },
@@ -255,6 +266,8 @@ MCP_TOOLS_CATALOG: list[dict[str, Any]] = [
                 "release_url": {"type": "string"},
                 "auto_git": {"type": "boolean", "default": False},
                 "repo_path": {"type": "string"},
+                "allow_secrets": {"type": "boolean", "default": False},
+                "redact_secrets": {"type": "boolean", "default": False},
             },
             "required": ["issue_number", "body"],
         },
@@ -716,6 +729,58 @@ MCP_TOOLS_CATALOG: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "itrack_inbox",
+        "description": "Fetch the prioritized 'Needs My Attention' inbox feed: pending reviews, failed verifications, stale claims, @mentions, and blocked issues.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "actor": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+            },
+        },
+    },
+    {
+        "name": "itrack_secrets_scan",
+        "description": "Audit the workspace (issues, comments, checklists, verifications, reviews, text attachments) for high-confidence leaked secrets/credentials, or run the pre-commit WAL+ledger+secrets check.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pre_commit_check": {"type": "boolean", "default": False},
+                "repo_path": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "itrack_backups",
+        "description": "List, create, restore, or prune rolling local SQLite online backups in gitignored itrack-issues/.backups/.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "create", "restore", "prune"], "default": "list"},
+                "reason": {"type": "string", "default": "manual"},
+                "backup_id": {"type": "string", "default": "latest"},
+                "keep": {"type": "integer", "default": 15},
+                "actor": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "itrack_hooks",
+        "description": "Manage security-first gitignored machine-local event hooks & notifications (itrack-issues/local-hooks.json).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "add", "remove", "test"], "default": "list"},
+                "name": {"type": "string"},
+                "ref": {"type": "string"},
+                "events": {"type": "array", "items": {"type": "string"}},
+                "hook_action": {"type": "string", "enum": ["desktop_notify", "log_file", "command"]},
+                "target": {"type": "string"},
+                "dry_run": {"type": "boolean", "default": False},
+            },
+        },
+    },
 ]
 
 
@@ -774,6 +839,8 @@ def _dispatch_tool(store: IssueStore, name: str, args: dict[str, Any]) -> Any:
             due_date=args.get("due_date"),
             parent_number=args.get("parent_number"),
             checklist=args.get("checklist"),
+            allow_secrets=bool(args.get("allow_secrets", False)),
+            redact_secrets=bool(args.get("redact_secrets", False)),
             actor=args.get("actor"),
         )
     if name == "itrack_update_issue":
@@ -783,6 +850,9 @@ def _dispatch_tool(store: IssueStore, name: str, args: dict[str, Any]) -> Any:
             "status": args.get("status"),
             "priority": args.get("priority"),
             "issue_type": args.get("issue_type"),
+            "expected_updated_at": args.get("expected_updated_at"),
+            "allow_secrets": bool(args.get("allow_secrets", False)),
+            "redact_secrets": bool(args.get("redact_secrets", False)),
             "actor": args.get("actor"),
         }
         if "assignee" in args:
@@ -838,6 +908,8 @@ def _dispatch_tool(store: IssueStore, name: str, args: dict[str, Any]) -> Any:
             args["issue_number"],
             args["body"],
             author=args.get("author"),
+            allow_secrets=bool(args.get("allow_secrets", False)),
+            redact_secrets=bool(args.get("redact_secrets", False)),
             **trace_kw,
         )
         if args.get("status") is not None:
@@ -860,6 +932,8 @@ def _dispatch_tool(store: IssueStore, name: str, args: dict[str, Any]) -> Any:
             comment_id=args.get("comment_id"),
             replace_latest=bool(args.get("replace_latest", False)),
             author=args.get("author"),
+            allow_secrets=bool(args.get("allow_secrets", False)),
+            redact_secrets=bool(args.get("redact_secrets", False)),
             **trace_kw,
         )
         if args.get("status") is not None:
@@ -1175,6 +1249,36 @@ def _dispatch_tool(store: IssueStore, name: str, args: dict[str, Any]) -> Any:
             return {"ok": True, **SEARCH_SYNTAX_GUIDE}
         items = store.list_search_history(limit=int(args.get("limit", 20)))
         return {"ok": True, "total": len(items), "items": items}
+    if name == "itrack_inbox":
+        return store.get_inbox_feed(actor=args.get("actor"), limit=int(args.get("limit", 50)))
+    if name == "itrack_secrets_scan":
+        if bool(args.get("pre_commit_check", False)):
+            return run_pre_commit_check(store, repo_path=args.get("repo_path"), stage_ledger=False)
+        return scan_workspace_for_secrets(store)
+    if name == "itrack_backups":
+        act = str(args.get("action") or "list").strip().lower()
+        if act == "create":
+            return create_backup(store, reason=str(args.get("reason") or "manual"), keep=int(args.get("keep", 15)), actor=args.get("actor"))
+        if act == "restore":
+            return restore_backup(store, str(args.get("backup_id") or "latest"), actor=args.get("actor"))
+        if act == "prune":
+            return prune_backups(store, keep=int(args.get("keep", 15)))
+        return list_backups(store)
+    if name == "itrack_hooks":
+        act = str(args.get("action") or "list").strip().lower()
+        if act == "add":
+            return add_local_hook(
+                store.data_dir,
+                name=str(args.get("name") or ""),
+                events=args.get("events") or [],
+                action=str(args.get("hook_action") or ""),
+                target=str(args.get("target") or ""),
+            )
+        if act == "remove":
+            return remove_local_hook(store.data_dir, str(args.get("ref") or args.get("name") or ""))
+        if act == "test":
+            return test_local_hook(store.data_dir, str(args.get("ref") or args.get("name") or ""), dry_run=bool(args.get("dry_run", False)))
+        return list_local_hooks(store.data_dir)
     raise ValidationError(f"Unknown MCP tool '{name}'.", code="unknown_tool")
 
 

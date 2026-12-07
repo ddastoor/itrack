@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-VERSION: str = "2.1.1"
+VERSION: str = "2.2.0"
 MAX_SQLITE_INT: int = (1 << 63) - 1
 
 VALID_STATUSES: tuple[str, ...] = (
@@ -93,8 +93,10 @@ DEFAULT_ONBOARD_FILES: tuple[str, ...] = (
     "GEMINI.md",
 )
 RESUME_ACTIVE_STATUSES: tuple[str, ...] = ("in_progress", "on_hold", "blocked", "in_review")
-VALID_TUI_VIEWS: tuple[str, ...] = ("resume", "issues", "board", "detail", "comments", "ops", "search")
+VALID_TUI_VIEWS: tuple[str, ...] = ("resume", "issues", "board", "detail", "comments", "ops", "search", "inbox")
 DEFAULT_TUI_VIEW: str = "resume"
+VALID_HOOK_ACTIONS: tuple[str, ...] = ("desktop_notify", "log_file", "command")
+DEFAULT_BACKUP_KEEP: int = 15
 VALID_SEARCH_MODES: tuple[str, ...] = ("grouped", "hits")
 VALID_SEARCH_ENTITIES: tuple[str, ...] = (
     "issue",
@@ -856,10 +858,10 @@ FEATURES_CATALOG: list[dict[str, str]] = [
     },
     {
         "slug": "paginated-listing",
-        "title": "Paginated Listing, Ready Queue, Kanban Board & Interactive Terminal TUI",
-        "description": "Lists issues in paginated Table, interactive Web Kanban Board, or zero-dependency stdlib curses Terminal TUI (`itrack.py tui` across 7 full-parity views: Resume, Issues, Board, Detail, Comments, Ops & Unified Search with `--snapshot` support), plus Saved Views presets and dependency-aware Ready Queue.",
-        "ui_location": "Issues list table, Saved Views bar, Board tab (nav-board), Search tab (nav-search), Stats tab (nav-stats) & Terminal TUI (`itrack.py tui`)",
-        "cli_command": "itrack.py list [--ready] [--parent N] [--page N] [--per-page N] | itrack.py next | itrack.py board [--group-by ...] | itrack.py tui [--view resume|issues|board|detail|comments|ops|search] [--issue N] [--snapshot] | itrack.py view list|create|edit|run|delete",
+        "title": "Paginated Listing, Inline Quick-Edit, Ready Queue, Kanban Board & 8-View Terminal TUI",
+        "description": "Lists issues in paginated Table (with inline Status/Priority/Assignee quick-edit & optimistic concurrency), interactive drag-and-drop Web Kanban Board, or zero-dependency stdlib curses Terminal TUI (`itrack.py tui` across 8 full-parity views: Resume, Issues, Board, Detail, Comments, Ops, Unified Search & Inbox with `--snapshot` support), plus Saved Views presets and dependency-aware Ready Queue.",
+        "ui_location": "Issues list table (inline quick-edit), Saved Views bar, Board tab (nav-board), Search tab (nav-search), Inbox tab (nav-inbox), Stats tab (nav-stats) & Terminal TUI (`itrack.py tui`)",
+        "cli_command": "itrack.py list [--ready] [--parent N] [--page N] [--per-page N] | itrack.py next | itrack.py inbox [--for ACTOR] | itrack.py board [--group-by ...] | itrack.py tui [--view resume|issues|board|detail|comments|ops|search|inbox] [--issue N] [--snapshot] | itrack.py view list|create|edit|run|delete",
     },
     {
         "slug": "multi-field-filtering",
@@ -940,10 +942,10 @@ FEATURES_CATALOG: list[dict[str, str]] = [
     },
     {
         "slug": "activity-audit-log",
-        "title": "Audit Log, Git Commits, Changelog Generator, Health Doctor, Ledger & Remote Bridge",
-        "description": "Records second-precision UTC audit trails, links Git commits (`git-sync`, `git-hook`), generates grouped Markdown/JSON release changelogs (`changelog`), audits/repairs workspace health (`doctor [--fix]`), syncs human-diffable JSONL ledger + 3-way Git merge driver (`ledger`, `merge-driver`), deduplicates assets & vacuums DB (`gc`), self-upgrades (`upgrade`), and bridges GitHub/GitLab (`remote`).",
-        "ui_location": "Ops tab (nav-ops), Stats tab (nav-stats), Issue Detail -> Activity History & Git Commits",
-        "cli_command": "itrack.py doctor [--fix] | changelog --since <TAG> | ledger sync | merge-driver install | gc | upgrade --check | remote status|link|pull|push | history <N> | stats",
+        "title": "Audit Log, Critical Path, Time-in-Status, Secrets Guard, Backups, Pre-Commit Hook, Local Hooks & Ops",
+        "description": "Records second-precision UTC audit trails, links Git commits & installs pre-commit WAL+ledger + post-commit hooks (`git-sync`, `git-hook`), guards against secret/credential leaks (`secrets scan`, `--allow-secrets`, `--redact-secrets`), maintains rolling local SQLite backups (`backup create|list|restore|prune`), computes Milestone Critical Path & Time-in-Status bottlenecks (`stats`, `milestone list`), runs opt-in gitignored local event hooks/notifications (`hook list|add|remove|test`), generates changelogs (`changelog`), audits health (`doctor [--fix]`), syncs JSONL ledger + 3-way merge driver, deduplicates assets (`gc`), self-upgrades (`upgrade`), and bridges GitHub/GitLab (`remote`).",
+        "ui_location": "Ops tab (nav-ops), Inbox tab (nav-inbox), Stats tab (nav-stats), Issue Detail -> Activity History & Git Commits",
+        "cli_command": "itrack.py inbox | secrets scan | backup create|list|restore|prune | hook list|add|remove|test | pre-commit-check | doctor [--fix] | changelog --since <TAG> | ledger sync | merge-driver install | gc | upgrade --check | remote status|link|pull|push | history <N> | stats",
     },
     {
         "slug": "export-and-import",

@@ -149,8 +149,8 @@ PROVENANCE_MARKER_TYPE: str = "itrack-data-dir"
 PROVENANCE_SCHEMA_VERSION: int = 1
 DATA_DIR_GITIGNORE_FILENAME: str = ".gitignore"
 DATA_DIR_GITIGNORE_CONTENT: str = (
-    "# iTrack ephemeral runtime & SQLite transient files (do not commit)\n"
-    "# Keep itrack.db, .itrack-marker.json, and assets/ checked into Git!\n"
+    "# iTrack ephemeral runtime, local backups, local hooks & SQLite transient files (do not commit)\n"
+    "# Keep itrack.db, .itrack-marker.json, ledger.jsonl, and assets/ checked into Git!\n"
     "server.pid\n"
     "server.json\n"
     "server.log\n"
@@ -159,6 +159,8 @@ DATA_DIR_GITIGNORE_CONTENT: str = (
     "itrack.db-shm\n"
     "itrack.db-journal\n"
     ".itrack-marker.json.tmp.*\n"
+    ".backups/\n"
+    "local-hooks.json\n"
 )
 ITRACK_KNOWN_DATA_DIR_ENTRIES: frozenset[str] = frozenset(
     {
@@ -170,6 +172,8 @@ ITRACK_KNOWN_DATA_DIR_ENTRIES: frozenset[str] = frozenset(
         "itrack.db-journal",
         "ledger.jsonl",
         "assets",
+        ".backups",
+        "local-hooks.json",
         "server.pid",
         "server.json",
         "server.log",
@@ -602,11 +606,21 @@ def ensure_itrack_directory(
 
 
 def ensure_data_dir_gitignore(target: Path) -> Path:
-    """Create a Git-safe `.gitignore` inside `itrack-issues/` if absent (preserving any user customizations)."""
+    """Create a Git-safe `.gitignore` inside `itrack-issues/` or append missing critical local entries."""
     gitignore_path = target / DATA_DIR_GITIGNORE_FILENAME
     if not gitignore_path.exists():
         try:
             gitignore_path.write_text(DATA_DIR_GITIGNORE_CONTENT, encoding="utf-8")
+        except OSError:
+            pass
+    else:
+        try:
+            existing = gitignore_path.read_text(encoding="utf-8", errors="replace")
+            existing_lines = {ln.strip() for ln in existing.splitlines()}
+            missing = [entry for entry in (".backups/", "local-hooks.json") if entry not in existing_lines]
+            if missing:
+                sep = "" if (not existing or existing.endswith("\n")) else "\n"
+                gitignore_path.write_text(existing + sep + "\n".join(missing) + "\n", encoding="utf-8")
         except OSError:
             pass
     return gitignore_path
@@ -2100,8 +2114,12 @@ class IssueStore:
         mime_type: str | None = None,
         description: str = "",
         comment_id: int | str | None = None,
+        allow_secrets: bool = False,
+        redact_secrets: bool = False,
         actor: str | None = None,
     ) -> dict[str, Any]:
+        from .secrets_guard import enforce_secrets_policy
+
         num = parse_issue_number(issue_number)
         clean_filename = sanitize_attachment_filename(filename)
         if not content:
@@ -2110,6 +2128,31 @@ class IssueStore:
         actor_clean = _clean_actor(actor)
         clean_desc = validate_optional_text(description) or ""
         mime, safe_ext = _detect_attachment_mime(content, clean_filename, mime_type)
+
+        scan_fields: dict[str, str | None] = {"attachment.description": clean_desc}
+        is_text_att = (
+            len(content) <= 512 * 1024
+            and b"\x00" not in content
+            and not mime.startswith(("image/", "audio/", "video/", "font/"))
+        )
+        decoded_text: str | None = None
+        if is_text_att:
+            try:
+                decoded_text = content.decode("utf-8")
+                scan_fields[f"attachment:{clean_filename}"] = decoded_text
+            except UnicodeDecodeError:
+                decoded_text = None
+        checked_fields, _ = enforce_secrets_policy(
+            scan_fields,
+            allow_secrets=allow_secrets,
+            redact_secrets=redact_secrets,
+        )
+        clean_desc = checked_fields.get("attachment.description") or ""
+        if redact_secrets and decoded_text is not None:
+            new_txt = checked_fields.get(f"attachment:{clean_filename}")
+            if new_txt is not None:
+                content = new_txt.encode("utf-8")
+
         sha256 = hashlib.sha256(content).hexdigest()
         size_bytes = len(content)
         asset_id = f"{uuid.uuid4().hex}{safe_ext}"
@@ -2409,8 +2452,12 @@ class IssueStore:
         checklist: Sequence[str] | None = None,
         file_scopes: Sequence[str] | str | None = None,
         template: str | None = None,
+        allow_secrets: bool = False,
+        redact_secrets: bool = False,
         actor: str | None = None,
     ) -> dict[str, Any]:
+        from .secrets_guard import enforce_secrets_policy
+
         tpl_data: dict[str, Any] | None = None
         if template is not None and str(template).strip():
             tpl_data = self.get_template(str(template))
@@ -2420,11 +2467,25 @@ class IssueStore:
             pref = str(tpl_data["summary_prefix"])
             if pref and not summary.strip().startswith(pref.strip()):
                 eff_summary = f"{pref}{summary.strip()}"
-        clean_summary = validate_summary(eff_summary)
 
         eff_desc = description
         if (eff_desc is None or not str(eff_desc).strip()) and tpl_data and tpl_data.get("body_template"):
             eff_desc = str(tpl_data["body_template"])
+
+        checked_sec, _ = enforce_secrets_policy(
+            {
+                "summary": eff_summary if isinstance(eff_summary, str) else None,
+                "description": eff_desc if isinstance(eff_desc, str) else None,
+            },
+            allow_secrets=allow_secrets,
+            redact_secrets=redact_secrets,
+        )
+        if isinstance(eff_summary, str) and checked_sec.get("summary") is not None:
+            eff_summary = checked_sec["summary"] or eff_summary
+        if isinstance(eff_desc, str) and checked_sec.get("description") is not None:
+            eff_desc = checked_sec["description"]
+
+        clean_summary = validate_summary(eff_summary)
         desc_html, desc_text, desc_images = validate_mandatory_rich_text(
             eff_desc or "", field_label="Description"
         )
@@ -2614,10 +2675,17 @@ class IssueStore:
                 issue_row = self._ensure_issue_exists(cur, next_num)
                 result = self._build_issue_detail(cur, issue_row)
                 cur.execute("COMMIT;")
-                return result
             except Exception:
                 cur.execute("ROLLBACK;")
                 raise
+        self._dispatch_local_hooks_safe(
+            "issue_created",
+            issue_number=next_num,
+            actor=actor_clean,
+            summary=f"Issue #{next_num} created: {clean_summary}",
+            payload={"status": clean_status, "priority": clean_priority, "issue_type": clean_type},
+        )
+        return result
 
     def get_issue(self, number: int | str) -> dict[str, Any]:
         num = parse_issue_number(number)
@@ -3093,16 +3161,42 @@ class IssueStore:
         require_checklist_complete: bool = False,
         require_green_verify: bool = False,
         require_approved: bool = False,
+        expected_updated_at: str | None = None,
+        allow_secrets: bool = False,
+        redact_secrets: bool = False,
         actor: str | None = None,
     ) -> dict[str, Any]:
+        from .secrets_guard import enforce_secrets_policy
+
         num = parse_issue_number(number)
         actor_clean = _clean_actor(actor)
         paths_to_unlink: list[Path] = []
+
+        checked_sec, _ = enforce_secrets_policy(
+            {
+                "summary": summary if isinstance(summary, str) else None,
+                "description": description if isinstance(description, str) else None,
+            },
+            allow_secrets=allow_secrets,
+            redact_secrets=redact_secrets,
+        )
+        if isinstance(summary, str) and checked_sec.get("summary") is not None:
+            summary = checked_sec["summary"]
+        if isinstance(description, str) and checked_sec.get("description") is not None:
+            description = checked_sec["description"]
 
         with self._lock:
             cur = self._begin_immediate()
             try:
                 existing = self._ensure_issue_exists(cur, num)
+                if expected_updated_at is not None and str(expected_updated_at).strip():
+                    exp_clean = str(expected_updated_at).strip().strip('"').removeprefix("W/").strip('"')
+                    actual_upd = str(existing["updated_at"])
+                    if exp_clean != actual_upd:
+                        raise ConflictError(
+                            f"Issue #{num} was modified concurrently (expected updated_at='{exp_clean}', actual='{actual_upd}'). Reload latest state and retry.",
+                            code="stale_version",
+                        )
                 now = utc_now_iso()
                 changes: list[dict[str, Any]] = []
                 updates: dict[str, Any] = {}
@@ -3294,6 +3388,31 @@ class IssueStore:
                 cur.execute("ROLLBACK;")
                 raise
         self._unlink_paths(paths_to_unlink)
+        if changes:
+            self._dispatch_local_hooks_safe(
+                "issue_updated",
+                issue_number=num,
+                actor=actor_clean,
+                summary=f"Issue #{num} updated ({', '.join(c['field'] for c in changes)})",
+                payload={"fields": [c["field"] for c in changes], "status": result["status"]},
+            )
+            for ch in changes:
+                if ch["field"] == "status" and ch["new"] == "blocked":
+                    self._dispatch_local_hooks_safe(
+                        "issue_blocked",
+                        issue_number=num,
+                        actor=actor_clean,
+                        summary=f"Issue #{num} blocked: {result['summary']}",
+                        payload={"status": "blocked"},
+                    )
+                elif ch["field"] == "status" and ch["new"] == "closed":
+                    self._dispatch_local_hooks_safe(
+                        "issue_closed",
+                        issue_number=num,
+                        actor=actor_clean,
+                        summary=f"Issue #{num} closed: {result['summary']}",
+                        payload={"status": "closed"},
+                    )
         return result
 
     def close_issue(
@@ -4121,6 +4240,12 @@ class IssueStore:
         return {"action": "update", "affected_count": len(nums), "issue_numbers": nums}
 
     def bulk_delete(self, issue_numbers: Sequence[int | str], *, actor: str | None = None) -> dict[str, Any]:
+        from .backups import create_backup
+
+        try:
+            create_backup(self, reason="pre-bulk-delete", actor=actor)
+        except Exception:
+            pass
         if not issue_numbers:
             raise ValidationError("At least one issue number must be specified for bulk delete.")
         nums: list[int] = []
@@ -4193,8 +4318,19 @@ class IssueStore:
         release_status: str | None = None,
         commit_url: str | None = None,
         release_url: str | None = None,
+        allow_secrets: bool = False,
+        redact_secrets: bool = False,
     ) -> dict[str, Any]:
+        from .secrets_guard import enforce_secrets_policy
+
         num = parse_issue_number(issue_number)
+        checked_sec, _ = enforce_secrets_policy(
+            {"comment": body if isinstance(body, str) else None},
+            allow_secrets=allow_secrets,
+            redact_secrets=redact_secrets,
+        )
+        if isinstance(body, str) and checked_sec.get("comment") is not None:
+            body = checked_sec["comment"] or body
         body_html, body_text, images = validate_mandatory_rich_text(body, field_label="Comment")
         author_clean = _clean_actor(author)
         trace = _validate_comment_traceability(
@@ -4265,10 +4401,17 @@ class IssueStore:
                 crow = cur.execute("SELECT * FROM comments WHERE id = ?;", (cid,)).fetchone()
                 result = self._row_to_comment(crow, cur=cur)
                 cur.execute("COMMIT;")
-                return result
             except Exception:
                 cur.execute("ROLLBACK;")
                 raise
+        self._dispatch_local_hooks_safe(
+            "comment_added",
+            issue_number=num,
+            actor=author_clean,
+            summary=f"Comment C-{cid} added on #{num}",
+            payload={"comment_id": cid, "tags": clean_tags},
+        )
+        return result
 
     def list_comments(self, issue_number: int | str) -> list[dict[str, Any]]:
         num = parse_issue_number(issue_number)
@@ -4572,9 +4715,20 @@ class IssueStore:
         release_status: Any = _UNSET,
         commit_url: Any = _UNSET,
         release_url: Any = _UNSET,
+        allow_secrets: bool = False,
+        redact_secrets: bool = False,
     ) -> dict[str, Any]:
+        from .secrets_guard import enforce_secrets_policy
+
         num = parse_issue_number(issue_number)
         cid = parse_comment_id(comment_id)
+        if isinstance(body, str):
+            checked_sec, _ = enforce_secrets_policy(
+                {"comment": body},
+                allow_secrets=allow_secrets,
+                redact_secrets=redact_secrets,
+            )
+            body = checked_sec.get("comment") or body
         trace_updates = {
             "commit_sha": commit_sha,
             "git_branch": git_branch,
@@ -4645,10 +4799,21 @@ class IssueStore:
         release_status: Any = _UNSET,
         commit_url: Any = _UNSET,
         release_url: Any = _UNSET,
+        allow_secrets: bool = False,
+        redact_secrets: bool = False,
     ) -> dict[str, Any]:
         """Atomically append rich text onto an existing comment, optionally promoting it to [SYNC-POINT]."""
+        from .secrets_guard import enforce_secrets_policy
+
         num = parse_issue_number(issue_number)
         cid = parse_comment_id(comment_id)
+        if isinstance(body, str):
+            checked_sec, _ = enforce_secrets_policy(
+                {"comment": body},
+                allow_secrets=allow_secrets,
+                redact_secrets=redact_secrets,
+            )
+            body = checked_sec.get("comment") or body
         append_html, append_text, _ = validate_mandatory_rich_text(body, field_label="Comment")
         actor_clean = _clean_actor(actor)
         trace_updates = {
@@ -4718,9 +4883,20 @@ class IssueStore:
         release_status: Any = _UNSET,
         commit_url: Any = _UNSET,
         release_url: Any = _UNSET,
+        allow_secrets: bool = False,
+        redact_secrets: bool = False,
     ) -> dict[str, Any]:
         """Add or update a [SYNC-POINT] comment on an issue for seamless agent handoff."""
+        from .secrets_guard import enforce_secrets_policy
+
         num = parse_issue_number(issue_number)
+        if isinstance(body, str):
+            checked_sec, _ = enforce_secrets_policy(
+                {"comment": body},
+                allow_secrets=allow_secrets,
+                redact_secrets=redact_secrets,
+            )
+            body = checked_sec.get("comment") or body
         if comment_id is not None and replace_latest:
             raise ValidationError("Cannot combine comment_id and replace_latest when syncing a comment.")
         if body is None and comment_id is None:
@@ -7388,7 +7564,7 @@ class IssueStore:
                         created_at=now,
                     )
                 cur.execute("COMMIT;")
-                return {
+                out_reap = {
                     "ok": True,
                     "dry_run": bool(dry_run),
                     "stale_count": len(reaped),
@@ -7400,6 +7576,15 @@ class IssueStore:
             except Exception:
                 cur.execute("ROLLBACK;")
                 raise
+        if not dry_run and reaped:
+            self._dispatch_local_hooks_safe(
+                "stale_claims_reaped",
+                issue_number=None,
+                actor=actor_clean,
+                summary=f"Reaped {len(reaped)} stale claim(s)",
+                payload={"reaped_count": len(reaped), "issues": [r["number"] for r in reaped]},
+            )
+        return out_reap
 
     # ------------------------------------------------------------------
     # Declared File / Path Ownership Scopes & Overlap Detection (#5)
@@ -7558,10 +7743,17 @@ class IssueStore:
                 row = self._ensure_issue_exists(cur, num)
                 detail = self._build_issue_detail(cur, row)
                 cur.execute("COMMIT;")
-                return detail
             except Exception:
                 cur.execute("ROLLBACK;")
                 raise
+        self._dispatch_local_hooks_safe(
+            event_map[action],
+            issue_number=num,
+            actor=actor_clean,
+            summary=f"Issue #{num} {summary_txt}",
+            payload={"review_state": new_review_state, "note": clean_note},
+        )
+        return detail
 
     def request_review(
         self,
@@ -7628,9 +7820,25 @@ class IssueStore:
         duration_ms: int | None = None,
         commit_sha: str | None = None,
         excerpt: str = "",
+        allow_secrets: bool = False,
+        redact_secrets: bool = False,
         actor: str | None = None,
     ) -> dict[str, Any]:
+        from .secrets_guard import enforce_secrets_policy
+
         num = parse_issue_number(number)
+        checked_sec, _ = enforce_secrets_policy(
+            {
+                "verification.command": command if isinstance(command, str) else None,
+                "verification.excerpt": excerpt if isinstance(excerpt, str) else None,
+            },
+            allow_secrets=allow_secrets,
+            redact_secrets=redact_secrets,
+        )
+        if isinstance(command, str) and checked_sec.get("verification.command") is not None:
+            command = checked_sec["verification.command"] or command
+        if isinstance(excerpt, str) and checked_sec.get("verification.excerpt") is not None:
+            excerpt = checked_sec["verification.excerpt"] or ""
         cmd_clean = validate_summary(command)
         if isinstance(exit_code, bool) or not isinstance(exit_code, int):
             raise ValidationError("exit_code must be an integer.")
@@ -7701,7 +7909,7 @@ class IssueStore:
                 )
                 vrow = cur.execute("SELECT * FROM issue_verifications WHERE id = ?;", (vid,)).fetchone()
                 cur.execute("COMMIT;")
-                return {
+                v_out = {
                     "id": int(vrow["id"]),
                     "issue_number": int(vrow["issue_number"]),
                     "command": vrow["command"],
@@ -7719,6 +7927,22 @@ class IssueStore:
             except Exception:
                 cur.execute("ROLLBACK;")
                 raise
+        self._dispatch_local_hooks_safe(
+            "verification_recorded",
+            issue_number=num,
+            actor=actor_clean,
+            summary=f"Verification #{vid} ({eff_status}, exit={exit_code}) on #{num}: {cmd_clean}",
+            payload={"verification_id": vid, "status": eff_status, "exit_code": exit_code},
+        )
+        if eff_status == "failed":
+            self._dispatch_local_hooks_safe(
+                "verification_failed",
+                issue_number=num,
+                actor=actor_clean,
+                summary=f"Verification FAILED on #{num} (exit={exit_code}): {cmd_clean}",
+                payload={"verification_id": vid, "exit_code": exit_code, "command": cmd_clean},
+            )
+        return v_out
 
     def list_verifications(self, number: int | str) -> list[dict[str, Any]]:
         num = parse_issue_number(number)
@@ -8109,3 +8333,251 @@ class IssueStore:
             except Exception:
                 cur.execute("ROLLBACK;")
                 raise
+
+    # ------------------------------------------------------------------
+    # Local Event Hook Safe Dispatch (#8)
+    # ------------------------------------------------------------------
+    def _dispatch_local_hooks_safe(
+        self,
+        event_type: str,
+        *,
+        issue_number: int | None = None,
+        actor: str = "anonymous",
+        summary: str = "",
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        if not (self._data_dir / "local-hooks.json").is_file():
+            return
+        try:
+            from .hooks import dispatch_local_hooks
+
+            dispatch_local_hooks(
+                self._data_dir,
+                event_type,
+                issue_number=issue_number,
+                actor=actor,
+                summary=summary,
+                payload=payload,
+            )
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # "Needs My Attention" Human & Agent Inbox (#5)
+    # ------------------------------------------------------------------
+    def get_inbox_feed(
+        self,
+        *,
+        actor: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Aggregate pending reviews, @mentions, blocked issues, failed verifications, and stale claims."""
+        eff_limit = max(1, min(int(limit), 200))
+        clean_actor = (actor or "").strip()
+        actor_lower = clean_actor.lower()
+        now_iso = utc_now_iso()
+        done_sql = ", ".join(f"'{s}'" for s in DONE_STATUSES)
+
+        with self._lock:
+            cur = self._conn.cursor()
+
+            rev_rows = cur.execute(
+                """
+                SELECT * FROM issues
+                WHERE archived = 0 AND review_state = 'pending'
+                ORDER BY updated_at DESC, number DESC LIMIT ?;
+                """,
+                (eff_limit,),
+            ).fetchall()
+            pending_reviews = [self._row_to_issue_summary(cur, r) for r in rev_rows]
+
+            stale_rows = cur.execute(
+                """
+                SELECT * FROM issues
+                WHERE archived = 0 AND status = 'in_progress'
+                  AND claim_expires_at IS NOT NULL AND claim_expires_at < ?
+                ORDER BY claim_expires_at ASC, number ASC LIMIT ?;
+                """,
+                (now_iso, eff_limit),
+            ).fetchall()
+            stale_claims = [self._row_to_issue_summary(cur, r) for r in stale_rows]
+
+            blk_rows = cur.execute(
+                f"""
+                SELECT DISTINCT i.* FROM issues i
+                WHERE i.archived = 0 AND i.issue_type != '{SINGLETON_REPO_TYPE}'
+                  AND i.status NOT IN ({done_sql})
+                  AND (
+                    i.status = 'blocked'
+                    OR EXISTS (
+                      SELECT 1 FROM issue_relationships r
+                      JOIN issues b ON b.number = (CASE WHEN r.relation_type = 'blocked_by' THEN r.target_number ELSE r.source_number END)
+                      WHERE ((r.source_number = i.number AND r.relation_type = 'blocked_by')
+                          OR (r.target_number = i.number AND r.relation_type = 'blocks'))
+                        AND b.archived = 0 AND b.status NOT IN ({done_sql})
+                    )
+                  )
+                ORDER BY i.updated_at DESC, i.number DESC LIMIT ?;
+                """,
+                (eff_limit,),
+            ).fetchall()
+            blocked_issues = [self._row_to_issue_summary(cur, r) for r in blk_rows]
+
+            fv_rows = cur.execute(
+                f"""
+                SELECT i.*, v.id AS ver_id, v.command AS ver_cmd, v.exit_code AS ver_exit, v.created_at AS ver_at
+                FROM issues i
+                JOIN issue_verifications v ON v.id = (
+                    SELECT MAX(v2.id) FROM issue_verifications v2 WHERE v2.issue_number = i.number
+                )
+                WHERE i.archived = 0 AND i.status NOT IN ({done_sql}) AND v.status = 'failed'
+                ORDER BY v.created_at DESC, i.number DESC LIMIT ?;
+                """,
+                (eff_limit,),
+            ).fetchall()
+            failed_verifications: list[dict[str, Any]] = []
+            for r in fv_rows:
+                summ = self._row_to_issue_summary(cur, r)
+                summ["latest_failed_verification"] = {
+                    "id": int(r["ver_id"]),
+                    "command": str(r["ver_cmd"]),
+                    "exit_code": int(r["ver_exit"]),
+                    "created_at": str(r["ver_at"]),
+                }
+                failed_verifications.append(summ)
+
+            mention_pat = re.compile(
+                rf"(?<![A-Za-z0-9_])@{re.escape(actor_lower)}(?![A-Za-z0-9_.-])"
+                if actor_lower
+                else r"(?<![A-Za-z0-9_])@([A-Za-z][A-Za-z0-9_.-]{1,39})\b",
+                re.IGNORECASE,
+            )
+            mentions: list[dict[str, Any]] = []
+            cmt_rows = cur.execute(
+                f"""
+                SELECT c.id, c.issue_number, c.author, c.body_text, c.created_at,
+                       i.summary AS issue_summary, i.status AS issue_status, i.priority AS issue_priority
+                FROM comments c
+                JOIN issues i ON i.number = c.issue_number
+                WHERE i.archived = 0 AND i.status NOT IN ({done_sql}) AND instr(c.body_text, '@') > 0
+                ORDER BY c.created_at DESC, c.id DESC LIMIT 200;
+                """
+            ).fetchall()
+            for cr in cmt_rows:
+                btxt = str(cr["body_text"] or "")
+                m = mention_pat.search(btxt)
+                if m:
+                    mentions.append(
+                        {
+                            "source": "comment",
+                            "issue_number": int(cr["issue_number"]),
+                            "display_id": f"#{int(cr['issue_number'])}",
+                            "comment_id": int(cr["id"]),
+                            "comment_display_id": f"C-{int(cr['id'])}",
+                            "issue_summary": str(cr["issue_summary"]),
+                            "issue_status": str(cr["issue_status"]),
+                            "issue_priority": str(cr["issue_priority"]),
+                            "author": str(cr["author"]),
+                            "mentioned": m.group(0),
+                            "excerpt": btxt[:180],
+                            "created_at": str(cr["created_at"]),
+                        }
+                    )
+                    if len(mentions) >= eff_limit:
+                        break
+
+        feed: list[dict[str, Any]] = []
+        for iss in pending_reviews:
+            feed.append(
+                {
+                    "category": "pending_review",
+                    "urgency": 1,
+                    "issue_number": iss["number"],
+                    "display_id": iss["display_id"],
+                    "summary": iss["summary"],
+                    "status": iss["status"],
+                    "priority": iss["priority"],
+                    "detail": iss.get("review_note") or f"Review requested by {iss.get('review_requested_by') or 'unknown'}",
+                    "timestamp": iss.get("review_requested_at") or iss["updated_at"],
+                }
+            )
+        for iss in failed_verifications:
+            fv = iss["latest_failed_verification"]
+            feed.append(
+                {
+                    "category": "failed_verification",
+                    "urgency": 2,
+                    "issue_number": iss["number"],
+                    "display_id": iss["display_id"],
+                    "summary": iss["summary"],
+                    "status": iss["status"],
+                    "priority": iss["priority"],
+                    "detail": f"exit={fv['exit_code']}: {fv['command']}",
+                    "timestamp": fv["created_at"],
+                }
+            )
+        for iss in stale_claims:
+            feed.append(
+                {
+                    "category": "stale_claim",
+                    "urgency": 3,
+                    "issue_number": iss["number"],
+                    "display_id": iss["display_id"],
+                    "summary": iss["summary"],
+                    "status": iss["status"],
+                    "priority": iss["priority"],
+                    "detail": f"Claim by {iss.get('claimed_by') or 'unknown'} expired at {iss.get('claim_expires_at')}",
+                    "timestamp": iss.get("claim_expires_at") or iss["updated_at"],
+                }
+            )
+        for mn in mentions:
+            feed.append(
+                {
+                    "category": "mention",
+                    "urgency": 4,
+                    "issue_number": mn["issue_number"],
+                    "display_id": mn["display_id"],
+                    "comment_id": mn["comment_id"],
+                    "comment_display_id": mn["comment_display_id"],
+                    "summary": mn["issue_summary"],
+                    "status": mn["issue_status"],
+                    "priority": mn["issue_priority"],
+                    "detail": f"{mn['author']} mentioned {mn['mentioned']} in {mn['comment_display_id']}: {mn['excerpt']}",
+                    "timestamp": mn["created_at"],
+                }
+            )
+        for iss in blocked_issues:
+            feed.append(
+                {
+                    "category": "blocked",
+                    "urgency": 5,
+                    "issue_number": iss["number"],
+                    "display_id": iss["display_id"],
+                    "summary": iss["summary"],
+                    "status": iss["status"],
+                    "priority": iss["priority"],
+                    "detail": "Blocked (status or open blocking dependency)",
+                    "timestamp": iss["updated_at"],
+                }
+            )
+
+        feed.sort(key=lambda x: (x["urgency"], -(PRIORITY_SORT_RANK.get(x["priority"], 0)), x["timestamp"]))
+        counts = {
+            "pending_reviews": len(pending_reviews),
+            "failed_verifications": len(failed_verifications),
+            "stale_claims": len(stale_claims),
+            "mentions": len(mentions),
+            "blocked_issues": len(blocked_issues),
+        }
+        return {
+            "ok": True,
+            "actor_filter": clean_actor or None,
+            "total_attention": sum(counts.values()),
+            "counts": counts,
+            "items": feed[:eff_limit],
+            "pending_reviews": pending_reviews,
+            "failed_verifications": failed_verifications,
+            "stale_claims": stale_claims,
+            "mentions": mentions,
+            "blocked_issues": blocked_issues,
+        }

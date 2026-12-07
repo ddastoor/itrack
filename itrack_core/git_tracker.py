@@ -244,29 +244,34 @@ def _extract_fenced_block(text: str) -> tuple[bool, str]:
     return found, cleaned
 
 
-def _hook_path_for_repo(repo_path: str | Path | None = None) -> tuple[Path, Path]:
+def _hook_path_for_repo(repo_path: str | Path | None = None, hook_name: str = "post-commit") -> tuple[Path, Path]:
     repo_root, git_dir = _resolve_repo_paths(repo_path)
-    return repo_root, git_dir / "hooks" / "post-commit"
+    return repo_root, git_dir / "hooks" / hook_name
 
 
 def get_git_hook_status(*, repo_path: str | Path | None = None) -> dict[str, Any]:
-    """Inspect whether the fenced iTrack post-commit hook is installed in the target git repo."""
-    repo_root, hook_path = _hook_path_for_repo(repo_path)
-    if not hook_path.exists():
-        return {
-            "installed": False,
-            "hook_path": str(hook_path),
-            "repo_root": str(repo_root),
-            "has_other_hooks": False,
-        }
-    content = hook_path.read_text(encoding="utf-8", errors="replace")
-    installed, remainder = _extract_fenced_block(content)
-    rem_lines = [ln.strip() for ln in remainder.splitlines() if ln.strip() and not ln.strip().startswith("#!")]
+    """Inspect whether fenced iTrack post-commit and pre-commit hooks are installed in the target git repo."""
+    repo_root, hook_path = _hook_path_for_repo(repo_path, "post-commit")
+    _, pre_path = _hook_path_for_repo(repo_path, "pre-commit")
+
+    def _inspect_one(hp: Path) -> tuple[bool, bool]:
+        if not hp.exists():
+            return False, False
+        content = hp.read_text(encoding="utf-8", errors="replace")
+        inst, rem = _extract_fenced_block(content)
+        rem_lines = [ln.strip() for ln in rem.splitlines() if ln.strip() and not ln.strip().startswith("#!")]
+        return inst, bool(rem_lines)
+
+    installed, has_other = _inspect_one(hook_path)
+    pre_installed, pre_has_other = _inspect_one(pre_path)
     return {
         "installed": installed,
         "hook_path": str(hook_path),
+        "pre_commit_installed": pre_installed,
+        "pre_commit_hook_path": str(pre_path),
+        "pre_commit_has_other_hooks": pre_has_other,
         "repo_root": str(repo_root),
-        "has_other_hooks": bool(rem_lines),
+        "has_other_hooks": has_other,
     }
 
 
@@ -278,14 +283,32 @@ def _resolve_default_itrack_script() -> Path:
     return cur / "itrack.py"
 
 
+def _write_fenced_hook(hook_path: Path, body_lines: list[str]) -> None:
+    fenced_block = "\n".join([HOOK_START_MARKER, *body_lines, HOOK_END_MARKER, ""])
+    if hook_path.exists():
+        existing = hook_path.read_text(encoding="utf-8", errors="replace")
+        _, stripped = _extract_fenced_block(existing)
+        base_text = stripped.rstrip("\n")
+        new_content = ("#!/bin/sh\n" + fenced_block) if not base_text.strip() else (base_text + "\n" + fenced_block)
+    else:
+        new_content = "#!/bin/sh\n" + fenced_block
+    hook_path.write_text(new_content, encoding="utf-8")
+    try:
+        os.chmod(hook_path, 0o755)
+    except OSError as exc:
+        raise ITrackError(f"Failed to set executable permissions on hook {hook_path}: {exc}") from exc
+
+
 def install_git_hook(
     *,
     repo_path: str | Path | None = None,
     itrack_script: str | Path | None = None,
     data_dir: str | Path | None = None,
+    include_pre_commit: bool = True,
 ) -> dict[str, Any]:
-    """Install or update a non-destructive fenced post-commit hook calling `itrack.py git-sync`."""
-    repo_root, hook_path = _hook_path_for_repo(repo_path)
+    """Install or update non-destructive fenced post-commit (`git-sync`) and pre-commit (WAL+ledger+safety) hooks."""
+    repo_root, hook_path = _hook_path_for_repo(repo_path, "post-commit")
+    _, pre_path = _hook_path_for_repo(repo_path, "pre-commit")
     hook_path.parent.mkdir(parents=True, exist_ok=True)
     if itrack_script is not None:
         script_path = Path(itrack_script).expanduser().resolve()
@@ -305,62 +328,125 @@ def install_git_hook(
     if data_dir is not None:
         cmd_parts.extend(["--data-dir", shlex.quote(str(Path(data_dir).expanduser().resolve()))])
     cmd_parts.extend(["--limit", "20", "--json", ">/dev/null", "2>&1", "||", "true"])
+    _write_fenced_hook(hook_path, [" ".join(cmd_parts)])
 
-    fenced_block = "\n".join(
-        [
-            HOOK_START_MARKER,
-            f"{' '.join(cmd_parts)}",
-            HOOK_END_MARKER,
-            "",
+    if include_pre_commit:
+        pre_cmd_parts = [
+            shlex.quote(py_exe),
+            "-B",
+            shlex.quote(str(script_path)),
+            "pre-commit-check",
+            "--repo",
+            shlex.quote(str(repo_root)),
+            "--stage-ledger",
         ]
-    )
-
-    if hook_path.exists():
-        existing = hook_path.read_text(encoding="utf-8", errors="replace")
-        _, stripped = _extract_fenced_block(existing)
-        base_text = stripped.rstrip("\n")
-        if not base_text.strip():
-            new_content = "#!/bin/sh\n" + fenced_block
-        else:
-            new_content = base_text + "\n" + fenced_block
-    else:
-        new_content = "#!/bin/sh\n" + fenced_block
-
-    hook_path.write_text(new_content, encoding="utf-8")
-    try:
-        os.chmod(hook_path, 0o755)
-    except OSError as exc:
-        raise ITrackError(f"Failed to set executable permissions on hook {hook_path}: {exc}") from exc
+        if data_dir is not None:
+            pre_cmd_parts.extend(["--data-dir", shlex.quote(str(Path(data_dir).expanduser().resolve()))])
+        pre_lines = [
+            'if git diff --cached --name-only 2>/dev/null | grep -q "itrack-issues/"; then',
+            f"  {' '.join(pre_cmd_parts)}",
+            "fi",
+        ]
+        _write_fenced_hook(pre_path, pre_lines)
 
     status = get_git_hook_status(repo_path=repo_root)
     return {**status, "action": "installed"}
 
 
 def remove_git_hook(*, repo_path: str | Path | None = None) -> dict[str, Any]:
-    """Remove only the fenced iTrack block from `.git/hooks/post-commit`, preserving user hooks."""
-    repo_root, hook_path = _hook_path_for_repo(repo_path)
-    if not hook_path.exists():
-        return {
-            "installed": False,
-            "removed": False,
-            "hook_path": str(hook_path),
-            "repo_root": str(repo_root),
-            "has_other_hooks": False,
-        }
-    content = hook_path.read_text(encoding="utf-8", errors="replace")
-    had_block, remainder = _extract_fenced_block(content)
-    rem_non_shebang = [ln.strip() for ln in remainder.splitlines() if ln.strip() and not ln.strip().startswith("#!")]
-    if had_block:
-        if not rem_non_shebang:
-            hook_path.unlink(missing_ok=True)
-        else:
-            hook_path.write_text(remainder.rstrip() + "\n", encoding="utf-8")
+    """Remove only the fenced iTrack blocks from `.git/hooks/post-commit` and `.git/hooks/pre-commit`."""
+    repo_root, hook_path = _hook_path_for_repo(repo_path, "post-commit")
+    _, pre_path = _hook_path_for_repo(repo_path, "pre-commit")
+
+    def _remove_one(hp: Path) -> tuple[bool, bool]:
+        if not hp.exists():
+            return False, False
+        content = hp.read_text(encoding="utf-8", errors="replace")
+        had_block, remainder = _extract_fenced_block(content)
+        rem_non_shebang = [ln.strip() for ln in remainder.splitlines() if ln.strip() and not ln.strip().startswith("#!")]
+        if had_block:
+            if not rem_non_shebang:
+                hp.unlink(missing_ok=True)
+            else:
+                hp.write_text(remainder.rstrip() + "\n", encoding="utf-8")
+        return had_block, bool(rem_non_shebang)
+
+    had_post, post_other = _remove_one(hook_path)
+    had_pre, pre_other = _remove_one(pre_path)
     return {
         "installed": False,
-        "removed": had_block,
+        "removed": had_post,
+        "pre_commit_installed": False,
+        "pre_commit_removed": had_pre,
         "hook_path": str(hook_path),
+        "pre_commit_hook_path": str(pre_path),
         "repo_root": str(repo_root),
-        "has_other_hooks": bool(rem_non_shebang),
+        "has_other_hooks": post_other,
+        "pre_commit_has_other_hooks": pre_other,
+    }
+
+
+def run_pre_commit_check(
+    store: Any,
+    *,
+    repo_path: str | Path | None = None,
+    stage_ledger: bool = False,
+    check_secrets: bool = True,
+) -> dict[str, Any]:
+    """Checkpoint WAL, verify SQLite integrity, auto-sync `ledger.jsonl`, and guard against secret leaks."""
+    from .ledger import sync_ledger
+    from .secrets_guard import scan_workspace_for_secrets
+
+    store.checkpoint()
+    with store._lock:
+        ic_rows = [str(r[0]) for r in store._conn.execute("PRAGMA integrity_check;").fetchall()]
+    integrity_ok = ic_rows == ["ok"]
+
+    ledger_res = sync_ledger(store, actor="pre-commit-hook")
+    staged_ledger = False
+    if stage_ledger:
+        try:
+            repo_root, _ = _resolve_repo_paths(repo_path)
+            ledger_p = Path(ledger_res["ledger_path"]).resolve()
+            try:
+                rel_ledger = ledger_p.relative_to(repo_root.resolve()).as_posix()
+                proc = subprocess.run(
+                    ["git", "-C", str(repo_root), "add", "--", rel_ledger],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                staged_ledger = proc.returncode == 0
+            except ValueError:
+                staged_ledger = False
+        except Exception:
+            staged_ledger = False
+
+    secrets_res: dict[str, Any] = (
+        scan_workspace_for_secrets(store)
+        if check_secrets
+        else {"clean": True, "finding_count": 0, "findings_count": 0, "findings": []}
+    )
+    ok = bool(integrity_ok and secrets_res.get("clean", True))
+    errors: list[str] = []
+    if not integrity_ok:
+        errors.append(f"SQLite integrity check failed: {'; '.join(ic_rows)}")
+    if not secrets_res.get("clean", True):
+        errors.append(f"Detected {int(secrets_res.get('findings_count', 0))} potential leaked secret(s) in workspace.")
+    return {
+        "ok": ok,
+        "staged_data_changes": True,
+        "integrity_ok": integrity_ok,
+        "integrity_messages": ic_rows,
+        "ledger_synced": True,
+        "ledger_records": ledger_res.get("records", 0),
+        "ledger_staged": staged_ledger,
+        "secrets_clean": bool(secrets_res.get("clean", True)),
+        "secret_finding_count": int(secrets_res.get("finding_count", 0)),
+        "secret_findings": secrets_res.get("findings", []),
+        "secrets": secrets_res,
+        "errors": errors,
     }
 
 

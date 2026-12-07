@@ -16,6 +16,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 
 from itrack_core.analytics import compute_workspace_stats
+from itrack_core.backups import create_backup, list_backups, prune_backups, restore_backup
 from itrack_core.changelog import generate_changelog
 from itrack_core.context_packer import pack_compact_issue_context
 from itrack_core.exporter import export_issues, import_issues_json
@@ -28,7 +29,14 @@ from itrack_core.git_tracker import (
     install_git_hook,
     remove_git_hook,
     resolve_comment_traceability_with_git,
+    run_pre_commit_check,
     sync_repo_commits,
+)
+from itrack_core.hooks import (
+    add_local_hook,
+    list_local_hooks,
+    remove_local_hook,
+    test_local_hook,
 )
 from itrack_core.ledger import (
     get_ledger_status,
@@ -59,6 +67,7 @@ from itrack_core.onboarding import (
 )
 from itrack_core.remote_sync import get_remote_status, pull_remote_issues, push_remote_issue
 from itrack_core.search_engine import SEARCH_SYNTAX_GUIDE, execute_unified_search
+from itrack_core.secrets_guard import scan_workspace_for_secrets
 from itrack_core.similarity import find_similar_issues
 from itrack_core.storage import (
     DEFAULT_REPO_ROOT,
@@ -454,6 +463,8 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             checklist=payload.get("checklist"),
             file_scopes=payload.get("file_scopes"),
             template=tpl_name,
+            allow_secrets=_opt_bool(payload, "allow_secrets", False),
+            redact_secrets=_opt_bool(payload, "redact_secrets", False),
             actor=payload.get("actor"),
         )
         if _opt_bool(payload, "check_duplicates", False):
@@ -504,8 +515,11 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         raise ValidationError("Bulk action must be 'update' or 'delete'.")
 
     @app.get("/api/issues/{number}")
-    async def get_issue_endpoint(number: str, request: Request) -> dict[str, Any]:
-        return attach_http_urls_to_media(store.get_issue(number), str(request.base_url))
+    async def get_issue_endpoint(number: str, request: Request, response: Response) -> dict[str, Any]:
+        issue = attach_http_urls_to_media(store.get_issue(number), str(request.base_url))
+        if isinstance(issue, dict) and issue.get("updated_at"):
+            response.headers["ETag"] = f'"{issue["updated_at"]}"'
+        return issue
 
     @app.get("/api/issues/{number}/context")
     async def get_issue_context_endpoint(
@@ -519,7 +533,12 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         return attach_http_urls_to_media(store.get_issue_context(number), str(request.base_url))
 
     @app.patch("/api/issues/{number}")
-    async def update_issue_endpoint(number: str, request: Request) -> dict[str, Any]:
+    async def update_issue_endpoint(
+        number: str,
+        request: Request,
+        response: Response,
+        if_match: str | None = Header(None, alias="If-Match"),
+    ) -> dict[str, Any]:
         payload = await _read_json_dict(request)
         for req_field in ("summary", "description", "status", "priority", "issue_type", "type"):
             if req_field in payload and payload[req_field] is None:
@@ -563,7 +582,11 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         elif "file_scopes" in payload:
             scopes_arg = payload.get("file_scopes")
 
-        return store.update_issue(
+        exp_upd = payload.get("expected_updated_at")
+        if exp_upd is None and if_match:
+            exp_upd = if_match
+
+        updated = store.update_issue(
             number,
             summary=payload.get("summary"),
             description=payload.get("description"),
@@ -582,8 +605,14 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             require_checklist_complete=_opt_bool(payload, "require_checklist_complete", False),
             require_green_verify=_opt_bool(payload, "require_green_verify", False),
             require_approved=_opt_bool(payload, "require_approved", False),
+            expected_updated_at=exp_upd,
+            allow_secrets=_opt_bool(payload, "allow_secrets", False),
+            redact_secrets=_opt_bool(payload, "redact_secrets", False),
             actor=payload.get("actor"),
         )
+        if updated.get("updated_at"):
+            response.headers["ETag"] = f'"{updated["updated_at"]}"'
+        return updated
 
     @app.post("/api/issues/{number}/claim")
     async def claim_issue_endpoint(number: str, request: Request) -> dict[str, Any]:
@@ -684,6 +713,8 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             duration_ms=payload.get("duration_ms"),
             commit_sha=payload.get("commit_sha"),
             excerpt=str(payload.get("excerpt") or ""),
+            allow_secrets=_opt_bool(payload, "allow_secrets", False),
+            redact_secrets=_opt_bool(payload, "redact_secrets", False),
             actor=payload.get("actor"),
         )
 
@@ -983,7 +1014,15 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             if stat_html:
                 body_raw = f"{body_raw}\n{stat_html}"
         store.get_issue(number)
-        cmt = store.add_comment(number, body_raw, author=clean_author, tags=payload.get("tags"), **trace_kw)  # type: ignore[arg-type]
+        cmt = store.add_comment(
+            number,
+            body_raw,  # type: ignore[arg-type]
+            author=clean_author,
+            tags=payload.get("tags"),
+            allow_secrets=_opt_bool(payload, "allow_secrets", False),
+            redact_secrets=_opt_bool(payload, "redact_secrets", False),
+            **trace_kw,
+        )
         if target_status is not None:
             store.update_issue(number, status=target_status, actor=eff_actor)
         return cmt
@@ -1010,6 +1049,8 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             replace_latest=replace_latest,
             author=eff_actor,
             tags=payload.get("tags"),
+            allow_secrets=_opt_bool(payload, "allow_secrets", False),
+            redact_secrets=_opt_bool(payload, "redact_secrets", False),
             **trace_kw,
         )
         if target_status is not None:
@@ -1037,6 +1078,8 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
                 payload["body"],
                 actor=eff_actor,
                 tags=tags_arg,
+                allow_secrets=_opt_bool(payload, "allow_secrets", False),
+                redact_secrets=_opt_bool(payload, "redact_secrets", False),
                 **trace_kw,
             )
         elif has_trace or tags_arg is not _STORE_UNSET:
@@ -1070,6 +1113,8 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             payload.get("body"),  # type: ignore[arg-type]
             actor=eff_actor,
             as_sync_point=as_sync,
+            allow_secrets=_opt_bool(payload, "allow_secrets", False),
+            redact_secrets=_opt_bool(payload, "redact_secrets", False),
             **trace_kw,
         )
         if target_status is not None:
@@ -1099,6 +1144,8 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         description: str = Form(""),
         comment_id: str | None = Form(None),
         actor: str | None = Form(None),
+        allow_secrets: bool = Form(False),
+        redact_secrets: bool = Form(False),
     ) -> dict[str, Any]:
         content = await file.read()
         cid_arg = comment_id.strip() if (comment_id is not None and comment_id.strip() != "") else None
@@ -1109,6 +1156,8 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             mime_type=file.content_type,
             description=description,
             comment_id=cid_arg,
+            allow_secrets=allow_secrets,
+            redact_secrets=redact_secrets,
             actor=actor,
         )
 
@@ -1380,6 +1429,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
                 repo_path=repo_path,
                 itrack_script=itrack_entry if itrack_entry.is_file() else None,
                 data_dir=store.data_dir,
+                include_pre_commit=_opt_bool(payload, "include_pre_commit", True),
             )
         if act == "remove":
             return remove_git_hook(repo_path=repo_path)
@@ -1648,6 +1698,76 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             api_base=payload.get("api_base"),
             dry_run=_opt_bool(payload, "dry_run", False),
             actor=payload.get("actor"),
+        )
+
+    @app.get("/api/inbox")
+    async def inbox_endpoint(
+        actor: str | None = Query(None),
+        limit: int = Query(50),
+    ) -> dict[str, Any]:
+        return store.get_inbox_feed(actor=actor, limit=limit)
+
+    @app.get("/api/secrets/scan")
+    async def secrets_scan_endpoint() -> dict[str, Any]:
+        return scan_workspace_for_secrets(store)
+
+    @app.get("/api/backups")
+    async def list_backups_endpoint() -> dict[str, Any]:
+        return list_backups(store)
+
+    @app.post("/api/backups", status_code=201)
+    async def create_backup_endpoint(request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request, allow_empty=True)
+        return create_backup(
+            store,
+            reason=str(payload.get("reason") or "manual"),
+            keep=int(payload.get("keep") or 15),
+            actor=payload.get("actor"),
+        )
+
+    @app.post("/api/backups/prune")
+    async def prune_backups_endpoint(request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request, allow_empty=True)
+        return prune_backups(store, keep=int(payload.get("keep", 15)))
+
+    @app.post("/api/backups/{backup_id}/restore")
+    async def restore_backup_endpoint(backup_id: str, request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request, allow_empty=True)
+        return restore_backup(store, backup_id, actor=payload.get("actor"))
+
+    @app.get("/api/hooks")
+    async def list_hooks_endpoint() -> dict[str, Any]:
+        return list_local_hooks(store.data_dir)
+
+    @app.post("/api/hooks", status_code=201)
+    async def add_hook_endpoint(request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request)
+        return add_local_hook(
+            store.data_dir,
+            name=str(payload.get("name") or ""),
+            events=payload.get("events") or [],
+            action=str(payload.get("action") or ""),
+            target=str(payload.get("target") or ""),
+            enabled=_opt_bool(payload, "enabled", True),
+        )
+
+    @app.delete("/api/hooks/{hook_ref}")
+    async def remove_hook_endpoint(hook_ref: str) -> dict[str, Any]:
+        return remove_local_hook(store.data_dir, hook_ref)
+
+    @app.post("/api/hooks/{hook_ref}/test")
+    async def test_hook_endpoint(hook_ref: str, request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request, allow_empty=True)
+        return test_local_hook(store.data_dir, hook_ref, dry_run=_opt_bool(payload, "dry_run", False))
+
+    @app.post("/api/pre-commit-check")
+    async def pre_commit_check_endpoint(request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request, allow_empty=True)
+        return run_pre_commit_check(
+            store,
+            repo_path=payload.get("repo_path"),
+            stage_ledger=_opt_bool(payload, "stage_ledger", False),
+            check_secrets=_opt_bool(payload, "check_secrets", True),
         )
 
     @app.get("/api/events")

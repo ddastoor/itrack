@@ -419,6 +419,13 @@ def import_issues_json(
     if not issues_raw:
         raise ValidationError("Import JSON contains no issues to import.")
 
+    from .backups import create_backup
+
+    try:
+        create_backup(store, reason="pre-import", actor=actor)
+    except Exception:
+        pass
+
     prepared_assets: list[dict[str, Any]] = []
     for idx, asset in enumerate(assets_raw):
         if not isinstance(asset, dict):
