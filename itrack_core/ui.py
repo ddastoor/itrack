@@ -599,6 +599,22 @@ _SPA_HTML = r"""<!DOCTYPE html>
   .compare-side-by-side figure { margin: 0; text-align: center; }
   .compare-side-by-side img { max-width: 100%; max-height: 58vh; object-fit: contain; border: 1px solid var(--border); border-radius: 4px; }
   .badge-type-repo, .type-repo { background: #0f766e; color: #fff; }
+  .search-mark { background: #fde047; color: #111827; padding: 0 2px; border-radius: 3px; font-weight: 600; }
+  [data-theme="dark"] .search-mark { background: #ca8a04; color: #fff; }
+  .search-controls-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+  .search-chip-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 8px; }
+  .search-chip {
+    border: 1px solid var(--border); background: var(--surface); color: var(--text);
+    border-radius: 999px; padding: 3px 10px; font-size: 12px; cursor: pointer;
+  }
+  .search-chip:hover { border-color: var(--primary); }
+  .search-chip.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+  .search-facets-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
+  .did-you-mean-bar { margin-top: 10px; padding: 10px 12px; border: 1px solid #f59e0b; border-radius: 8px; background: rgba(245, 158, 11, 0.1); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .search-hit-card { border: 1px solid var(--border); border-radius: 8px; padding: 12px; margin-top: 10px; background: var(--surface); transition: border-color .15s; }
+  .search-hit-card:hover { border-color: var(--primary); }
+  .search-snippet { font-size: 13px; color: var(--text); margin-top: 6px; padding: 6px 8px; border-left: 3px solid var(--primary); background: var(--bg); border-radius: 4px; word-break: break-word; }
+  .palette-snippet { display: block; font-size: 11px; color: var(--muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 </style>
 </head>
 <body>
@@ -607,6 +623,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
       <span>iTrack</span>
       <div class="nav-group">
         <button class="btn btn-nav" data-testid="nav-issues">Issues</button>
+        <button class="btn btn-nav" data-testid="nav-search">Search</button>
         <button class="btn btn-nav" data-testid="nav-board">Board</button>
         <button class="btn btn-nav" data-testid="nav-comments">Comments</button>
         <button class="btn btn-nav" data-testid="nav-resume">Resume</button>
@@ -647,8 +664,9 @@ _SPA_HTML = r"""<!DOCTYPE html>
     <section id="list-view">
       <div class="card">
         <div class="search-row">
-          <input type="text" data-testid="search-input" placeholder="Search #number, summary, description, comments..." />
+          <input type="text" data-testid="search-input" placeholder='Search text or DSL: status:open type:bug tag:decision "exact phrase" -label:wontfix...' />
           <button class="btn btn-primary" data-testid="btn-search-submit">Search</button>
+          <button class="btn" data-testid="btn-deep-search" title="Open in Unified Search with snippets, facets, regex & fuzzy">Deep Search</button>
           <button class="btn" data-testid="btn-search-clear">Clear</button>
         </div>
 
@@ -1132,6 +1150,100 @@ _SPA_HTML = r"""<!DOCTYPE html>
             </div>
           </div>
         </div>
+      </div>
+    </section>
+
+    <!-- UNIFIED SEARCH VIEW (v2.1.0) -->
+    <section id="search-view" class="hidden" data-testid="search-view">
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
+          <div>
+            <h2 style="margin:0;">Unified Workspace Search</h2>
+            <div style="font-size:12px; color:var(--muted); margin-top:2px;">
+              Search issues, comments, checklists, labels, file scopes, commits, verifications, reviews, attachments &amp; repo log with DSL qualifiers, BM25 ranking, Regex &amp; Fuzzy matching.
+            </div>
+          </div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button type="button" class="btn btn-sm" data-testid="btn-toggle-search-syntax">Syntax Guide</button>
+            <button type="button" class="btn btn-sm" data-testid="btn-search-compact-modal">Compact LLM View</button>
+            <button type="button" class="btn btn-sm" data-testid="btn-search-save-view">Save as View</button>
+          </div>
+        </div>
+
+        <div class="search-row">
+          <input type="text" data-testid="unified-search-input" placeholder='Try: status:open type:bug "login timeout" tag:decision scope:src/auth/* /ERR_\d+/' />
+          <button type="button" class="btn btn-primary" data-testid="btn-unified-search">Search</button>
+          <button type="button" class="btn" data-testid="btn-unified-search-clear">Clear</button>
+        </div>
+
+        <div class="search-controls-row">
+          <button type="button" class="search-chip active" data-testid="search-mode-grouped">Grouped Issues</button>
+          <button type="button" class="search-chip" data-testid="search-mode-hits">Flat Cross-Entity Hits</button>
+          <label style="font-size:12px; display:inline-flex; align-items:center; gap:4px; cursor:pointer;">
+            <input type="checkbox" data-testid="search-toggle-regex" /> Regex
+          </label>
+          <label style="font-size:12px; display:inline-flex; align-items:center; gap:4px; cursor:pointer;">
+            <input type="checkbox" data-testid="search-toggle-fuzzy" /> Fuzzy
+          </label>
+          <label style="font-size:12px; display:inline-flex; align-items:center; gap:4px; cursor:pointer;">
+            <input type="checkbox" data-testid="search-toggle-explain" /> Explain
+          </label>
+          <label style="font-size:12px; display:inline-flex; align-items:center; gap:4px; cursor:pointer;">
+            <input type="checkbox" data-testid="search-include-archived" /> Archived
+          </label>
+          <select data-testid="search-sort-select" style="width:auto; font-size:12px; padding:4px 8px;">
+            <option value="relevance">Sort: Relevance</option>
+            <option value="updated_at">Sort: Updated</option>
+            <option value="created_at">Sort: Created</option>
+            <option value="priority">Sort: Priority</option>
+            <option value="number">Sort: Number</option>
+          </select>
+        </div>
+
+        <div class="search-chip-row" data-testid="search-entity-pills">
+          <span style="font-size:11px; color:var(--muted);">Entity:</span>
+          <button type="button" class="search-chip active" data-entity="">All</button>
+          <button type="button" class="search-chip" data-entity="issue">Issues</button>
+          <button type="button" class="search-chip" data-entity="comment">Comments</button>
+          <button type="button" class="search-chip" data-entity="checklist">Checklists</button>
+          <button type="button" class="search-chip" data-entity="commit">Commits</button>
+          <button type="button" class="search-chip" data-entity="verification">Verifications</button>
+          <button type="button" class="search-chip" data-entity="review">Reviews</button>
+          <button type="button" class="search-chip" data-entity="attachment">Attachments</button>
+        </div>
+
+        <div class="search-chip-row" data-testid="search-qualifier-chips">
+          <span style="font-size:11px; color:var(--muted);">Quick qualifiers:</span>
+          <button type="button" class="search-chip" data-qual="status:open">status:open</button>
+          <button type="button" class="search-chip" data-qual="type:bug">type:bug</button>
+          <button type="button" class="search-chip" data-qual="type:repo">type:repo</button>
+          <button type="button" class="search-chip" data-qual="tag:decision">tag:decision</button>
+          <button type="button" class="search-chip" data-qual="tag:caveat">tag:caveat</button>
+          <button type="button" class="search-chip" data-qual="has:verifications">has:verifications</button>
+          <button type="button" class="search-chip" data-qual="has:commits">has:commits</button>
+          <button type="button" class="search-chip" data-qual="is:ready">is:ready</button>
+          <button type="button" class="search-chip" data-qual="is:stale">is:stale</button>
+          <button type="button" class="search-chip" data-qual="in:comments">in:comments</button>
+        </div>
+
+        <div class="hidden" data-testid="search-syntax-panel" style="margin-top:10px; padding:10px; border:1px solid var(--border); border-radius:8px; background:var(--bg); font-size:12px;"></div>
+
+        <div class="search-chip-row" data-testid="search-history-bar" style="margin-top:10px;"></div>
+
+        <div class="hidden did-you-mean-bar" data-testid="search-did-you-mean"></div>
+        <div class="hidden search-facets-bar" data-testid="search-facets-bar"></div>
+        <div class="hidden" data-testid="search-explain-panel" style="margin-top:8px; padding:8px 10px; border:1px dashed var(--border); border-radius:6px; font-size:12px; font-family:monospace;"></div>
+
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-top:12px; font-size:13px; color:var(--muted);">
+          <span data-testid="search-results-meta">Enter a query or pick a qualifier above.</span>
+          <div style="display:flex; gap:6px; align-items:center;">
+            <button type="button" class="btn btn-sm" data-testid="search-prev-page" disabled>Prev</button>
+            <span data-testid="search-page-info">Page 1 of 1</span>
+            <button type="button" class="btn btn-sm" data-testid="search-next-page" disabled>Next</button>
+          </div>
+        </div>
+
+        <div data-testid="search-results-list"></div>
       </div>
     </section>
 
@@ -1752,6 +1864,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
                 <option value="detail">detail</option>
                 <option value="comments">comments</option>
                 <option value="ops">ops</option>
+                <option value="search">search</option>
               </select>
               <button type="button" class="btn btn-sm" data-testid="btn-tui-preview-refresh">Refresh Preview</button>
             </div>
@@ -1952,6 +2065,19 @@ _SPA_HTML = r"""<!DOCTYPE html>
     editCommentMarkedRemoveIds: new Set(),
     listReqSeq: 0,
     detailReqSeq: 0,
+    unifiedSearchQuery: "",
+    unifiedSearchMode: "grouped",
+    unifiedSearchEntity: "",
+    unifiedSearchRegex: false,
+    unifiedSearchFuzzy: false,
+    unifiedSearchExplain: false,
+    unifiedSearchIncludeArchived: false,
+    unifiedSearchSort: "relevance",
+    unifiedSearchPage: 1,
+    unifiedSearchReqSeq: 0,
+    unifiedSearchDebounce: null,
+    paletteSearchTimer: null,
+    paletteSearchSeq: 0,
   };
 
   const editors = {};
@@ -3031,7 +3157,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
   }
 
   function showOnlySection(sectionId) {
-    ["#list-view", "#board-view", "#stats-view", "#comments-view", "#resume-view", "#ops-view", "#detail-view"].forEach((id) => {
+    ["#list-view", "#search-view", "#board-view", "#stats-view", "#comments-view", "#resume-view", "#ops-view", "#detail-view"].forEach((id) => {
       const el = qs(id);
       if (el) {
         if (id === sectionId) el.classList.remove("hidden");
@@ -3104,6 +3230,300 @@ _SPA_HTML = r"""<!DOCTYPE html>
     state.currentIssue = null;
     if (!opts.skipHash) setHashRoute("#/ops");
     loadOpsView();
+  }
+
+  function showSearchView(opts = {}) {
+    state.detailReqSeq += 1;
+    state.activeView = "search";
+    clearNotFoundError();
+    resetDetailTransientState(true);
+    showOnlySection("#search-view");
+    state.currentIssue = null;
+    if (typeof opts.query === "string") {
+      state.unifiedSearchQuery = opts.query;
+      const inp = byTestId("unified-search-input");
+      if (inp) inp.value = opts.query;
+      state.unifiedSearchPage = 1;
+    }
+    if (!opts.skipHash) setHashRoute("#/search");
+    loadSearchHistory();
+    runUnifiedSearch({ recordHistory: Boolean(opts.recordHistory !== false && state.unifiedSearchQuery.trim()) });
+    const inp = byTestId("unified-search-input");
+    if (inp) inp.focus();
+  }
+
+  function renderHighlightedSnippet(snippet, highlights) {
+    const text = String(snippet || "");
+    const spans = Array.isArray(highlights) ? highlights : [];
+    if (!spans.length) return esc(text);
+    let out = "";
+    let cursor = 0;
+    for (const sp of spans) {
+      const s = Math.max(cursor, Math.min(text.length, Number(sp.start) || 0));
+      const e = Math.max(s, Math.min(text.length, Number(sp.end) || s));
+      if (s > cursor) out += esc(text.slice(cursor, s));
+      if (e > s) out += `<mark class="search-mark">${esc(text.slice(s, e))}</mark>`;
+      cursor = e;
+    }
+    if (cursor < text.length) out += esc(text.slice(cursor));
+    return out;
+  }
+
+  async function loadSearchHistory() {
+    const host = byTestId("search-history-bar");
+    if (!host) return;
+    try {
+      const data = await apiFetch("/api/search/history?limit=10");
+      const items = (data && data.items) || [];
+      if (!items.length) {
+        host.innerHTML = `<span style="font-size:11px; color:var(--muted);">Recent searches: none yet</span>`;
+        return;
+      }
+      host.innerHTML = `<span style="font-size:11px; color:var(--muted);">Recent:</span>`;
+      for (const h of items) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "search-chip";
+        btn.setAttribute("data-testid", `search-history-item-${h.id}`);
+        btn.textContent = `${h.query} (${h.result_count})`;
+        btn.addEventListener("click", () => {
+          state.unifiedSearchQuery = h.query;
+          state.unifiedSearchMode = h.mode || "grouped";
+          state.unifiedSearchRegex = Boolean(h.regex);
+          state.unifiedSearchFuzzy = Boolean(h.fuzzy);
+          state.unifiedSearchPage = 1;
+          syncUnifiedSearchControls();
+          runUnifiedSearch({ recordHistory: true });
+        });
+        host.appendChild(btn);
+      }
+      const clrBtn = document.createElement("button");
+      clrBtn.type = "button";
+      clrBtn.className = "btn btn-sm";
+      clrBtn.setAttribute("data-testid", "btn-search-history-clear");
+      clrBtn.textContent = "Clear history";
+      clrBtn.addEventListener("click", async () => {
+        try {
+          await apiFetch("/api/search/history", { method: "DELETE" });
+          await loadSearchHistory();
+        } catch (err) {
+          showGlobalError(err.message);
+        }
+      });
+      host.appendChild(clrBtn);
+    } catch (_) {}
+  }
+
+  function syncUnifiedSearchControls() {
+    const inp = byTestId("unified-search-input");
+    if (inp && inp.value !== state.unifiedSearchQuery) inp.value = state.unifiedSearchQuery;
+    const mg = byTestId("search-mode-grouped");
+    const mh = byTestId("search-mode-hits");
+    if (mg) mg.classList.toggle("active", state.unifiedSearchMode !== "hits");
+    if (mh) mh.classList.toggle("active", state.unifiedSearchMode === "hits");
+    const rx = byTestId("search-toggle-regex");
+    const fz = byTestId("search-toggle-fuzzy");
+    const ex = byTestId("search-toggle-explain");
+    const ar = byTestId("search-include-archived");
+    const srt = byTestId("search-sort-select");
+    if (rx) rx.checked = state.unifiedSearchRegex;
+    if (fz) fz.checked = state.unifiedSearchFuzzy;
+    if (ex) ex.checked = state.unifiedSearchExplain;
+    if (ar) ar.checked = state.unifiedSearchIncludeArchived;
+    if (srt) srt.value = state.unifiedSearchSort;
+    qsa('[data-testid="search-entity-pills"] [data-entity]').forEach((b) => {
+      b.classList.toggle("active", (b.dataset.entity || "") === state.unifiedSearchEntity);
+    });
+  }
+
+  function _appendQualifierToUnifiedQuery(qualToken) {
+    const cur = String(state.unifiedSearchQuery || "").trim();
+    if (!cur) state.unifiedSearchQuery = qualToken;
+    else if (!cur.split(/\s+/).includes(qualToken)) state.unifiedSearchQuery = `${cur} ${qualToken}`;
+    state.unifiedSearchPage = 1;
+    syncUnifiedSearchControls();
+    runUnifiedSearch({ recordHistory: true });
+  }
+
+  function buildUnifiedSearchParams(opts = {}) {
+    const params = new URLSearchParams();
+    params.set("q", state.unifiedSearchQuery || "");
+    params.set("mode", state.unifiedSearchMode || "grouped");
+    if (state.unifiedSearchEntity) params.set("entity", state.unifiedSearchEntity);
+    if (state.unifiedSearchRegex) params.set("regex", "true");
+    if (state.unifiedSearchFuzzy) params.set("fuzzy", "true");
+    if (state.unifiedSearchExplain) params.set("explain", "true");
+    if (state.unifiedSearchIncludeArchived) params.set("include_archived", "true");
+    if (state.unifiedSearchSort) params.set("sort", state.unifiedSearchSort);
+    params.set("page", String(state.unifiedSearchPage || 1));
+    params.set("per_page", String(opts.perPage || 15));
+    params.set("facets", "true");
+    if (opts.compact) {
+      params.set("compact", "true");
+      params.set("max_tokens", String(opts.maxTokens || 1500));
+    }
+    params.set("record_history", opts.recordHistory === false ? "false" : "true");
+    return params;
+  }
+
+  async function runUnifiedSearch(opts = {}) {
+    const seq = ++state.unifiedSearchReqSeq;
+    const metaEl = byTestId("search-results-meta");
+    const listEl = byTestId("search-results-list");
+    const dymEl = byTestId("search-did-you-mean");
+    const facetsEl = byTestId("search-facets-bar");
+    const expEl = byTestId("search-explain-panel");
+    const prevBtn = byTestId("search-prev-page");
+    const nextBtn = byTestId("search-next-page");
+    const pageInfo = byTestId("search-page-info");
+    if (!listEl) return;
+
+    try {
+      const params = buildUnifiedSearchParams({ recordHistory: opts.recordHistory });
+      const data = await apiFetch(`/api/search?${params.toString()}`);
+      if (seq !== state.unifiedSearchReqSeq) return;
+
+      if (metaEl) {
+        metaEl.textContent = `${data.total} result(s) (${data.total_issues} issues, ${data.total_hits} entity hits) — mode=${data.mode}, sort=${data.sort}`;
+      }
+      if (pageInfo) pageInfo.textContent = `Page ${data.page} of ${data.total_pages}`;
+      if (prevBtn) prevBtn.disabled = !data.has_prev;
+      if (nextBtn) nextBtn.disabled = !data.has_next;
+
+      // Did you mean
+      if (dymEl) {
+        if (data.did_you_mean && data.did_you_mean.length) {
+          dymEl.classList.remove("hidden");
+          dymEl.innerHTML = `<strong>Did you mean:</strong>`;
+          for (const s of data.did_you_mean) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "btn btn-sm btn-primary";
+            btn.setAttribute("data-testid", "btn-did-you-mean-apply");
+            btn.textContent = s.query;
+            btn.addEventListener("click", () => {
+              state.unifiedSearchQuery = s.query;
+              state.unifiedSearchPage = 1;
+              syncUnifiedSearchControls();
+              runUnifiedSearch({ recordHistory: true });
+            });
+            dymEl.appendChild(btn);
+          }
+        } else {
+          dymEl.classList.add("hidden");
+          dymEl.innerHTML = "";
+        }
+      }
+
+      // Facets
+      if (facetsEl) {
+        const fc = data.facets || {};
+        const groups = [
+          ["status", fc.by_status || {}],
+          ["type", fc.by_type || {}],
+          ["priority", fc.by_priority || {}],
+          ["entity", fc.by_entity || {}],
+          ["label", fc.by_label || {}],
+          ["tag", fc.by_tag || {}],
+        ];
+        facetsEl.innerHTML = "";
+        let countChips = 0;
+        for (const [prefix, bucket] of groups) {
+          for (const [k, v] of Object.entries(bucket).slice(0, 6)) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "search-chip";
+            btn.setAttribute("data-testid", `facet-chip-${prefix}-${k}`);
+            btn.textContent = `${prefix}:${k} (${v})`;
+            btn.addEventListener("click", () => _appendQualifierToUnifiedQuery(`${prefix}:${k}`));
+            facetsEl.appendChild(btn);
+            countChips += 1;
+          }
+        }
+        facetsEl.classList.toggle("hidden", countChips === 0);
+      }
+
+      // Explain panel
+      if (expEl) {
+        if (data.explain) {
+          expEl.classList.remove("hidden");
+          expEl.textContent = `FTS: ${data.explain.fts_expression || "(none)"} | Filters: ${JSON.stringify(data.explain.parsed_query?.filters || {})}`;
+        } else {
+          expEl.classList.add("hidden");
+          expEl.textContent = "";
+        }
+      }
+
+      // Render result cards
+      listEl.innerHTML = "";
+      const items = data.items || [];
+      if (!items.length) {
+        listEl.innerHTML = `<div class="search-hit-card" style="color:var(--muted);">No matching results. Try enabling <strong>Fuzzy</strong> or clearing a qualifier.</div>`;
+      } else if (data.mode === "hits") {
+        for (const h of items) {
+          const card = document.createElement("div");
+          card.className = "search-hit-card";
+          card.setAttribute("data-testid", `search-hit-${h.entity_type}-${h.issue_number}-${h.entity_id ?? 0}`);
+          const refExtra = h.entity_display_id && h.entity_display_id !== `#${h.issue_number}` ? ` ${h.entity_display_id}` : "";
+          card.innerHTML = `
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+              <div>
+                <span class="badge">${esc(String(h.entity_type || "").toUpperCase())}</span>
+                <a href="#/issues/${h.issue_number}${h.entity_type === "comment" && h.entity_id ? `#comment-${h.entity_id}` : ""}" class="mono" style="font-weight:700; margin-left:4px;">#${h.issue_number}${esc(refExtra)}</a>
+                <strong style="margin-left:6px;">${esc(h.issue_summary)}</strong>
+              </div>
+              <div style="display:flex; gap:6px; align-items:center;">
+                <span class="badge status-${esc(h.issue_status)}">${esc(h.issue_status)}</span>
+                <span class="badge priority-${esc(h.issue_priority)}">${esc(h.issue_priority)}</span>
+                <span class="mono" style="font-size:11px; color:var(--muted);">score:${esc(h.score)}</span>
+              </div>
+            </div>
+            <div class="search-snippet">
+              <strong style="font-size:11px; text-transform:uppercase; color:var(--muted);">${esc(h.field)}:</strong>
+              ${renderHighlightedSnippet(h.snippet, h.highlights)}
+            </div>
+          `;
+          listEl.appendChild(card);
+        }
+      } else {
+        for (const iss of items) {
+          const card = document.createElement("div");
+          card.className = "search-hit-card";
+          card.setAttribute("data-testid", `search-result-issue-${iss.number}`);
+          const matchesHtml = (iss.matches || []).slice(0, 3).map((m) => {
+            const ed = m.entity_display_id && m.entity_display_id !== iss.display_id ? ` (${esc(m.entity_display_id)})` : "";
+            return `<div class="search-snippet"><strong style="font-size:11px; text-transform:uppercase; color:var(--muted);">${esc(m.field)}${ed}:</strong> ${renderHighlightedSnippet(m.snippet, m.highlights)}</div>`;
+          }).join("");
+          const matchedBadges = (iss.matched_fields || []).map((f) => `<span class="badge" style="font-size:10px;">${esc(f)}</span>`).join(" ");
+          const bdHtml = iss.score_breakdown ? `<div class="mono" style="font-size:11px; color:var(--muted); margin-top:6px;">score_breakdown: ${esc(JSON.stringify(iss.score_breakdown))}</div>` : "";
+          card.innerHTML = `
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+              <div>
+                <a href="#/issues/${iss.number}" class="mono" style="font-weight:700;">${esc(iss.display_id)}</a>
+                <strong style="margin-left:6px;">${esc(iss.summary)}</strong>
+                ${iss.fuzzy_match ? `<span class="badge" style="margin-left:4px;">fuzzy</span>` : ""}
+              </div>
+              <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+                <span class="badge status-${esc(iss.status)}">${esc(iss.status)}</span>
+                <span class="badge priority-${esc(iss.priority)}">${esc(iss.priority)}</span>
+                <span class="badge type-${esc(iss.issue_type)}">${esc(iss.issue_type)}</span>
+                <span class="mono" style="font-size:11px; color:var(--muted);">score:${esc(iss.score)}</span>
+              </div>
+            </div>
+            ${matchedBadges ? `<div style="margin-top:6px; display:flex; gap:4px; flex-wrap:wrap; align-items:center;"><span style="font-size:11px; color:var(--muted);">Matched in:</span>${matchedBadges}</div>` : ""}
+            ${matchesHtml}
+            ${bdHtml}
+          `;
+          listEl.appendChild(card);
+        }
+      }
+
+      if (opts.recordHistory !== false && state.unifiedSearchQuery.trim()) {
+        loadSearchHistory();
+      }
+    } catch (err) {
+      showGlobalError(err.message);
+    }
   }
 
   function _applyLightboxComparePercent(pct) {
@@ -4834,10 +5254,12 @@ _SPA_HTML = r"""<!DOCTYPE html>
   function buildPaletteCommands() {
     const cmds = [
       { label: "Go to Issues List", action: () => showListView() },
+      { label: "Go to Unified Search", action: () => showSearchView() },
       { label: "Go to Kanban Board", action: () => showBoardView() },
       { label: "Go to All Comments", action: () => showCommentsView() },
       { label: "Go to Resume & [SYNC-POINT] Handoffs", action: () => showResumeView() },
       { label: "Go to Workspace Stats", action: () => showStatsView() },
+      { label: "Go to Workspace Ops", action: () => showOpsView() },
       { label: "Create New Issue", action: () => byTestId("btn-new-issue").click() },
       { label: "Create New Todo", action: () => byTestId("btn-new-todo").click() },
       { label: "Claim Next Ready Issue", action: () => byTestId("btn-claim-next").click() },
@@ -4856,9 +5278,17 @@ _SPA_HTML = r"""<!DOCTYPE html>
   function renderPaletteResults(query) {
     const host = byTestId("command-palette-results");
     if (!host) return;
-    const q = String(query || "").trim().toLowerCase();
+    const rawQ = String(query || "").trim();
+    const q = rawQ.toLowerCase();
     const all = buildPaletteCommands();
     const matched = q ? all.filter((c) => c.label.toLowerCase().includes(q)) : all;
+    if (rawQ.length >= 2) {
+      matched.push({
+        label: `Search Workspace for "${rawQ}"`,
+        testId: "command-palette-open-full-search",
+        action: () => showSearchView({ query: rawQ, recordHistory: true }),
+      });
+    }
     if (q.startsWith("#") || /^\d+$/.test(q)) {
       const n = q.replace(/^#/, "");
       if (/^\d+$/.test(n)) {
@@ -4866,11 +5296,11 @@ _SPA_HTML = r"""<!DOCTYPE html>
       }
     }
     host.innerHTML = "";
-    matched.slice(0, 20).forEach((cmd, idx) => {
+    matched.slice(0, 12).forEach((cmd, idx) => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "palette-item";
-      btn.setAttribute("data-testid", `command-palette-item-${idx}`);
+      btn.setAttribute("data-testid", cmd.testId || `command-palette-item-${idx}`);
       btn.textContent = cmd.label;
       btn.addEventListener("click", () => {
         byTestId("command-palette-modal").classList.add("hidden");
@@ -4878,6 +5308,40 @@ _SPA_HTML = r"""<!DOCTYPE html>
       });
       host.appendChild(btn);
     });
+
+    if (state.paletteSearchTimer) clearTimeout(state.paletteSearchTimer);
+    if (rawQ.length >= 2) {
+      const mySeq = ++state.paletteSearchSeq;
+      state.paletteSearchTimer = setTimeout(async () => {
+        try {
+          const data = await apiFetch(
+            `/api/search?q=${encodeURIComponent(rawQ)}&per_page=6&facets=false&record_history=false`
+          );
+          if (mySeq !== state.paletteSearchSeq) return;
+          const liveItems = (data && data.items) || [];
+          if (!liveItems.length) return;
+          const sep = document.createElement("div");
+          sep.style.cssText = "font-size:11px; color:var(--muted); padding:4px 2px 2px; border-top:1px solid var(--border); margin-top:4px;";
+          sep.textContent = `Live Workspace Matches (${data.total})`;
+          host.appendChild(sep);
+          liveItems.forEach((iss, hIdx) => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "palette-item";
+            btn.style.textAlign = "left";
+            btn.setAttribute("data-testid", `command-palette-search-hit-${hIdx}`);
+            const topM = (iss.matches && iss.matches[0]) || null;
+            const snipHtml = topM ? `<span class="palette-snippet">${esc(topM.field)}: ${renderHighlightedSnippet(topM.snippet, topM.highlights)}</span>` : "";
+            btn.innerHTML = `<strong>${esc(iss.display_id)}</strong> ${esc(iss.summary)} <span class="badge status-${esc(iss.status)}" style="font-size:10px;">${esc(iss.status)}</span>${snipHtml}`;
+            btn.addEventListener("click", () => {
+              byTestId("command-palette-modal").classList.add("hidden");
+              openIssueDetail(iss.number);
+            });
+            host.appendChild(btn);
+          });
+        } catch (_) {}
+      }, 140);
+    }
   }
 
   function openCommandPalette() {
@@ -4934,6 +5398,11 @@ _SPA_HTML = r"""<!DOCTYPE html>
     }
     if (h === "#/ops") {
       showOpsView({ skipHash: true });
+      return true;
+    }
+    if (h === "#/search" || h.startsWith("#/search?")) {
+      const qParam = h.includes("?") ? new URLSearchParams(h.split("?")[1]).get("q") : null;
+      showSearchView({ skipHash: true, query: qParam !== null ? qParam : undefined });
       return true;
     }
     return false;
@@ -5379,12 +5848,150 @@ _SPA_HTML = r"""<!DOCTYPE html>
     qs("#btn-dismiss-not-found").addEventListener("click", clearNotFoundError);
 
     byTestId("nav-issues").addEventListener("click", () => showListView());
+    byTestId("nav-search").addEventListener("click", () => showSearchView());
     byTestId("nav-board").addEventListener("click", () => showBoardView());
     byTestId("nav-comments").addEventListener("click", () => showCommentsView());
     byTestId("nav-resume").addEventListener("click", () => showResumeView());
     byTestId("nav-stats").addEventListener("click", () => showStatsView());
     byTestId("nav-ops").addEventListener("click", () => showOpsView());
     byTestId("btn-back-to-list").addEventListener("click", () => showListView());
+
+    // Deep Search button from Issues search bar
+    const deepBtn = byTestId("btn-deep-search");
+    if (deepBtn) {
+      deepBtn.addEventListener("click", () => {
+        const curQ = (byTestId("search-input") && byTestId("search-input").value.trim()) || "";
+        showSearchView({ query: curQ, recordHistory: Boolean(curQ) });
+      });
+    }
+
+    // Unified Search View listeners
+    const uniInput = byTestId("unified-search-input");
+    if (uniInput) {
+      uniInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          state.unifiedSearchQuery = uniInput.value.trim();
+          state.unifiedSearchPage = 1;
+          runUnifiedSearch({ recordHistory: true });
+        }
+      });
+      uniInput.addEventListener("input", () => {
+        state.unifiedSearchQuery = uniInput.value;
+        state.unifiedSearchPage = 1;
+        if (state.unifiedSearchDebounce) clearTimeout(state.unifiedSearchDebounce);
+        state.unifiedSearchDebounce = setTimeout(() => runUnifiedSearch({ recordHistory: false }), 220);
+      });
+    }
+    byTestId("btn-unified-search").addEventListener("click", () => {
+      state.unifiedSearchQuery = (byTestId("unified-search-input").value || "").trim();
+      state.unifiedSearchPage = 1;
+      runUnifiedSearch({ recordHistory: true });
+    });
+    byTestId("btn-unified-search-clear").addEventListener("click", () => {
+      state.unifiedSearchQuery = "";
+      state.unifiedSearchEntity = "";
+      state.unifiedSearchRegex = false;
+      state.unifiedSearchFuzzy = false;
+      state.unifiedSearchExplain = false;
+      state.unifiedSearchPage = 1;
+      syncUnifiedSearchControls();
+      runUnifiedSearch({ recordHistory: false });
+    });
+    byTestId("search-mode-grouped").addEventListener("click", () => {
+      state.unifiedSearchMode = "grouped";
+      state.unifiedSearchPage = 1;
+      syncUnifiedSearchControls();
+      runUnifiedSearch({ recordHistory: false });
+    });
+    byTestId("search-mode-hits").addEventListener("click", () => {
+      state.unifiedSearchMode = "hits";
+      state.unifiedSearchPage = 1;
+      syncUnifiedSearchControls();
+      runUnifiedSearch({ recordHistory: false });
+    });
+    byTestId("search-toggle-regex").addEventListener("change", (e) => {
+      state.unifiedSearchRegex = Boolean(e.target.checked);
+      state.unifiedSearchPage = 1;
+      runUnifiedSearch({ recordHistory: false });
+    });
+    byTestId("search-toggle-fuzzy").addEventListener("change", (e) => {
+      state.unifiedSearchFuzzy = Boolean(e.target.checked);
+      state.unifiedSearchPage = 1;
+      runUnifiedSearch({ recordHistory: false });
+    });
+    byTestId("search-toggle-explain").addEventListener("change", (e) => {
+      state.unifiedSearchExplain = Boolean(e.target.checked);
+      runUnifiedSearch({ recordHistory: false });
+    });
+    byTestId("search-include-archived").addEventListener("change", (e) => {
+      state.unifiedSearchIncludeArchived = Boolean(e.target.checked);
+      state.unifiedSearchPage = 1;
+      runUnifiedSearch({ recordHistory: false });
+    });
+    byTestId("search-sort-select").addEventListener("change", (e) => {
+      state.unifiedSearchSort = e.target.value || "relevance";
+      state.unifiedSearchPage = 1;
+      runUnifiedSearch({ recordHistory: false });
+    });
+    qsa('[data-testid="search-entity-pills"] [data-entity]').forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.unifiedSearchEntity = btn.dataset.entity || "";
+        state.unifiedSearchPage = 1;
+        syncUnifiedSearchControls();
+        runUnifiedSearch({ recordHistory: false });
+      });
+    });
+    qsa('[data-testid="search-qualifier-chips"] [data-qual]').forEach((btn) => {
+      btn.addEventListener("click", () => _appendQualifierToUnifiedQuery(btn.dataset.qual || ""));
+    });
+    byTestId("search-prev-page").addEventListener("click", () => {
+      if (state.unifiedSearchPage > 1) {
+        state.unifiedSearchPage -= 1;
+        runUnifiedSearch({ recordHistory: false });
+      }
+    });
+    byTestId("search-next-page").addEventListener("click", () => {
+      state.unifiedSearchPage += 1;
+      runUnifiedSearch({ recordHistory: false });
+    });
+    byTestId("btn-toggle-search-syntax").addEventListener("click", async () => {
+      const panel = byTestId("search-syntax-panel");
+      if (!panel) return;
+      if (!panel.classList.contains("hidden")) {
+        panel.classList.add("hidden");
+        return;
+      }
+      try {
+        const guide = await apiFetch("/api/search/help");
+        const opsHtml = (guide.operators || []).map((o) => `<div><code class="mono">${esc(o.syntax)}</code> &mdash; ${esc(o.description)}</div>`).join("");
+        const qualsHtml = (guide.qualifiers || []).map((q) => `<div><code class="mono">${esc(q.key)}</code> ${esc(q.description)} <span style="color:var(--muted);">(${esc((q.examples || []).join(", "))})</span></div>`).join("");
+        panel.innerHTML = `<div style="font-weight:700; margin-bottom:4px;">Operators</div>${opsHtml}<div style="font-weight:700; margin:8px 0 4px;">Qualifiers</div>${qualsHtml}`;
+        panel.classList.remove("hidden");
+      } catch (err) {
+        showGlobalError(err.message);
+      }
+    });
+    byTestId("btn-search-compact-modal").addEventListener("click", async () => {
+      try {
+        const params = buildUnifiedSearchParams({ compact: true, maxTokens: 1500, recordHistory: false });
+        const data = await apiFetch(`/api/search?${params.toString()}`);
+        const modal = byTestId("compact-context-modal");
+        if (modal) {
+          byTestId("compact-context-title").textContent = `Compact Search Pack — ${data.query || "(all)"}`;
+          byTestId("compact-context-stats").textContent = `Estimated tokens: ${data.estimated_tokens} / ${data.max_tokens} | Results: ${data.total} | Truncated: ${data.truncated ? "yes" : "no"}`;
+          byTestId("compact-context-body").textContent = data.compact_text || "";
+          modal.classList.remove("hidden");
+        }
+      } catch (err) {
+        showGlobalError(err.message);
+      }
+    });
+    byTestId("btn-search-save-view").addEventListener("click", () => {
+      byTestId("search-input").value = state.unifiedSearchQuery || "";
+      state.search = state.unifiedSearchQuery || "";
+      byTestId("btn-save-current-view").click();
+    });
 
     // Ops View actions
     byTestId("btn-ops-refresh").addEventListener("click", () => loadOpsView());

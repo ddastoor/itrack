@@ -29,6 +29,7 @@ from itrack_core.onboarding import (
     remove_repo_onboarding,
 )
 from itrack_core.remote_sync import get_remote_status, pull_remote_issues, push_remote_issue
+from itrack_core.search_engine import SEARCH_SYNTAX_GUIDE, execute_unified_search
 from itrack_core.similarity import find_similar_issues
 from itrack_core.models import (
     ITrackError,
@@ -678,6 +679,43 @@ MCP_TOOLS_CATALOG: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "itrack_search",
+        "description": "Unified full-workspace search across issues, comments, checklists, labels, file scopes, linked commits, verifications, reviews, attachments & repo log with GitHub/Linear DSL, BM25 ranking, snippets, grouped/hits modes, regex, fuzzy + did-you-mean, facets, compact token packing, and explain.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "default": ""},
+                "mode": {"type": "string", "enum": ["grouped", "hits"], "default": "grouped"},
+                "entities": {"type": "array", "items": {"type": "string"}},
+                "in_fields": {"type": "array", "items": {"type": "string"}},
+                "regex": {"type": "boolean", "default": False},
+                "fuzzy": {"type": "boolean", "default": False},
+                "facets": {"type": "boolean", "default": True},
+                "explain": {"type": "boolean", "default": False},
+                "compact": {"type": "boolean", "default": False},
+                "max_tokens": {"type": "integer", "default": 1500},
+                "sort": {"type": "string", "default": "relevance"},
+                "sort_order": {"type": "string", "enum": ["asc", "desc"]},
+                "page": {"type": "integer", "minimum": 1, "default": 1},
+                "per_page": {"type": "integer", "minimum": 1, "maximum": 500, "default": 20},
+                "include_archived": {"type": "boolean", "default": False},
+                "record_history": {"type": "boolean", "default": True},
+                "actor": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "itrack_search_history",
+        "description": "Inspect or clear workspace-local search history, or return the structured search DSL syntax guide.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "clear", "help"], "default": "list"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+            },
+        },
+    },
 ]
 
 
@@ -1108,6 +1146,35 @@ def _dispatch_tool(store: IssueStore, name: str, args: dict[str, Any]) -> Any:
                 actor=args.get("actor"),
             )
         return get_remote_status(store, provider=args.get("provider"), repo=args.get("repo"))
+    if name == "itrack_search":
+        return execute_unified_search(
+            store,
+            str(args.get("query") or ""),
+            mode=str(args.get("mode") or "grouped"),
+            entities=args.get("entities"),
+            in_fields=args.get("in_fields"),
+            regex=bool(args.get("regex", False)),
+            fuzzy=bool(args.get("fuzzy", False)),
+            facets=bool(args.get("facets", True)),
+            explain=bool(args.get("explain", False)),
+            compact=bool(args.get("compact", False)),
+            max_tokens=int(args.get("max_tokens", 1500)),
+            sort=args.get("sort"),
+            sort_order=args.get("sort_order"),
+            page=int(args.get("page", 1)),
+            per_page=int(args.get("per_page", 20)),
+            include_archived=bool(args.get("include_archived", False)),
+            record_history=bool(args.get("record_history", True)),
+            actor=args.get("actor"),
+        )
+    if name == "itrack_search_history":
+        act = str(args.get("action") or "list").strip().lower()
+        if act == "clear":
+            return store.clear_search_history()
+        if act == "help":
+            return {"ok": True, **SEARCH_SYNTAX_GUIDE}
+        items = store.list_search_history(limit=int(args.get("limit", 20)))
+        return {"ok": True, "total": len(items), "items": items}
     raise ValidationError(f"Unknown MCP tool '{name}'.", code="unknown_tool")
 
 

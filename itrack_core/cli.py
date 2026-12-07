@@ -83,6 +83,7 @@ from itrack_core.onboarding import (
 )
 from itrack_core.remote_sync import get_remote_status, pull_remote_issues, push_remote_issue
 from itrack_core.richtext import detect_caller_surface, render_rich_html_for_cli
+from itrack_core.search_engine import SEARCH_SYNTAX_GUIDE, execute_unified_search
 from itrack_core.similarity import find_similar_issues
 from itrack_core.upgrader import apply_upgrade, check_for_upgrade
 from itrack_core.server_ctl import (
@@ -502,9 +503,30 @@ def build_parser() -> _ITrackArgumentParser:
     p_todo.set_defaults(_handler="todo_help")
 
     # search
-    p_search = subparsers.add_parser("search", parents=[global_parent], help="Full-text search issues with pagination.")
-    p_search.add_argument("query", help="Search query string.")
+    p_search = subparsers.add_parser(
+        "search",
+        parents=[global_parent],
+        help="Unified full-workspace search (DSL qualifiers, BM25 ranking, snippets, regex, fuzzy, facets, flat hits, compact).",
+    )
+    p_search.add_argument("query", nargs="?", default="", help="Search query string (supports status:, type:, tag:, scope:, has:, is:, in:, entity:, \"phrase\", OR, -neg, /regex/).")
     _add_list_filter_args(p_search)
+    p_search.set_defaults(sort_by=None, sort_order=None)
+    p_search.add_argument("--mode", default="grouped", help="Result shape: grouped (issues with match snippets) or hits (flat cross-entity hits).")
+    p_search.add_argument("--entity", dest="search_entities", action="append", default=None, help="Restrict entities (issue|comment|checklist|commit|verification|review|attachment, repeatable/CSV).")
+    p_search.add_argument("--in", dest="in_fields", action="append", default=None, help="Restrict fields (summary|description|comments|checklist|labels|scopes|commits|verifications|reviews|attachments).")
+    p_search.add_argument("--tag", dest="search_tag", default=None, help="Filter by comment tag (decision|caveat|blocker|release|sync-point|verification|review).")
+    p_search.add_argument("--regex", action="store_true", help="Treat query text as regular expression.")
+    p_search.add_argument("--fuzzy", action="store_true", help="Enable typo-tolerant fuzzy token expansion.")
+    p_search.add_argument("--facets", action="store_true", default=True, help="Include live facet counts (enabled by default).")
+    p_search.add_argument("--no-facets", dest="facets", action="store_false", help="Omit facet counts.")
+    p_search.add_argument("--explain", action="store_true", help="Include parsed DSL AST, FTS expression, and per-issue score breakdown.")
+    p_search.add_argument("--compact", action="store_true", help="Emit token-budgeted compact Markdown search summary for AI agents.")
+    p_search.add_argument("--max-tokens", type=int, default=1500, help="Token budget when --compact is set (default: 1500).")
+    p_search.add_argument("--save-view", default=None, help="Save this search query as a reusable Saved View under <NAME>.")
+    p_search.add_argument("--history", dest="show_history", action="store_true", help="Show workspace-local recent search history.")
+    p_search.add_argument("--clear-history", action="store_true", help="Clear workspace-local search history.")
+    p_search.add_argument("--no-history", action="store_true", help="Do not record this search in workspace history.")
+    p_search.add_argument("--syntax", dest="show_syntax", action="store_true", help="Print the full search query DSL syntax guide.")
     p_search.set_defaults(_handler="search")
 
     # link
@@ -2001,6 +2023,76 @@ def _print_paginated_list_human(res: dict[str, Any]) -> None:
         )
 
 
+def _print_search_results_human(res: dict[str, Any]) -> None:
+    mode = res.get("mode", "grouped")
+    q_disp = res.get("query") or "(all)"
+    flags_s = "".join(
+        [
+            " [regex]" if res.get("regex") else "",
+            " [fuzzy]" if res.get("fuzzy") else "",
+        ]
+    )
+    sys.stdout.write(
+        f"Search: {q_disp}{flags_s} | mode={mode} | sort={res.get('sort')} "
+        f"(Page {res['page']} of {res['total_pages']}, showing {len(res['items'])} of {res['total']} total; "
+        f"issues={res.get('total_issues', 0)}, hits={res.get('total_hits', 0)})\n"
+    )
+    if res.get("saved_view"):
+        sys.stdout.write(f"Saved view: '{res['saved_view']['name']}'\n")
+    for warn in res.get("warnings") or []:
+        sys.stdout.write(f"  [warn] {warn}\n")
+
+    facets = res.get("facets") or {}
+    if facets:
+        parts: list[str] = []
+        for label, key in (("status", "by_status"), ("type", "by_type"), ("priority", "by_priority"), ("entity", "by_entity")):
+            bucket = facets.get(key) or {}
+            if bucket:
+                parts.append(f"{label}=" + ",".join(f"{k}:{v}" for k, v in list(bucket.items())[:5]))
+        if parts:
+            sys.stdout.write("Facets: " + " | ".join(parts) + "\n")
+
+    if res.get("explain"):
+        exp = res["explain"]
+        sys.stdout.write(
+            f"Explain: fts={exp.get('fts_expression') or 'none'} | "
+            f"filters={json.dumps(exp.get('parsed_query', {}).get('filters', {}))}\n"
+        )
+
+    items = res.get("items") or []
+    if not items:
+        sys.stdout.write("  No matching results found.\n")
+        for sugg in res.get("did_you_mean") or []:
+            sys.stdout.write(f"  Did you mean: {sugg['query']} ?\n")
+        return
+
+    if mode == "hits":
+        for h in items:
+            ref = f"#{h['issue_number']}"
+            if h.get("entity_display_id") and h["entity_display_id"] != ref:
+                ref += f" {h['entity_display_id']}"
+            sys.stdout.write(
+                f"  [{h['entity_type'].upper()}] {ref} ({h['issue_status']} | {h['issue_priority']} | score:{h['score']}) "
+                f"{h['issue_summary']}\n"
+            )
+            sys.stdout.write(f"      {h['field']}: {h['snippet_marked']}\n")
+        return
+
+    for item in items:
+        lbls = f" [{', '.join(item['labels'])}]" if item.get("labels") else ""
+        mf = f" | matched:{','.join(item.get('matched_fields') or [])}" if item.get("matched_fields") else ""
+        fz = " [fuzzy]" if item.get("fuzzy_match") else ""
+        sys.stdout.write(
+            f"  {item['display_id']}  {item['summary']}  "
+            f"({item['status']} | {item['priority']} | {item['issue_type']}{lbls} | score:{item.get('score', 0)}{mf}{fz})\n"
+        )
+        for m in (item.get("matches") or [])[:3]:
+            ed = f" {m['entity_display_id']}" if m.get("entity_display_id") and m["entity_display_id"] != item["display_id"] else ""
+            sys.stdout.write(f"      -> {m['field']}{ed}: {m['snippet_marked']}\n")
+        if item.get("score_breakdown"):
+            sys.stdout.write(f"      score_breakdown: {json.dumps(item['score_breakdown'])}\n")
+
+
 def _print_server_result_human(res: dict[str, Any], action: str) -> None:
     if action == "start":
         stale_note = " (cleaned stale PID/metadata)" if res.get("stale_cleaned") else ""
@@ -2684,13 +2776,115 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                             )
                 return 0
 
-            if handler in ("list", "search", "find"):
+            if handler == "search":
+                if getattr(args, "show_syntax", False):
+                    if json_mode:
+                        _print_json({"ok": True, **SEARCH_SYNTAX_GUIDE})
+                    else:
+                        sys.stdout.write("iTrack Unified Search Query DSL:\n")
+                        for op in SEARCH_SYNTAX_GUIDE["operators"]:
+                            sys.stdout.write(f"  {op['syntax']:<24} {op['description']}\n")
+                        sys.stdout.write("\nQualifiers:\n")
+                        for qd in SEARCH_SYNTAX_GUIDE["qualifiers"]:
+                            ex = ", ".join(qd["examples"][:2])
+                            sys.stdout.write(f"  {qd['key']:<18} {qd['description']} (e.g. {ex})\n")
+                    return 0
+                if getattr(args, "clear_history", False):
+                    clr = store.clear_search_history()
+                    if json_mode:
+                        _print_json(clr)
+                    else:
+                        sys.stdout.write(f"Cleared {clr['cleared']} search history entries.\n")
+                    return 0
+                if getattr(args, "show_history", False):
+                    hist = store.list_search_history(limit=25)
+                    if json_mode:
+                        _print_json({"ok": True, "total": len(hist), "items": hist})
+                    else:
+                        if not hist:
+                            sys.stdout.write("No recent searches recorded.\n")
+                        else:
+                            sys.stdout.write(f"Recent searches ({len(hist)}):\n")
+                            for h in hist:
+                                flags_s = "".join(
+                                    [
+                                        " [hits]" if h["mode"] == "hits" else "",
+                                        " [regex]" if h["regex"] else "",
+                                        " [fuzzy]" if h["fuzzy"] else "",
+                                    ]
+                                )
+                                sys.stdout.write(
+                                    f"  {format_timestamp_seconds(h['created_at'])}  ({h['result_count']} results){flags_s}  {h['query']}\n"
+                                )
+                    return 0
+
+                s_res = execute_unified_search(
+                    store,
+                    args.query or "",
+                    mode=getattr(args, "mode", "grouped"),
+                    entities=getattr(args, "search_entities", None),
+                    in_fields=getattr(args, "in_fields", None),
+                    regex=bool(getattr(args, "regex", False)),
+                    fuzzy=bool(getattr(args, "fuzzy", False)),
+                    facets=bool(getattr(args, "facets", True)),
+                    explain=bool(getattr(args, "explain", False)),
+                    compact=bool(getattr(args, "compact", False)),
+                    max_tokens=int(getattr(args, "max_tokens", 1500)),
+                    sort=args.sort_by,
+                    sort_order=args.sort_order,
+                    page=args.page,
+                    per_page=args.per_page,
+                    include_archived=bool(args.include_archived),
+                    archived_only=bool(args.archived_only),
+                    record_history=not bool(getattr(args, "no_history", False)),
+                    actor=actor,
+                    statuses=args.status,
+                    priorities=args.priority,
+                    issue_types=args.issue_type,
+                    labels=args.labels,
+                    assignee=args.assignee,
+                    reporter=args.reporter,
+                    milestone=args.milestone,
+                    tag=getattr(args, "search_tag", None),
+                    created_from=args.created_from,
+                    created_to=args.created_to,
+                    updated_from=args.updated_from,
+                    updated_to=args.updated_to,
+                    ready_only=bool(getattr(args, "ready_only", False)),
+                    parent_number=getattr(args, "parent_number", None),
+                )
+                save_view_name = getattr(args, "save_view", None)
+                if save_view_name:
+                    sv_filters: dict[str, Any] = {"search": args.query or ""}
+                    if args.status:
+                        sv_filters["status"] = args.status
+                    if args.priority:
+                        sv_filters["priority"] = args.priority
+                    if args.issue_type:
+                        sv_filters["issue_type"] = args.issue_type
+                    if args.labels:
+                        sv_filters["labels"] = args.labels
+                    saved_v = store.create_saved_view(
+                        save_view_name,
+                        description=f"Saved search: {args.query or '(filtered)'}",
+                        filters=sv_filters,
+                        actor=actor,
+                    )
+                    s_res["saved_view"] = saved_v
+
+                if json_mode:
+                    _print_json(s_res)
+                elif getattr(args, "compact", False):
+                    sys.stdout.write(s_res.get("compact_text", "") + "\n")
+                else:
+                    _print_search_results_human(s_res)
+                return 0
+
+            if handler in ("list", "find"):
                 if handler == "find":
                     if args.query is not None and args.search is not None:
                         raise ValidationError("Provide either positional <QUERY> or --search, not both.")
                     search_q = args.query if args.query is not None else args.search
-                elif handler == "search":
-                    search_q = args.query
                 else:
                     search_q = args.search
                 res = store.list_issues(

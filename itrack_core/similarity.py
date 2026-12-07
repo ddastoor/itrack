@@ -55,7 +55,7 @@ def find_similar_issues(
         if fts_expr:
             try:
                 fts_rows = cur.execute(
-                    "SELECT issue_number, bm25(issues_fts, 0.5, 4.0, 2.0, 1.0, 0.5) AS rank "
+                    "SELECT issue_number, bm25(issues_fts, 0.5, 4.0, 2.0, 1.0, 0.5, 1.2, 2.0, 1.5, 1.0, 0.8, 0.8, 0.6) AS rank "
                     "FROM issues_fts WHERE issues_fts MATCH ? ORDER BY rank ASC LIMIT 100;",
                     (fts_expr,),
                 ).fetchall()

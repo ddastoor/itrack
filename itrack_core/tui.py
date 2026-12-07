@@ -1,9 +1,10 @@
 """Zero-dependency stdlib curses Terminal UI (TUI) for iTrack — 100% CLI & Web GUI Feature Parity.
 
-Provides an interactive 6-view terminal dashboard (`resume`, `issues`, `board`,
-`detail`, `comments`, `ops`) backed directly by `IssueStore`, with a completely
-headless-testable `TuiController` + text-buffer renderer and a deterministic
-non-interactive `--snapshot` mode for CI, pipes, Web UI preview, MCP, and AI agents.
+Provides an interactive 7-view terminal dashboard (`resume`, `issues`, `board`,
+`detail`, `comments`, `ops`, `search`) backed directly by `IssueStore`, with a
+completely headless-testable `TuiController` + text-buffer renderer and a
+deterministic non-interactive `--snapshot` mode for CI, pipes, Web UI preview,
+MCP, and AI agents.
 """
 
 from __future__ import annotations
@@ -51,6 +52,7 @@ from itrack_core.models import (
     VALID_RELATIONSHIP_TYPES,
     VALID_RELEASE_STATUSES,
     VALID_REMOTE_PROVIDERS,
+    VALID_SEARCH_ENTITIES,
     VALID_SORT_FIELDS,
     VALID_STATUSES,
     VALID_TUI_VIEWS,
@@ -72,6 +74,7 @@ from itrack_core.onboarding import (
 )
 from itrack_core.remote_sync import get_remote_status
 from itrack_core.richtext import render_rich_html_for_cli
+from itrack_core.search_engine import execute_unified_search
 from itrack_core.server_ctl import get_server_status, start_server, stop_server
 from itrack_core.similarity import find_similar_issues
 from itrack_core.storage import IssueStore
@@ -88,11 +91,11 @@ BOARD_STATUS_ORDER: tuple[str, ...] = (
 )
 
 TUI_KEYBINDINGS: tuple[tuple[str, str, str], ...] = (
-    ("Global", "1-6 / Tab / #", "Views: 1=Resume, 2=Issues, 3=Board, 4=Detail, 5=Comments, 6=Ops | #=Jump to #N"),
+    ("Global", "1-7 / Tab / #", "Views: 1=Resume, 2=Issues, 3=Board, 4=Detail, 5=Comments, 6=Ops, 7=Search | #=Jump"),
     ("Global", "r / ? / q", "Refresh live store / Toggle Help & Features overlay / Quit TUI"),
     ("Navigation", "j/k, Up/Down, PgUp/Dn", "Move selection or scroll; g/G top/bottom; Enter open; b/Esc back"),
     ("Resume", "c / R / Z / Enter", "Claim next ready / Open or ensure singleton 'repo' log / Reap stale claims / Open issue"),
-    ("Issues", "/ F f P t L A M u H", "Search / Find Similar / Status / Priority / Type / Label / Assignee / Milestone / Ready / Archived"),
+    ("Issues", "/ F f P t L A M u H", "Search (DSL) / Find Similar / Status / Priority / Type / Label / Assignee / Milestone / Ready / Arch"),
     ("Issues", "s / o / x / n / W / V", "Sort field / Order / Clear filters / Create / Create from Template / Saved View"),
     ("Issues", "Space / B / D", "Multi-select issue / Bulk Update selected / Bulk Delete selected (yes confirm)"),
     ("Board", "h/l, j/k, m/>/<, g", "Switch cols/cards, move card across workflow cols, cycle swimlane group-by"),
@@ -102,6 +105,7 @@ TUI_KEYBINDINGS: tuple[tuple[str, str, str], ...] = (
     ("Comments", "[ / ] / / A t o x Enter", "Prev/Next page / Search / Author / Tag filter / Sort / Clear / Jump to issue #N"),
     ("Ops", "R d D y Y c C T P b u", "Repo Log / Doctor / Auto-Fix / Ledger Sync / Merge Driver / GC / Templates / Changelog / Remote / Upgrade"),
     ("Ops", "l v E M G I U W", "Labels mgr / Views mgr / Export / Import / Git-Sync / Onboard +/- / Web Server"),
+    ("Search", "/ m x z E t a H C V c", "Query / Mode(grouped|hits) / Regex / Fuzzy / Explain / Entity / Apply DYM / History / Clear / SaveView / Reset"),
 )
 
 
@@ -222,6 +226,17 @@ class TuiController:
         self.detail_graph_data: dict[str, Any] | None = None
         self.detail_scope_conflicts: dict[str, Any] | None = None
 
+        # Unified Search view state (v2.1.0)
+        self.uni_search_query: str = ""
+        self.uni_search_mode: str = "grouped"
+        self.uni_search_entity: str | None = None
+        self.uni_search_regex: bool = False
+        self.uni_search_fuzzy: bool = False
+        self.uni_search_explain: bool = False
+        self.uni_search_idx: int = 0
+        self.uni_search_data: dict[str, Any] = {}
+        self.uni_search_history: list[dict[str, Any]] = []
+
         # Info modal overlay (Compact Context, Similar Issues, Changelog, Doctor, Upgrade)
         self.info_overlay_title: str | None = None
         self.info_overlay_lines: list[str] = []
@@ -239,7 +254,7 @@ class TuiController:
         # Overlays / prompts / status feedback
         self.show_help: bool = False
         self.prompt: _PromptSession | None = None
-        self.status_message: str = "Ready. Press ? for keybindings, 1-6 to switch views, # to jump, q to quit."
+        self.status_message: str = "Ready. Press ? for keybindings, 1-7 to switch views, # to jump, q to quit."
         self.status_level: str = "normal"
         self.should_quit: bool = False
 
@@ -312,6 +327,8 @@ class TuiController:
         self.comments_page = int(self.comments_data.get("page") or 1)
         cmt_items = self.comments_data.get("items") or []
         self.comments_idx = max(0, min(self.comments_idx, len(cmt_items) - 1)) if cmt_items else 0
+
+        self._refresh_unified_search(record_history=False)
 
         if self.selected_issue_number is None:
             if resume_items:
@@ -418,6 +435,29 @@ class TuiController:
             "stale_claims": stale_claims,
             "pending_reviews": pending_reviews,
         }
+
+    def _refresh_unified_search(self, *, record_history: bool = False) -> None:
+        try:
+            self.uni_search_data = execute_unified_search(
+                self.store,
+                self.uni_search_query,
+                mode=self.uni_search_mode,
+                entities=[self.uni_search_entity] if self.uni_search_entity else None,
+                regex=self.uni_search_regex,
+                fuzzy=self.uni_search_fuzzy,
+                facets=True,
+                explain=self.uni_search_explain,
+                page=1,
+                per_page=50,
+                include_archived=self.include_archived,
+                record_history=record_history,
+                actor=self.actor,
+            )
+            items = self.uni_search_data.get("items") or []
+            self.uni_search_idx = max(0, min(self.uni_search_idx, len(items) - 1)) if items else 0
+            self.uni_search_history = self.store.list_search_history(limit=15)
+        except ITrackError as err:
+            self._set_status(f"Search error: {err.message}", "error")
 
     def open_issue(self, number: int, *, remember_prev: bool = True) -> None:
         if remember_prev and self.view != "detail":
@@ -985,6 +1025,24 @@ class TuiController:
                     f"Linked #{updated['number']} <-> {prov}:{rl.get('repo')}#{rl.get('number')}.",
                     "ok",
                 )
+            elif kind == "unified_search_query":
+                self.uni_search_query = vals.get("query", "").strip()
+                self.uni_search_idx = 0
+                self._refresh_unified_search(record_history=bool(self.uni_search_query))
+                tot = int(self.uni_search_data.get("total") or 0)
+                self._set_status(f"Search '{self.uni_search_query or '(all)'}' -> {tot} result(s).", "ok")
+            elif kind == "unified_search_save_view":
+                vname = vals.get("name", "").strip()
+                if not vname:
+                    raise ValidationError("Saved view name cannot be empty.")
+                sv = self.store.create_saved_view(
+                    vname,
+                    description=f"Saved TUI search: {self.uni_search_query or '(all)'}",
+                    filters={"search": self.uni_search_query},
+                    actor=self.actor,
+                )
+                self.refresh()
+                self._set_status(f"Saved search as view '{sv['name']}'.", "ok")
         except ITrackError as err:
             self._set_status(f"Error: {err.message}", "error")
         except OSError as exc:
@@ -1047,7 +1105,7 @@ class TuiController:
             self.refresh()
             self._set_status("Refreshed live data from SQLite.", "ok")
             return True
-        if key in ("1", "2", "3", "4", "5", "6"):
+        if key in ("1", "2", "3", "4", "5", "6", "7"):
             idx = int(key) - 1
             if idx < len(VALID_TUI_VIEWS):
                 self.switch_view(VALID_TUI_VIEWS[idx])
@@ -1074,6 +1132,100 @@ class TuiController:
             return self._handle_comments_key(key)
         if self.view == "ops":
             return self._handle_ops_key(key)
+        if self.view == "search":
+            return self._handle_search_key(key)
+        return False
+
+    def _handle_search_key(self, key: str) -> bool:
+        items = self.uni_search_data.get("items") or []
+        if key in ("j", "DOWN"):
+            if items:
+                self.uni_search_idx = min(len(items) - 1, self.uni_search_idx + 1)
+            return True
+        if key in ("k", "UP"):
+            if items:
+                self.uni_search_idx = max(0, self.uni_search_idx - 1)
+            return True
+        if key == "g":
+            self.uni_search_idx = 0
+            return True
+        if key == "G":
+            if items:
+                self.uni_search_idx = len(items) - 1
+            return True
+        if key in ("ENTER", "\n", "\r"):
+            if items:
+                sel = items[self.uni_search_idx]
+                target_num = int(sel["issue_number"] if self.uni_search_mode == "hits" else sel["number"])
+                self.open_issue(target_num)
+            return True
+        if key in ("/", "e"):
+            self._start_prompt("unified_search_query", [("query", "Unified search DSL query", self.uni_search_query)])
+            return True
+        if key == "m":
+            self.uni_search_mode = "hits" if self.uni_search_mode == "grouped" else "grouped"
+            self.uni_search_idx = 0
+            self._refresh_unified_search(record_history=False)
+            self._set_status(f"Search mode: {self.uni_search_mode}.", "ok")
+            return True
+        if key == "x":
+            self.uni_search_regex = not self.uni_search_regex
+            self._refresh_unified_search(record_history=False)
+            self._set_status(f"Search regex: {'ON' if self.uni_search_regex else 'OFF'}.", "ok")
+            return True
+        if key == "z":
+            self.uni_search_fuzzy = not self.uni_search_fuzzy
+            self._refresh_unified_search(record_history=False)
+            self._set_status(f"Search fuzzy: {'ON' if self.uni_search_fuzzy else 'OFF'}.", "ok")
+            return True
+        if key == "E":
+            self.uni_search_explain = not self.uni_search_explain
+            self._refresh_unified_search(record_history=False)
+            self._set_status(f"Search explain: {'ON' if self.uni_search_explain else 'OFF'}.", "ok")
+            return True
+        if key == "t":
+            cycle_e: list[str | None] = [None, *VALID_SEARCH_ENTITIES]
+            self.uni_search_entity = cycle_e[(cycle_e.index(self.uni_search_entity) + 1) % len(cycle_e)]
+            self.uni_search_idx = 0
+            self._refresh_unified_search(record_history=False)
+            self._set_status(f"Search entity filter: {self.uni_search_entity or 'all'}.", "ok")
+            return True
+        if key == "a":
+            dym = self.uni_search_data.get("did_you_mean") or []
+            if dym:
+                self.uni_search_query = str(dym[0]["query"])
+                self.uni_search_idx = 0
+                self._refresh_unified_search(record_history=True)
+                self._set_status(f"Applied suggestion: {self.uni_search_query}", "ok")
+            else:
+                self._set_status("No 'Did you mean?' suggestion available.", "dim")
+            return True
+        if key == "H":
+            hist = self.store.list_search_history(limit=20)
+            lines = [
+                f"{idx}. [{h['mode']}{'|rx' if h['regex'] else ''}{'|fz' if h['fuzzy'] else ''}] ({h['result_count']} hits) {h['query']}"
+                for idx, h in enumerate(hist, 1)
+            ] or ["No recent searches recorded yet."]
+            self._open_info_overlay("Recent Search History", lines)
+            return True
+        if key == "C":
+            clr = self.store.clear_search_history()
+            self.uni_search_history = []
+            self._set_status(f"Cleared {clr['cleared']} search history entries.", "ok")
+            return True
+        if key == "V":
+            self._start_prompt("unified_search_save_view", [("name", "Save search as View name", "")])
+            return True
+        if key == "c":
+            self.uni_search_query = ""
+            self.uni_search_entity = None
+            self.uni_search_regex = False
+            self.uni_search_fuzzy = False
+            self.uni_search_explain = False
+            self.uni_search_idx = 0
+            self._refresh_unified_search(record_history=False)
+            self._set_status("Cleared unified search query and toggles.", "dim")
+            return True
         return False
 
     def _handle_resume_key(self, key: str) -> bool:
@@ -1941,8 +2093,9 @@ class TuiController:
             "issues": "j/k:Move Enter:Open /:Find F:Similar f/P/t/L/A/M/u/H:Filter Space:Sel B/D:Bulk n:New V:Views x:Clear",
             "board": "h/l:Col  j/k:Card  Enter:Open  m/>:Next Col  <:Prev Col  g:GroupBy  r:Refresh  1-6:Views",
             "detail": "e:Edit s/p/T/c/h/X O:Scope v:Rev V:Verify x:Compact t:Tag a/S/E/z:Cmt +/-/Spc:Chk F/R:Att K:Git H:Log",
-            "comments": "j/k:Move  [/]:Page  /:Search  A:Author  t:Tag  o:Sort  x:Clear  Enter:Open Issue  1-6:Views",
+            "comments": "j/k:Move  [/]:Page  /:Search  A:Author  t:Tag  o:Sort  x:Clear  Enter:Open Issue  1-7:Views",
             "ops": "j/k:Scroll R:Repo d/D:Doctor y/Y:Ledger c/C:GC T:Tpl P:Changelog b:Remote u:Upgr l:Lbl v:View G:Git W:Web",
+            "search": "/:Query m:Mode x:Regex z:Fuzzy E:Explain t:Entity a:ApplyDYM H:History C:ClrHist V:SaveView c:Reset Enter:Open",
         }
         return [
             _StyledLine("-" * width, "dim"),
@@ -2642,6 +2795,81 @@ class TuiController:
         self.ops_scroll = max(0, min(self.ops_scroll, max_scroll))
         return lines[self.ops_scroll : self.ops_scroll + body_h]
 
+    def _render_search_body(self, width: int, body_h: int) -> list[_StyledLine]:
+        data = self.uni_search_data or {}
+        items = data.get("items") or []
+        q_lbl = self.uni_search_query or "(all — press / to search DSL)"
+        banner = (
+            f" Query: {q_lbl}  |  Mode:{self.uni_search_mode}  Entity:{self.uni_search_entity or 'all'}  "
+            f"Regex:{'ON' if self.uni_search_regex else 'off'}  Fuzzy:{'ON' if self.uni_search_fuzzy else 'off'}  "
+            f"Results:{data.get('total', 0)} (issues={data.get('total_issues', 0)}, hits={data.get('total_hits', 0)})"
+        )
+        lines: list[_StyledLine] = [_StyledLine(_pad(banner, width), "accent")]
+
+        facets = data.get("facets") or {}
+        f_parts: list[str] = []
+        for lbl, key in (("st", "by_status"), ("tp", "by_type"), ("pr", "by_priority"), ("ent", "by_entity")):
+            bkt = facets.get(key) or {}
+            if bkt:
+                f_parts.append(f"{lbl}=" + ",".join(f"{k}:{v}" for k, v in list(bkt.items())[:4]))
+        if f_parts:
+            lines.append(_StyledLine(_pad(" Facets: " + " | ".join(f_parts), width), "dim"))
+
+        if self.uni_search_explain and data.get("explain"):
+            exp = data["explain"]
+            lines.append(_StyledLine(_pad(f" Explain: fts={exp.get('fts_expression') or 'none'}", width), "dim"))
+
+        dym = data.get("did_you_mean") or []
+        if dym:
+            lines.append(
+                _StyledLine(
+                    _pad(f" Did you mean: '{dym[0]['query']}' ? (press 'a' to apply suggestion)", width),
+                    "warn",
+                )
+            )
+
+        lines.append(_StyledLine("-" * width, "dim"))
+
+        if not items:
+            lines.append(_StyledLine(_pad(" No matches. Press / to enter a query, z for Fuzzy, or c to reset.", width), "dim"))
+            return lines[:body_h]
+
+        avail = max(1, body_h - len(lines))
+        # Render each result as 2 lines (header + snippet) for crisp scannability
+        per_item = 2
+        max_visible = max(1, avail // per_item)
+        start_idx = max(0, min(self.uni_search_idx - max_visible // 2, max(0, len(items) - max_visible)))
+        for idx in range(start_idx, min(len(items), start_idx + max_visible)):
+            item = items[idx]
+            is_sel = idx == self.uni_search_idx
+            ptr = ">" if is_sel else " "
+            if self.uni_search_mode == "hits":
+                ref = f"#{item['issue_number']}"
+                if item.get("entity_display_id") and item["entity_display_id"] != ref:
+                    ref += f" {item['entity_display_id']}"
+                row1 = (
+                    f"{ptr} [{item['entity_type'].upper():<12}] {ref:<12} "
+                    f"({item['issue_status']}|{item['issue_priority']}|sc:{item['score']}) {item['issue_summary']}"
+                )
+                row2 = f"    {item['field']}: {item.get('snippet_marked') or item.get('snippet') or ''}"
+                st_style = "selected" if is_sel else _status_style(item.get("issue_status", ""))
+            else:
+                mf = ",".join(item.get("matched_fields") or [])
+                row1 = (
+                    f"{ptr} {item['display_id']:<5} [{item['status']:<11}|{item['priority']:<8}|{item['issue_type']:<7}] "
+                    f"sc:{item.get('score', 0):<5} {item['summary']}"
+                )
+                top_m = (item.get("matches") or [None])[0]
+                if top_m:
+                    ed = f" {top_m['entity_display_id']}" if top_m.get("entity_display_id") and top_m["entity_display_id"] != item["display_id"] else ""
+                    row2 = f"    -> {top_m['field']}{ed}: {top_m.get('snippet_marked') or top_m.get('snippet') or ''}"
+                else:
+                    row2 = f"    matched: {mf or 'filter'}"
+                st_style = "selected" if is_sel else _status_style(item.get("status", ""))
+            lines.append(_StyledLine(_pad(row1, width), st_style))
+            lines.append(_StyledLine(_pad(row2, width), "selected" if is_sel else "dim"))
+        return lines[:body_h]
+
     def render_styled_lines(self, width: int = 120, height: int = 36) -> list[_StyledLine]:
         """Render the complete screen buffer as `height` styled lines of width `width`."""
         w = max(40, int(width))
@@ -2672,6 +2900,8 @@ class TuiController:
             body = self._render_detail_body(w, body_h)
         elif self.view == "comments":
             body = self._render_comments_body(w, body_h)
+        elif self.view == "search":
+            body = self._render_search_body(w, body_h)
         else:
             body = self._render_ops_body(w, body_h)
 
@@ -2699,6 +2929,7 @@ class TuiController:
                 "resume_items": len(self.resume_data.get("items") or []),
                 "issues_total": self.issues_total,
                 "comments_total": int(self.comments_data.get("total") or 0),
+                "search_total": int(self.uni_search_data.get("total") or 0),
                 "board_columns": {st: len(self.board_columns.get(st) or []) for st in BOARD_STATUS_ORDER},
             },
             "keybindings": [

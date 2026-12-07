@@ -1026,8 +1026,27 @@ class IssueStore:
                     summary,
                     description_text,
                     comments_text,
-                    attachments_text
+                    attachments_text,
+                    checklist_text,
+                    labels_text,
+                    scopes_text,
+                    commits_text,
+                    verifications_text,
+                    reviews_text,
+                    meta_text
                 );
+
+                CREATE TABLE IF NOT EXISTS search_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    query TEXT NOT NULL,
+                    mode TEXT NOT NULL DEFAULT 'grouped',
+                    regex INTEGER NOT NULL DEFAULT 0,
+                    fuzzy INTEGER NOT NULL DEFAULT 0,
+                    result_count INTEGER NOT NULL DEFAULT 0,
+                    actor TEXT NOT NULL DEFAULT 'anonymous',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_search_history_created ON search_history(created_at DESC, id DESC);
 
                 CREATE INDEX IF NOT EXISTS idx_issues_status ON issues(status);
                 CREATE INDEX IF NOT EXISTS idx_issues_priority ON issues(priority);
@@ -1132,7 +1151,22 @@ class IssueStore:
         fts_cols = {
             r["name"] for r in cur.execute("PRAGMA table_info(issues_fts);").fetchall()
         }
-        if "attachments_text" not in fts_cols:
+        expected_fts_cols = {
+            "issue_number",
+            "number_text",
+            "summary",
+            "description_text",
+            "comments_text",
+            "attachments_text",
+            "checklist_text",
+            "labels_text",
+            "scopes_text",
+            "commits_text",
+            "verifications_text",
+            "reviews_text",
+            "meta_text",
+        }
+        if not expected_fts_cols.issubset(fts_cols):
             cur.execute("DROP TABLE IF EXISTS issues_fts;")
             cur.execute(
                 """
@@ -1142,7 +1176,14 @@ class IssueStore:
                     summary,
                     description_text,
                     comments_text,
-                    attachments_text
+                    attachments_text,
+                    checklist_text,
+                    labels_text,
+                    scopes_text,
+                    commits_text,
+                    verifications_text,
+                    reviews_text,
+                    meta_text
                 );
                 """
             )
@@ -1407,14 +1448,22 @@ class IssueStore:
 
     def _sync_fts(self, cur: sqlite3.Cursor, issue_number: int) -> None:
         issue = cur.execute(
-            "SELECT number, summary, description_text, description_images_json FROM issues WHERE number = ?;",
+            """
+            SELECT number, summary, description_text, description_images_json,
+                   status, priority, issue_type, assignee, reporter, milestone,
+                   file_scopes_json, remote_provider, remote_repo, remote_issue_number, remote_url
+            FROM issues WHERE number = ?;
+            """,
             (issue_number,),
         ).fetchone()
         cur.execute("DELETE FROM issues_fts WHERE issue_number = ?;", (issue_number,))
         if issue is None:
             return
         comment_rows = cur.execute(
-            "SELECT body_text, images_json, commit_sha, release_tag FROM comments WHERE issue_number = ? ORDER BY id ASC;",
+            """
+            SELECT body_text, images_json, commit_sha, git_branch, release_tag, tags_json, author
+            FROM comments WHERE issue_number = ? ORDER BY id ASC;
+            """,
             (issue_number,),
         ).fetchall()
         comment_parts: list[str] = []
@@ -1423,8 +1472,15 @@ class IssueStore:
                 comment_parts.append(str(r["body_text"]))
             if r["commit_sha"]:
                 comment_parts.append(str(r["commit_sha"]))
+            if r["git_branch"]:
+                comment_parts.append(str(r["git_branch"]))
             if r["release_tag"]:
                 comment_parts.append(str(r["release_tag"]))
+            if r["author"]:
+                comment_parts.append(str(r["author"]))
+            for tg in json.loads(r["tags_json"] or "[]"):
+                if tg:
+                    comment_parts.append(str(tg))
         comments_text = " ".join(comment_parts)
 
         att_parts: list[str] = []
@@ -1462,13 +1518,90 @@ class IssueStore:
                     att_parts.append(str(ar["original_filename"]))
 
         attachments_text = " ".join(part for part in att_parts if part)
+
+        checklist_rows = cur.execute(
+            "SELECT title FROM issue_checklists WHERE issue_number = ? ORDER BY position ASC, id ASC;",
+            (issue_number,),
+        ).fetchall()
+        checklist_text = " ".join(str(r["title"]) for r in checklist_rows if r["title"])
+
+        label_rows = cur.execute(
+            "SELECT label_name FROM issue_labels WHERE issue_number = ? ORDER BY label_name ASC;",
+            (issue_number,),
+        ).fetchall()
+        labels_text = " ".join(str(r["label_name"]) for r in label_rows if r["label_name"])
+
+        scopes_list = json.loads(issue["file_scopes_json"] or "[]")
+        scopes_text = " ".join(str(s) for s in scopes_list if s)
+
+        commit_rows = cur.execute(
+            "SELECT sha, short_sha, branch, author, subject, files_json FROM issue_commits WHERE issue_number = ? ORDER BY id ASC;",
+            (issue_number,),
+        ).fetchall()
+        commit_parts: list[str] = []
+        for cm in commit_rows:
+            for fld in ("sha", "short_sha", "branch", "author", "subject"):
+                if cm[fld]:
+                    commit_parts.append(str(cm[fld]))
+            for fp in json.loads(cm["files_json"] or "[]"):
+                if fp:
+                    commit_parts.append(str(fp))
+        commits_text = " ".join(commit_parts)
+
+        ver_rows = cur.execute(
+            "SELECT command, status, commit_sha, excerpt, actor FROM issue_verifications WHERE issue_number = ? ORDER BY id ASC;",
+            (issue_number,),
+        ).fetchall()
+        ver_parts: list[str] = []
+        for vr in ver_rows:
+            for fld in ("command", "status", "commit_sha", "excerpt", "actor"):
+                if vr[fld]:
+                    ver_parts.append(str(vr[fld]))
+        verifications_text = " ".join(ver_parts)
+
+        rev_rows = cur.execute(
+            "SELECT action, actor, note FROM issue_reviews WHERE issue_number = ? ORDER BY id ASC;",
+            (issue_number,),
+        ).fetchall()
+        rev_parts: list[str] = []
+        for rv in rev_rows:
+            for fld in ("action", "actor", "note"):
+                if rv[fld]:
+                    rev_parts.append(str(rv[fld]))
+        reviews_text = " ".join(rev_parts)
+
+        meta_parts: list[str] = []
+        for fld in ("status", "priority", "issue_type", "assignee", "reporter", "milestone", "remote_provider", "remote_repo", "remote_url"):
+            if issue[fld]:
+                meta_parts.append(str(issue[fld]))
+        if issue["remote_issue_number"] is not None:
+            meta_parts.append(f"#{issue['remote_issue_number']} {issue['remote_issue_number']}")
+        meta_text = " ".join(meta_parts)
+
         number_text = f"#{issue['number']} {issue['number']}"
         cur.execute(
             """
-            INSERT INTO issues_fts (issue_number, number_text, summary, description_text, comments_text, attachments_text)
-            VALUES (?, ?, ?, ?, ?, ?);
+            INSERT INTO issues_fts (
+                issue_number, number_text, summary, description_text, comments_text, attachments_text,
+                checklist_text, labels_text, scopes_text, commits_text, verifications_text, reviews_text, meta_text
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """,
-            (issue_number, number_text, issue["summary"], issue["description_text"], comments_text, attachments_text),
+            (
+                issue_number,
+                number_text,
+                issue["summary"],
+                issue["description_text"],
+                comments_text,
+                attachments_text,
+                checklist_text,
+                labels_text,
+                scopes_text,
+                commits_text,
+                verifications_text,
+                reviews_text,
+                meta_text,
+            ),
         )
 
     def _collect_issue_asset_ids(self, cur: sqlite3.Cursor, issue_number: int) -> set[str]:
@@ -2814,6 +2947,23 @@ class IssueStore:
 
         clean_search = validate_optional_text(search) or ""
         if clean_search:
+            from .search_engine import filter_issue_numbers_by_search_dsl
+
+            dsl_nums = filter_issue_numbers_by_search_dsl(
+                self,
+                clean_search,
+                include_archived=bool(include_archived or archived_only),
+            )
+            if dsl_nums is not None:
+                if not dsl_nums:
+                    where_clauses.append("1 = 0")
+                else:
+                    placeholders = ", ".join("?" for _ in dsl_nums)
+                    where_clauses.append(f"i.number IN ({placeholders})")
+                    params.extend(sorted(dsl_nums))
+                clean_search = ""
+
+        if clean_search:
             sub_clauses: list[str] = []
             fts_q = _build_fts_query(clean_search)
             if fts_q:
@@ -3758,6 +3908,7 @@ class IssueStore:
                             [{"field": "labels", "old": clean_old, "new": clean_new}],
                             created_at=now,
                         )
+                        self._sync_fts(cur, inum)
                 cnt = int(
                     cur.execute(
                         "SELECT COUNT(*) AS cnt FROM issue_labels WHERE label_name = ?;",
@@ -3811,6 +3962,8 @@ class IssueStore:
                         created_at=now,
                     )
                 cur.execute("DELETE FROM labels WHERE name = ?;", (clean_name,))
+                for row in affected:
+                    self._sync_fts(cur, int(row["issue_number"]))
                 self._record_workspace_event(
                     cur,
                     "label_deleted",
@@ -5256,6 +5409,7 @@ class IssueStore:
                 )
                 item_id = int(cur.lastrowid or 0)
                 cur.execute("UPDATE issues SET updated_at = ? WHERE number = ?;", (now, num))
+                self._sync_fts(cur, num)
                 self._log_activity(
                     cur,
                     num,
@@ -5334,6 +5488,7 @@ class IssueStore:
                         [*updates.values(), cid, num],
                     )
                     cur.execute("UPDATE issues SET updated_at = ? WHERE number = ?;", (now, num))
+                    self._sync_fts(cur, num)
                     self._log_activity(
                         cur,
                         num,
@@ -5404,6 +5559,7 @@ class IssueStore:
                     raise NotFoundError(f"Checklist item #{cid} on issue #{num} not found.")
                 cur.execute("DELETE FROM issue_checklists WHERE id = ? AND issue_number = ?;", (cid, num))
                 cur.execute("UPDATE issues SET updated_at = ? WHERE number = ?;", (now, num))
+                self._sync_fts(cur, num)
                 self._log_activity(
                     cur,
                     num,
@@ -5996,6 +6152,7 @@ class IssueStore:
         )
         cid = int(cur.lastrowid or 0)
         cur.execute("UPDATE issues SET updated_at = ? WHERE number = ?;", (now, issue_number))
+        self._sync_fts(cur, issue_number)
         self._log_activity(
             cur,
             issue_number,
@@ -6115,6 +6272,7 @@ class IssueStore:
                 short_val = row["short_sha"]
                 cur.execute("DELETE FROM issue_commits WHERE id = ? AND issue_number = ?;", (cid, num))
                 cur.execute("UPDATE issues SET updated_at = ? WHERE number = ?;", (now, num))
+                self._sync_fts(cur, num)
                 self._log_activity(
                     cur,
                     num,
@@ -7276,6 +7434,7 @@ class IssueStore:
                     "UPDATE issues SET file_scopes_json = ?, updated_at = ? WHERE number = ?;",
                     (json.dumps(updated_scopes), now, num),
                 )
+                self._sync_fts(cur, num)
                 self._log_activity(
                     cur,
                     num,
@@ -7384,6 +7543,7 @@ class IssueStore:
                         changes.append({"field": "status", "old": existing["status"], "new": "in_progress"})
                 set_clause = ", ".join(f"{k} = ?" for k in updates)
                 cur.execute(f"UPDATE issues SET {set_clause} WHERE number = ?;", [*updates.values(), num])
+                self._sync_fts(cur, num)
                 summary_txt = f"Review {new_review_state} by {actor_clean}" + (f": {clean_note}" if clean_note else "")
                 self._log_activity(cur, num, event_map[action], actor_clean, summary_txt, changes, created_at=now)
                 self._record_workspace_event(
@@ -7520,6 +7680,7 @@ class IssueStore:
                 )
                 vid = int(cur.lastrowid or 0)
                 cur.execute("UPDATE issues SET updated_at = ? WHERE number = ?;", (now, num))
+                self._sync_fts(cur, num)
                 self._log_activity(
                     cur,
                     num,
@@ -7778,6 +7939,7 @@ class IssueStore:
                     """,
                     (clean_prov, clean_repo, r_num, clean_url, now, now, num),
                 )
+                self._sync_fts(cur, num)
                 self._log_activity(
                     cur,
                     num,
@@ -7842,3 +8004,108 @@ class IssueStore:
                 params,
             ).fetchall()
             return [self._row_to_issue_summary(cur, r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Workspace-Local Search History (Excluded from JSONL Ledger)
+    # ------------------------------------------------------------------
+    def record_search_history(
+        self,
+        query: str,
+        *,
+        mode: str = "grouped",
+        regex: bool = False,
+        fuzzy: bool = False,
+        result_count: int = 0,
+        actor: str | None = None,
+        max_entries: int = 50,
+    ) -> dict[str, Any] | None:
+        clean_q = (query or "").strip()
+        if not clean_q:
+            return None
+        clean_mode = mode if mode in ("grouped", "hits") else "grouped"
+        actor_clean = _clean_actor(actor)
+        now = utc_now_iso()
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                # Deduplicate identical query+flags so history stays crisp and recent-first
+                cur.execute(
+                    """
+                    DELETE FROM search_history
+                    WHERE query = ? AND mode = ? AND regex = ? AND fuzzy = ?;
+                    """,
+                    (clean_q, clean_mode, 1 if regex else 0, 1 if fuzzy else 0),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO search_history (query, mode, regex, fuzzy, result_count, actor, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        clean_q[:500],
+                        clean_mode,
+                        1 if regex else 0,
+                        1 if fuzzy else 0,
+                        max(0, int(result_count)),
+                        actor_clean,
+                        now,
+                    ),
+                )
+                hid = int(cur.lastrowid or 0)
+                cur.execute(
+                    """
+                    DELETE FROM search_history
+                    WHERE id NOT IN (
+                        SELECT id FROM search_history ORDER BY created_at DESC, id DESC LIMIT ?
+                    );
+                    """,
+                    (max(1, int(max_entries)),),
+                )
+                cur.execute("COMMIT;")
+                return {
+                    "id": hid,
+                    "query": clean_q[:500],
+                    "mode": clean_mode,
+                    "regex": bool(regex),
+                    "fuzzy": bool(fuzzy),
+                    "result_count": max(0, int(result_count)),
+                    "actor": actor_clean,
+                    "created_at": now,
+                }
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+
+    def list_search_history(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        eff_limit = max(1, min(int(limit), 100))
+        with self._lock:
+            cur = self._conn.cursor()
+            rows = cur.execute(
+                "SELECT * FROM search_history ORDER BY created_at DESC, id DESC LIMIT ?;",
+                (eff_limit,),
+            ).fetchall()
+            return [
+                {
+                    "id": int(r["id"]),
+                    "query": str(r["query"]),
+                    "mode": str(r["mode"]),
+                    "regex": bool(r["regex"]),
+                    "fuzzy": bool(r["fuzzy"]),
+                    "result_count": int(r["result_count"]),
+                    "actor": str(r["actor"]),
+                    "created_at": str(r["created_at"]),
+                }
+                for r in rows
+            ]
+
+    def clear_search_history(self) -> dict[str, Any]:
+        with self._lock:
+            cur = self._begin_immediate()
+            try:
+                cnt = int(cur.execute("SELECT COUNT(*) AS cnt FROM search_history;").fetchone()["cnt"])
+                cur.execute("DELETE FROM search_history;")
+                cur.execute("COMMIT;")
+                return {"ok": True, "cleared": cnt}
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise

@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-VERSION: str = "2.0.0"
+VERSION: str = "2.1.0"
 MAX_SQLITE_INT: int = (1 << 63) - 1
 
 VALID_STATUSES: tuple[str, ...] = (
@@ -93,8 +93,59 @@ DEFAULT_ONBOARD_FILES: tuple[str, ...] = (
     "GEMINI.md",
 )
 RESUME_ACTIVE_STATUSES: tuple[str, ...] = ("in_progress", "on_hold", "blocked", "in_review")
-VALID_TUI_VIEWS: tuple[str, ...] = ("resume", "issues", "board", "detail", "comments", "ops")
+VALID_TUI_VIEWS: tuple[str, ...] = ("resume", "issues", "board", "detail", "comments", "ops", "search")
 DEFAULT_TUI_VIEW: str = "resume"
+VALID_SEARCH_MODES: tuple[str, ...] = ("grouped", "hits")
+VALID_SEARCH_ENTITIES: tuple[str, ...] = (
+    "issue",
+    "comment",
+    "checklist",
+    "commit",
+    "verification",
+    "review",
+    "attachment",
+)
+VALID_SEARCH_FIELDS: tuple[str, ...] = (
+    "summary",
+    "description",
+    "comments",
+    "checklist",
+    "labels",
+    "scopes",
+    "commits",
+    "verifications",
+    "reviews",
+    "attachments",
+    "milestone",
+    "assignee",
+    "reporter",
+)
+VALID_SEARCH_SORTS: tuple[str, ...] = (
+    "relevance",
+    "updated_at",
+    "created_at",
+    "priority",
+    "number",
+    "status",
+    "summary",
+    "due_date",
+)
+SEARCH_SORT_ALIASES: dict[str, str] = {
+    "relevance": "relevance",
+    "score": "relevance",
+    "rank": "relevance",
+    "updated": "updated_at",
+    "updated_at": "updated_at",
+    "created": "created_at",
+    "created_at": "created_at",
+    "priority": "priority",
+    "number": "number",
+    "id": "number",
+    "status": "status",
+    "summary": "summary",
+    "due": "due_date",
+    "due_date": "due_date",
+}
 VALID_COMMENT_TAGS: tuple[str, ...] = (
     "decision",
     "caveat",
@@ -806,9 +857,9 @@ FEATURES_CATALOG: list[dict[str, str]] = [
     {
         "slug": "paginated-listing",
         "title": "Paginated Listing, Ready Queue, Kanban Board & Interactive Terminal TUI",
-        "description": "Lists issues in paginated Table, interactive Web Kanban Board, or zero-dependency stdlib curses Terminal TUI (`itrack.py tui` across 6 full-parity views: Resume, Issues, Board, Detail, Comments & Ops with `--snapshot` support), plus Saved Views presets and dependency-aware Ready Queue.",
-        "ui_location": "Issues list table, Saved Views bar, Board tab (nav-board), Stats tab (nav-stats) & Terminal TUI (`itrack.py tui`)",
-        "cli_command": "itrack.py list [--ready] [--parent N] [--page N] [--per-page N] | itrack.py next | itrack.py board [--group-by ...] | itrack.py tui [--view resume|issues|board|detail|comments|ops] [--issue N] [--snapshot] | itrack.py view list|create|edit|run|delete",
+        "description": "Lists issues in paginated Table, interactive Web Kanban Board, or zero-dependency stdlib curses Terminal TUI (`itrack.py tui` across 7 full-parity views: Resume, Issues, Board, Detail, Comments, Ops & Unified Search with `--snapshot` support), plus Saved Views presets and dependency-aware Ready Queue.",
+        "ui_location": "Issues list table, Saved Views bar, Board tab (nav-board), Search tab (nav-search), Stats tab (nav-stats) & Terminal TUI (`itrack.py tui`)",
+        "cli_command": "itrack.py list [--ready] [--parent N] [--page N] [--per-page N] | itrack.py next | itrack.py board [--group-by ...] | itrack.py tui [--view resume|issues|board|detail|comments|ops|search] [--issue N] [--snapshot] | itrack.py view list|create|edit|run|delete",
     },
     {
         "slug": "multi-field-filtering",
@@ -819,10 +870,10 @@ FEATURES_CATALOG: list[dict[str, str]] = [
     },
     {
         "slug": "full-text-search",
-        "title": "Full-Text Search",
-        "description": "Searches across issue number, summary, rich-text description text, image alt text, attachment filenames, and comments while preserving pagination.",
-        "ui_location": "Search bar at top of Issues list & Cmd/Ctrl+K Command Palette",
-        "cli_command": "itrack.py search <QUERY> [--ready] [--page N] [--per-page N]",
+        "title": "Unified Full-Workspace Search (DSL Qualifiers, BM25 Ranking, Regex, Fuzzy, Snippets, Facets & Cross-Entity Hits)",
+        "description": "Searches across issue number, summary, rich-text description text, comments (with tags), checklists, labels, file scopes, linked commits, verifications, reviews, attachments, and singleton repo log using GitHub/Linear-style query DSL (`status:`, `type:`, `priority:`, `label:`, `tag:`, `scope:`, `has:`, `is:`, `in:`, `entity:`, `created:>7d`, `\"phrase\"`, `OR`, `-negation`, `/regex/`), weighted BM25 relevance ranking, matched-field highlighted snippets, grouped & flat cross-entity hits modes, live facet counts, typo-tolerant `--fuzzy` & automatic 'Did you mean?' suggestions, workspace search history, `--compact --max-tokens` agent packing, and `--explain`.",
+        "ui_location": "Dedicated Search tab (nav-search / #/search), live Cmd/Ctrl+K Command Palette, Issues list search bar & TUI Search view (hotkey 7)",
+        "cli_command": "itrack.py search <QUERY> [--mode grouped|hits] [--entity ...] [--in ...] [--regex] [--fuzzy] [--facets] [--compact --max-tokens 1500] [--explain] [--save-view NAME] [--history] [--page N] [--per-page N]",
     },
     {
         "slug": "multi-field-sorting",

@@ -58,6 +58,7 @@ from itrack_core.onboarding import (
     remove_repo_onboarding,
 )
 from itrack_core.remote_sync import get_remote_status, pull_remote_issues, push_remote_issue
+from itrack_core.search_engine import SEARCH_SYNTAX_GUIDE, execute_unified_search
 from itrack_core.similarity import find_similar_issues
 from itrack_core.storage import (
     DEFAULT_REPO_ROOT,
@@ -351,6 +352,82 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             include_closed=include_closed,
             exclude_number=exclude,
         )
+
+    @app.get("/api/search")
+    async def unified_search_endpoint(
+        q: str = Query(""),
+        mode: str = Query("grouped"),
+        entity: list[str] | None = Query(None),
+        in_fields: list[str] | None = Query(None, alias="in"),
+        regex: bool = Query(False),
+        fuzzy: bool = Query(False),
+        facets: bool = Query(True),
+        explain: bool = Query(False),
+        compact: bool = Query(False),
+        max_tokens: int = Query(1500),
+        sort: str | None = Query(None),
+        sort_order: str | None = Query(None),
+        page: int = Query(1),
+        per_page: int = Query(20),
+        include_archived: bool = Query(False),
+        archived_only: bool = Query(False),
+        record_history: bool = Query(True),
+        actor: str | None = Query(None),
+        status: list[str] | None = Query(None),
+        priority: list[str] | None = Query(None),
+        type: list[str] | None = Query(None),
+        label: list[str] | None = Query(None),
+        assignee: str | None = Query(None),
+        reporter: str | None = Query(None),
+        milestone: str | None = Query(None),
+        tag: str | None = Query(None),
+        ready_only: bool = Query(False),
+        parent: str | None = Query(None),
+    ) -> dict[str, Any]:
+        return execute_unified_search(
+            store,
+            q,
+            mode=mode,
+            entities=entity,
+            in_fields=in_fields,
+            regex=regex,
+            fuzzy=fuzzy,
+            facets=facets,
+            explain=explain,
+            compact=compact,
+            max_tokens=max_tokens,
+            sort=sort,
+            sort_order=sort_order,
+            page=page,
+            per_page=per_page,
+            include_archived=include_archived,
+            archived_only=archived_only,
+            record_history=record_history,
+            actor=actor,
+            statuses=status,
+            priorities=priority,
+            issue_types=type,
+            labels=label,
+            assignee=assignee,
+            reporter=reporter,
+            milestone=milestone,
+            tag=tag,
+            ready_only=ready_only,
+            parent_number=parent,
+        )
+
+    @app.get("/api/search/history")
+    async def list_search_history_endpoint(limit: int = Query(20)) -> dict[str, Any]:
+        items = store.list_search_history(limit=limit)
+        return {"ok": True, "total": len(items), "items": items}
+
+    @app.delete("/api/search/history")
+    async def clear_search_history_endpoint() -> dict[str, Any]:
+        return store.clear_search_history()
+
+    @app.get("/api/search/help")
+    async def search_help_endpoint() -> dict[str, Any]:
+        return {"ok": True, **SEARCH_SYNTAX_GUIDE}
 
     @app.post("/api/issues", status_code=201)
     async def create_issue_endpoint(request: Request) -> dict[str, Any]:
