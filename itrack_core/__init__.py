@@ -112,7 +112,7 @@ from itrack_core.ledger import (
     sync_ledger,
 )
 from itrack_core.maintenance import inspect_gc_report, run_workspace_doctor, run_workspace_gc
-from itrack_core.mcp_server import MCP_TOOLS_CATALOG, get_mcp_tools_manifest, run_mcp_stdio_server
+from itrack_core.mcp_server import MCP_TOOLS_CATALOG, build_mcp_client_configs, get_mcp_tools_manifest, run_mcp_stdio_server
 from itrack_core.onboarding import (
     ONBOARD_BEGIN_MARKER,
     ONBOARD_END_MARKER,
@@ -292,6 +292,7 @@ __all__ = [
     "generate_changelog",
     "get_git_hook_status",
     "get_ledger_status",
+    "build_mcp_client_configs",
     "get_mcp_tools_manifest",
     "get_merge_driver_status",
     "get_remote_status",

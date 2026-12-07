@@ -581,3 +581,107 @@ class TestV220Feature8LocalHooksAndSelfLearnParity:
 
         mcp_names = {t["name"] for t in get_mcp_tools_manifest()["tools"]}
         assert {"itrack_inbox", "itrack_secrets_scan", "itrack_backups", "itrack_hooks"}.issubset(mcp_names)
+
+
+class TestCrossVendorAgentErgonomicsV230:
+    """v2.3.0 (#38): Truncation-proof --self-learn (--compact/--full), Cursor .mdc onboarding & mcp --config."""
+
+    def test_self_learn_sizes_modes_validation_and_no_subcommand_flag_collision(
+        self, cli_runner: CLIRunner, store: IssueStore
+    ) -> None:
+        default_prompt = render_self_learn_prompt()
+        compact_prompt = render_self_learn_prompt(compact=True)
+        full_prompt = render_self_learn_prompt(full=True)
+
+        # Truncation-safe budgets for cross-vendor agent shells (Claude Code, Codex, Copilot, Cursor, Gemini)
+        assert len(default_prompt) < 25_000, f"Default --self-learn too large ({len(default_prompt)} chars)"
+        assert len(compact_prompt) < 7_000, f"Compact --self-learn too large ({len(compact_prompt)} chars)"
+        assert len(full_prompt) > len(default_prompt) + 20_000
+
+        # Compact retains critical top banner & core workflow rules
+        assert "CRITICAL — DO NOT MODIFY iTrack SOURCE CODE AT ALL" in compact_prompt
+        assert "TRIAGE FIRST & WAIT FOR USER GO-AHEAD" in compact_prompt
+        assert "Preserve User-Supplied Prompt Attachments" in compact_prompt
+
+        # CLI --self-learn --compact / --full (text + JSON)
+        rc_c = cli_runner.run("--self-learn", "--compact")
+        assert rc_c.returncode == 0
+        assert rc_c.stdout == compact_prompt
+
+        rc_cj = cli_runner.run("--self-learn", "--compact", "--json")
+        assert rc_cj.returncode == 0
+        cj = rc_cj.json()
+        assert cj["mode"] == "compact"
+        assert cj["prompt"] == compact_prompt
+
+        rc_fj = cli_runner.run("--self-learn", "--full", "--json")
+        assert rc_fj.returncode == 0
+        fj = rc_fj.json()
+        assert fj["mode"] == "full"
+        assert fj["prompt"] == full_prompt
+
+        # Invalid combinations exit 1 cleanly
+        assert cli_runner.run("--compact", "--json").returncode == 1
+        assert cli_runner.run("--full", "--json").returncode == 1
+        assert cli_runner.run("--self-learn", "--compact", "--full", "--json").returncode == 1
+
+        # Subcommands with their own --compact flag must NOT collide with top-level --compact
+        created = store.create_issue("Compact collision check", "Verify context and search compact work", actor="tester")
+        ctx_res = cli_runner.run("context", str(created["number"]), "--compact", "--json")
+        assert ctx_res.returncode == 0
+        assert ctx_res.json()["compact"] is True
+
+        srch_res = cli_runner.run("search", "collision", "--compact", "--json")
+        assert srch_res.returncode == 0
+        assert "compact_text" in srch_res.json()
+
+    def test_mcp_config_cli_and_rest_api(self, cli_runner: CLIRunner, api_client: TestClient) -> None:
+        # CLI human + JSON
+        human = cli_runner.run("mcp", "--config")
+        assert human.returncode == 0
+        assert ".mcp.json" in human.stdout
+        assert ".vscode/mcp.json" in human.stdout
+        assert "claude mcp add itrack" in human.stdout
+        assert "codex mcp add itrack" in human.stdout
+
+        js = cli_runner.run("mcp", "--config", "--script-path", "tools/itrack/itrack.py", "--json")
+        assert js.returncode == 0
+        data = js.json()
+        assert data["ok"] is True
+        assert data["script_path"] == "tools/itrack/itrack.py"
+        assert data["mcp_json"]["mcpServers"]["itrack"]["args"] == ["tools/itrack/itrack.py", "mcp"]
+        assert data["vscode_mcp_json"]["servers"]["itrack"]["type"] == "stdio"
+        assert "tools/itrack/itrack.py" in data["claude_cli_command"]
+        assert "tools/itrack/itrack.py" in data["codex_cli_command"]
+
+        # Cannot combine --manifest and --config
+        bad = cli_runner.run("mcp", "--manifest", "--config", "--json")
+        assert bad.returncode == 1
+
+        # REST GET /api/mcp/config
+        resp = api_client.get("/api/mcp/config?script_path=custom/itrack.py")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["ok"] is True
+        assert body["mcp_json"]["mcpServers"]["itrack"]["args"] == ["custom/itrack.py", "mcp"]
+
+    def test_cursor_mdc_default_onboarding_frontmatter(self, tmp_path: Path) -> None:
+        from itrack_core.onboarding import install_repo_onboarding, remove_repo_onboarding
+
+        repo = tmp_path / "cursor_host"
+        repo.mkdir()
+        res = install_repo_onboarding(repo_path=repo, data_dir=repo / "itrack-issues")
+        assert res["installed"] is True
+        mdc = repo / ".cursor" / "rules" / "itrack.mdc"
+        assert mdc.is_file()
+        txt = mdc.read_text(encoding="utf-8")
+        assert txt.startswith("---\n")
+        assert "alwaysApply: true" in txt
+        assert "--self-learn --compact" in txt
+
+        # Removing onboarding keeps the Cursor YAML frontmatter clean
+        rem = remove_repo_onboarding(repo_path=repo, data_dir=repo / "itrack-issues")
+        assert rem["installed"] is False
+        after = mdc.read_text(encoding="utf-8")
+        assert "alwaysApply: true" in after
+        assert "BEGIN ITRACK CONTINUATION INSTRUCTIONS" not in after

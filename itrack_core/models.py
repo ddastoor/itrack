@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-VERSION: str = "2.2.2"
+VERSION: str = "2.3.0"
 MAX_SQLITE_INT: int = (1 << 63) - 1
 
 VALID_STATUSES: tuple[str, ...] = (
@@ -91,6 +91,7 @@ DEFAULT_ONBOARD_FILES: tuple[str, ...] = (
     "CLAUDE.md",
     ".github/copilot-instructions.md",
     "GEMINI.md",
+    ".cursor/rules/itrack.mdc",
 )
 RESUME_ACTIVE_STATUSES: tuple[str, ...] = ("in_progress", "on_hold", "blocked", "in_review")
 VALID_TUI_VIEWS: tuple[str, ...] = ("resume", "issues", "board", "detail", "comments", "ops", "search", "inbox")

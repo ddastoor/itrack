@@ -47,7 +47,7 @@ from itrack_core.ledger import (
     sync_ledger,
 )
 from itrack_core.maintenance import inspect_gc_report, run_workspace_doctor, run_workspace_gc
-from itrack_core.mcp_server import get_mcp_tools_manifest
+from itrack_core.mcp_server import build_mcp_client_configs, get_mcp_tools_manifest
 from itrack_core.models import (
     DEFAULT_TUI_VIEW,
     FEATURES_CATALOG,
@@ -1483,6 +1483,10 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
     @app.get("/api/mcp/tools")
     async def mcp_tools_endpoint() -> dict[str, Any]:
         return get_mcp_tools_manifest()
+
+    @app.get("/api/mcp/config")
+    async def mcp_config_endpoint(script_path: str = Query("itrack/itrack.py")) -> dict[str, Any]:
+        return build_mcp_client_configs(script_path)
 
     @app.get("/api/tui/snapshot")
     async def tui_snapshot_endpoint(

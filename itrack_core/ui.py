@@ -1961,7 +1961,14 @@ _SPA_HTML = r"""<!DOCTYPE html>
         </section>
         <div data-testid="features-list"></div>
         <section data-testid="features-mcp-panel" style="margin-top:16px; border-top:1px solid var(--border); padding-top:12px;">
-          <h3 style="margin:0 0 8px;">Built-in MCP Server Tools (<code class="mono">itrack.py mcp</code>)</h3>
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+            <h3 style="margin:0;">Built-in MCP Server Tools (<code class="mono">itrack.py mcp</code>)</h3>
+            <button type="button" class="btn btn-sm" data-testid="btn-copy-mcp-config">Copy .mcp.json</button>
+          </div>
+          <div style="font-size:12px; color:var(--muted); margin-bottom:6px;">
+            Drop-in MCP client config (<code class="mono">itrack.py mcp --config</code>) for Claude Code, Cursor, Codex &amp; VS Code Copilot:
+          </div>
+          <pre class="onboard-snippet" data-testid="mcp-config-snippet" style="max-height:150px; overflow:auto; font-size:11px; margin-bottom:10px;"></pre>
           <div data-testid="mcp-tools-list"></div>
         </section>
       </div>
@@ -6358,12 +6365,17 @@ _SPA_HTML = r"""<!DOCTYPE html>
 
   async function loadFeaturesView() {
     try {
-      const [data, health, mcpData, onboardData] = await Promise.all([
+      const [data, health, mcpData, onboardData, mcpCfg] = await Promise.all([
         apiFetch("/api/features"),
         apiFetch("/api/health").catch(() => null),
         apiFetch("/api/mcp/tools").catch(() => null),
         apiFetch("/api/onboard/status").catch(() => null),
+        apiFetch("/api/mcp/config").catch(() => null),
       ]);
+      const mcpCfgPre = byTestId("mcp-config-snippet");
+      if (mcpCfgPre && mcpCfg && mcpCfg.mcp_json_text) {
+        mcpCfgPre.textContent = mcpCfg.mcp_json_text;
+      }
       renderOnboardPanel(onboardData);
       loadTuiSnapshotPreview();
       const wsInfo = byTestId("features-workspace-info");
@@ -6905,6 +6917,10 @@ _SPA_HTML = r"""<!DOCTYPE html>
     byTestId("btn-onboard-copy").addEventListener("click", () => {
       const txt = byTestId("onboard-snippet-preview")?.textContent || "";
       copyCommentUidToClipboard(txt, byTestId("btn-onboard-copy"));
+    });
+    byTestId("btn-copy-mcp-config").addEventListener("click", () => {
+      const txt = byTestId("mcp-config-snippet")?.textContent || "";
+      copyCommentUidToClipboard(txt, byTestId("btn-copy-mcp-config"));
     });
 
     // Per-issue comment pagination controls

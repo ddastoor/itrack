@@ -795,6 +795,41 @@ def get_mcp_tools_manifest() -> dict[str, Any]:
     }
 
 
+def build_mcp_client_configs(itrack_rel_path: str = "itrack/itrack.py") -> dict[str, Any]:
+    """Return ready-to-drop MCP client config snippets for Claude Code, Codex, Cursor & VS Code Copilot."""
+    script_ref = (itrack_rel_path or "itrack/itrack.py").strip() or "itrack/itrack.py"
+    mcp_json = {
+        "mcpServers": {
+            "itrack": {
+                "command": "python3",
+                "args": [script_ref, "mcp"],
+            }
+        }
+    }
+    vscode_mcp_json = {
+        "servers": {
+            "itrack": {
+                "type": "stdio",
+                "command": "python3",
+                "args": [script_ref, "mcp"],
+            }
+        }
+    }
+    return {
+        "ok": True,
+        "version": VERSION,
+        "protocol_version": MCP_PROTOCOL_VERSION,
+        "script_path": script_ref,
+        "itrack_rel_path": script_ref,
+        "mcp_json": mcp_json,
+        "mcp_json_text": json.dumps(mcp_json, indent=2),
+        "vscode_mcp_json": vscode_mcp_json,
+        "vscode_mcp_json_text": json.dumps(vscode_mcp_json, indent=2),
+        "claude_cli_command": f"claude mcp add itrack -- python3 {script_ref} mcp",
+        "codex_cli_command": f"codex mcp add itrack -- python3 {script_ref} mcp",
+    }
+
+
 def _dispatch_tool(store: IssueStore, name: str, args: dict[str, Any]) -> Any:
     if name == "itrack_list_issues":
         return store.list_issues(

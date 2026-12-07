@@ -152,11 +152,14 @@ class TestV220HardeningAndPolishWebUIE2E:
         expect(page.get_by_test_id("ops-hooks-count")).to_have_text("1")
         expect(page.get_by_test_id("ops-hooks-list")).to_contain_text("ui-test-hook")
 
-        # 6. Features Modal TUI Preview supports 8th view 'inbox'
+        # 6. Features Modal TUI Preview supports 8th view 'inbox' AND shows copyable .mcp.json config snippet (v2.3.0)
         page.get_by_test_id("nav-features").click()
         expect(page.get_by_test_id("features-tui-panel")).to_be_visible()
         page.get_by_test_id("tui-preview-view-select").select_option("inbox")
         expect(page.get_by_test_id("tui-snapshot-preview")).to_contain_text("Needs My Attention Inbox")
+        expect(page.get_by_test_id("mcp-config-snippet")).to_be_visible()
+        expect(page.get_by_test_id("mcp-config-snippet")).to_contain_text('"mcpServers"')
+        expect(page.get_by_test_id("btn-copy-mcp-config")).to_be_visible()
 
         # Note: intentional 409 Conflict responses from fetch() log as console errors in Chromium only if unhandled;
         # filter out expected 409 network console messages while ensuring zero JS/page errors!

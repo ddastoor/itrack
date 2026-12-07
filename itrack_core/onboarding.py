@@ -144,7 +144,7 @@ def render_continuation_instructions(
         f"This repository already has **iTrack** checked in at `{script_ref}` with its checked-in issue database and assets in `{data_ref}/`. You are in **Continuation Mode** (do **NOT** re-download iTrack from `ddastoor/itrack`, and **NEVER** modify, edit, or patch any file inside `{itrack_dir_ref if itrack_dir_ref not in ('', '.') else 'itrack'}/` — **even if you encounter a bug or missing feature in iTrack itself**; ONLY use iTrack via CLI/MCP and report any iTrack issue to the user).",
         "",
         "### Mandatory First Steps in Every New Session or Fresh Machine",
-        f"1. **Self-learn from zero arguments first:** Run `python3 {script_ref}` with **no arguments**, then follow the discovery ladder (`python3 {script_ref} --help` -> `python3 {script_ref} --self-learn`) before operating iTrack.",
+        f"1. **Self-learn from zero arguments first:** Run `python3 {script_ref}` with **no arguments**, then follow the discovery ladder (`python3 {script_ref} --help` -> `python3 {script_ref} --self-learn`, or `python3 {script_ref} --self-learn --compact` for a fast ~5 KB core contract on truncated/constrained shells; `--self-learn --full` for exhaustive docs) before operating iTrack.",
         f"2. **Scan for active work & `{SYNC_POINT_MARKER}` resume instructions:** Right after self-learning, run `python3 {script_ref} resume --json` to inspect all active/interrupted issues and their latest `{SYNC_POINT_MARKER}` resume comments, present a concise briefing (`#N`, `Status`, `C-<ID>`, timestamp, Git SHA, next step), and confirm with the user before resuming implementation (unless they already asked you to resume).",
         "3. **Track ALL work exclusively in iTrack, preserve user prompt attachments & wait for go-ahead:** Triage new/updated requests into iTrack first — whenever the user includes attachments (screenshots, mockups, logs, specs, or files) with a change request or follow-up prompt, attach/embed them onto the new or matching existing issue (`--attach` / `--image` / `attachment add`) for 100% traceability — report added/updated `#N` issues on screen (always including `Status` and second-precision timestamps), and PAUSE for explicit user go-ahead before coding (even when a prompt uses imperative phrasing like 'build out X' or 'implement Y').",
         f"4. **Keep iTrack checked into Git on every change:** Both {checked_in_paths} (`itrack.db`, `.itrack-marker.json`, `assets/`) are versioned parts of this repository. Whenever issues, comments, checklists, attachments, or statuses are added, updated, or deleted, stage and commit the updated `{data_ref}/` files (ephemeral `server.*` & SQLite `-wal`/`-shm` files remain ignored via `{data_ref}/.gitignore`).",
@@ -266,7 +266,15 @@ def install_repo_onboarding(
                 new_text = existing + sep + block
                 action = "appended"
         else:
-            heading = f"# {fp.name} — Repository Agent Instructions\n\n"
+            if fp.suffix.lower() == ".mdc":
+                heading = (
+                    "---\n"
+                    "description: iTrack issue tracker Continuation Mode rules (always active)\n"
+                    "alwaysApply: true\n"
+                    "---\n\n"
+                )
+            else:
+                heading = f"# {fp.name} — Repository Agent Instructions\n\n"
             new_text = heading + block
             action = "created"
 

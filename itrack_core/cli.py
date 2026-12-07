@@ -58,7 +58,11 @@ from itrack_core.ledger import (
     sync_ledger,
 )
 from itrack_core.maintenance import run_workspace_doctor, run_workspace_gc
-from itrack_core.mcp_server import get_mcp_tools_manifest, run_mcp_stdio_server
+from itrack_core.mcp_server import (
+    build_mcp_client_configs,
+    get_mcp_tools_manifest,
+    run_mcp_stdio_server,
+)
 from itrack_core.models import (
     ConflictError,
     DEFAULT_BACKUP_KEEP,
@@ -485,6 +489,18 @@ def build_parser() -> _ITrackArgumentParser:
     parser.add_argument("-V", "--version", action="store_true", help="Show version and exit.")
     parser.add_argument("--options", action="store_true", help="Show exhaustive human CLI options manual and exit.")
     parser.add_argument("--self-learn", action="store_true", help="Show AI agent self-learning training prompt and exit.")
+    parser.add_argument(
+        "--compact",
+        dest="self_learn_compact",
+        action="store_true",
+        help="With --self-learn: emit ultra-dense ~5 KB core operating contract for tight-stdout agent shells.",
+    )
+    parser.add_argument(
+        "--full",
+        dest="self_learn_full",
+        action="store_true",
+        help="With --self-learn: append the exhaustive --options CLI manual to the agent prompt.",
+    )
     parser.add_argument(
         "--init",
         action="store_true",
@@ -1316,8 +1332,22 @@ def build_parser() -> _ITrackArgumentParser:
     p_events.add_argument("--timeout", type=float, default=None, help="Optional follow duration timeout in seconds.")
     p_events.set_defaults(_handler="events")
 
-    p_mcp = subparsers.add_parser("mcp", parents=[global_parent], help="Start zero-dependency stdio JSON-RPC 2.0 MCP server (or inspect --manifest).")
+    p_mcp = subparsers.add_parser(
+        "mcp",
+        parents=[global_parent],
+        help="Start zero-dependency stdio JSON-RPC 2.0 MCP server (or inspect --manifest / emit --config).",
+    )
     p_mcp.add_argument("--manifest", action="store_true", help="Print MCP tool manifest and exit.")
+    p_mcp.add_argument(
+        "--config",
+        action="store_true",
+        help="Emit ready-to-drop .mcp.json, .vscode/mcp.json, Claude Code, and Codex CLI MCP client configs and exit.",
+    )
+    p_mcp.add_argument(
+        "--script-path",
+        default="itrack/itrack.py",
+        help="Relative or absolute path to itrack.py used inside generated --config snippets (default: itrack/itrack.py).",
+    )
     p_mcp.set_defaults(_handler="mcp")
 
     p_tui = subparsers.add_parser(
@@ -2404,11 +2434,17 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
         wants_json_hint = bool(getattr(args, "json_output", False))
         has_options = bool(getattr(args, "options", False))
         has_self_learn = bool(getattr(args, "self_learn", False))
+        has_sl_compact = bool(getattr(args, "self_learn_compact", False))
+        has_sl_full = bool(getattr(args, "self_learn_full", False))
         has_init = bool(getattr(args, "init", False))
         has_version = bool(getattr(args, "version", False))
         has_top_help = bool(getattr(args, "top_help", False))
         has_command = getattr(args, "command", None) is not None
 
+        if (has_sl_compact or has_sl_full) and not has_self_learn:
+            raise ValidationError("Top-level --compact and --full are only valid with --self-learn.")
+        if has_sl_compact and has_sl_full:
+            raise ValidationError("Cannot combine --compact and --full with --self-learn.")
         if has_options and has_self_learn:
             raise ValidationError("Cannot combine --options and --self-learn.")
         if (has_options or has_self_learn) and has_command:
@@ -2447,9 +2483,9 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
 
         if getattr(args, "self_learn", False):
             if json_mode:
-                _print_json(build_self_learn_payload())
+                _print_json(build_self_learn_payload(compact=has_sl_compact, full=has_sl_full))
             else:
-                sys.stdout.write(render_self_learn_prompt())
+                sys.stdout.write(render_self_learn_prompt(compact=has_sl_compact, full=has_sl_full))
             return 0
 
         if getattr(args, "top_help", False):
@@ -2646,7 +2682,26 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 _print_server_result_human(res, "restart")
             return 0
 
-        if handler == "mcp" and args.manifest:
+        if handler == "mcp" and (args.manifest or args.config):
+            if args.manifest and args.config:
+                raise ValidationError("Cannot combine --manifest and --config on `mcp`.")
+            if args.config:
+                cfg = build_mcp_client_configs(str(getattr(args, "script_path", "itrack/itrack.py") or "itrack/itrack.py"))
+                if json_mode:
+                    _print_json(cfg)
+                else:
+                    sys.stdout.write(
+                        f"iTrack MCP Client Configs (script={cfg['script_path']}):\n\n"
+                        f"1) .mcp.json (Claude Code / Cursor / generic MCP clients):\n"
+                        f"{cfg['mcp_json_text']}\n\n"
+                        f"2) .vscode/mcp.json (VS Code / GitHub Copilot):\n"
+                        f"{cfg['vscode_mcp_json_text']}\n\n"
+                        f"3) Claude Code CLI:\n"
+                        f"   {cfg['claude_cli_command']}\n\n"
+                        f"4) OpenAI Codex CLI:\n"
+                        f"   {cfg['codex_cli_command']}\n"
+                    )
+                return 0
             manifest = get_mcp_tools_manifest()
             if json_mode:
                 _print_json(manifest)
