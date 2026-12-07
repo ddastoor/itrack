@@ -100,11 +100,13 @@ def test_v160_lightbox_resume_view_and_onboard_panel_e2e(
         "href", "https://gitlab.example.com/acme/app/-/commit/" + "d" * 40
     )
 
-    # 5. Verify Two-Mode Repo Onboarding panel inside Features / Help modal (#12)
+    # 5. Verify Two-Mode Repo Onboarding panel inside Features / Help modal (#12 & #18)
     page.get_by_test_id("nav-features").click()
     expect(page.get_by_test_id("features-view")).to_be_visible()
     expect(page.get_by_test_id("features-onboard-panel")).to_be_visible()
     expect(page.get_by_test_id("onboard-mode-badge")).to_contain_text("Mode:")
+    for fname in ("AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md", "GEMINI.md"):
+        expect(page.get_by_test_id("onboard-status-summary")).to_contain_text(fname)
     expect(page.get_by_test_id("onboard-snippet-preview")).to_contain_text("BEGIN ITRACK CONTINUATION INSTRUCTIONS")
     page.get_by_test_id("btn-close-features").click()
 

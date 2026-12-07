@@ -954,7 +954,7 @@ def build_parser() -> _ITrackArgumentParser:
     p_onboard = subparsers.add_parser(
         "onboard",
         parents=[global_parent],
-        help="Inspect or install non-destructive Continuation Mode instructions (AGENTS.md, CLAUDE.md) in a host repository.",
+        help="Inspect or install non-destructive Continuation Mode instructions (AGENTS.md, CLAUDE.md, .github/copilot-instructions.md, GEMINI.md) in a host repository.",
     )
     onboard_sub = p_onboard.add_subparsers(dest="onboard_action", metavar="<status|install|remove>")
     for act in ("status", "install", "remove"):
@@ -964,7 +964,7 @@ def build_parser() -> _ITrackArgumentParser:
             help=f"{act.title()} host-repository Continuation Mode onboarding instructions.",
         )
         p_ob_act.add_argument("--repo", default=None, help="Target host repository directory (default: current directory).")
-        p_ob_act.add_argument("--files", default=None, help="Comma-separated repo-relative instruction files (default: AGENTS.md,CLAUDE.md).")
+        p_ob_act.add_argument("--files", default=None, help="Comma-separated repo-relative instruction files (default: AGENTS.md,CLAUDE.md,.github/copilot-instructions.md,GEMINI.md).")
         if act == "install":
             p_ob_act.add_argument("--force", action="store_true", help="Allow installing even inside the upstream iTrack source repository.")
         p_ob_act.set_defaults(_handler=f"onboard_{act}")

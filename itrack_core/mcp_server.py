@@ -390,7 +390,7 @@ MCP_TOOLS_CATALOG: list[dict[str, Any]] = [
     },
     {
         "name": "itrack_onboard_status",
-        "description": "Inspect Bootstrap vs. Continuation Mode readiness and checked-in host-repo instruction files (AGENTS.md, CLAUDE.md).",
+        "description": "Inspect Bootstrap vs. Continuation Mode readiness and checked-in host-repo instruction files (AGENTS.md, CLAUDE.md, .github/copilot-instructions.md, GEMINI.md).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -401,7 +401,7 @@ MCP_TOOLS_CATALOG: list[dict[str, Any]] = [
     },
     {
         "name": "itrack_onboard_install",
-        "description": "Install or refresh the non-destructive fenced Continuation Mode instructions in host-repo instruction files (AGENTS.md, CLAUDE.md).",
+        "description": "Install or refresh the non-destructive fenced Continuation Mode instructions in host-repo instruction files (AGENTS.md, CLAUDE.md, .github/copilot-instructions.md, GEMINI.md).",
         "inputSchema": {
             "type": "object",
             "properties": {

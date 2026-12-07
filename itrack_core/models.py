@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-VERSION: str = "1.7.0"
+VERSION: str = "1.7.1"
 MAX_SQLITE_INT: int = (1 << 63) - 1
 
 VALID_STATUSES: tuple[str, ...] = (
@@ -84,7 +84,12 @@ VALID_COMMIT_LINK_KINDS: tuple[str, ...] = ("refs", "fixes", "closes")
 VALID_RELEASE_STATUSES: tuple[str, ...] = ("local_only", "pushed", "tagged", "released")
 VALID_DISPLAY_MODES: tuple[str, ...] = ("auto", "cli", "markdown", "ide")
 DEFAULT_DISPLAY_MODE: str = "auto"
-DEFAULT_ONBOARD_FILES: tuple[str, ...] = ("AGENTS.md", "CLAUDE.md")
+DEFAULT_ONBOARD_FILES: tuple[str, ...] = (
+    "AGENTS.md",
+    "CLAUDE.md",
+    ".github/copilot-instructions.md",
+    "GEMINI.md",
+)
 RESUME_ACTIVE_STATUSES: tuple[str, ...] = ("in_progress", "on_hold", "blocked", "in_review")
 VALID_EVENT_TYPES: tuple[str, ...] = (
     "issue_created",
@@ -643,7 +648,7 @@ FEATURES_CATALOG: list[dict[str, str]] = [
         "title": "CLI Self-Discovery Ladder (--options, --self-learn & Two-Mode Repo Onboarding)",
         "description": "Guides humans and AI agents from zero-argument invocation through --help to the exhaustive --options manual, --self-learn training prompt, and Bootstrap/Continuation Mode repo onboarding (`onboard status|install|remove`).",
         "ui_location": "Top bar -> Features / Help button (features-view & Two-Mode Repo Onboarding panel)",
-        "cli_command": "itrack.py | itrack.py --help | itrack.py --options [--json] | itrack.py --self-learn [--json] | itrack.py onboard status|install|remove [--repo <PATH>] [--files AGENTS.md,CLAUDE.md]",
+        "cli_command": "itrack.py | itrack.py --help | itrack.py --options [--json] | itrack.py --self-learn [--json] | itrack.py onboard status|install|remove [--repo <PATH>] [--files AGENTS.md,CLAUDE.md,.github/copilot-instructions.md,GEMINI.md]",
     },
     {
         "slug": "workspace-init-provenance",

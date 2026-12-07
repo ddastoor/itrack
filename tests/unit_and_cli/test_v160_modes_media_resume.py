@@ -168,29 +168,38 @@ class TestTwoModeBootstrapAndContinuation:
         assert st0_json["mode"] == "bootstrap_in_progress"
         assert st0_json["installed"] is False
 
-        # Install into default AGENTS.md + CLAUDE.md
+        # Install into default AGENTS.md, CLAUDE.md, .github/copilot-instructions.md & GEMINI.md
         inst = _run_cli(host_repo, "onboard", "install", "--repo", str(host_repo), "--json")
         assert inst.returncode == 0
         inst_json = inst.json()
         assert inst_json["mode"] == "continuation"
         assert inst_json["installed"] is True
         assert inst_json["all_up_to_date"] is True
+        assert [f["file"] for f in inst_json["files"]] == [
+            "AGENTS.md",
+            "CLAUDE.md",
+            ".github/copilot-instructions.md",
+            "GEMINI.md",
+        ]
 
         agents_txt = (host_repo / "AGENTS.md").read_text(encoding="utf-8")
         claude_txt = (host_repo / "CLAUDE.md").read_text(encoding="utf-8")
+        copilot_txt = (host_repo / ".github" / "copilot-instructions.md").read_text(encoding="utf-8")
+        gemini_txt = (host_repo / "GEMINI.md").read_text(encoding="utf-8")
         assert "# Existing Team Rules" in agents_txt
         assert "Always run pytest." in agents_txt
-        assert ONBOARD_BEGIN_MARKER in agents_txt and ONBOARD_END_MARKER in agents_txt
-        assert "python3 itrack/itrack.py" in agents_txt
-        assert "resume --json" in agents_txt
-        assert ONBOARD_BEGIN_MARKER in claude_txt and ONBOARD_END_MARKER in claude_txt
+        for content in (agents_txt, claude_txt, copilot_txt, gemini_txt):
+            assert ONBOARD_BEGIN_MARKER in content and ONBOARD_END_MARKER in content
+            assert "python3 itrack/itrack.py" in content
+            assert "resume --json" in content
 
-        # Re-running install is strictly idempotent
+        # Re-running install is strictly idempotent across all 4 default files
         inst2 = _run_cli(host_repo, "onboard", "install", "--repo", str(host_repo), "--json")
         assert inst2.returncode == 0
+        assert len(inst2.json()["actions"]) == 4
         assert all(a["action"] == "unchanged" for a in inst2.json()["actions"])
 
-        # Remove cleanly strips ONLY the fenced block and keeps user content intact
+        # Remove cleanly strips ONLY the fenced block across all 4 files and keeps user content intact
         rem = _run_cli(host_repo, "onboard", "remove", "--repo", str(host_repo), "--json")
         assert rem.returncode == 0
         assert rem.json()["installed"] is False
@@ -198,6 +207,8 @@ class TestTwoModeBootstrapAndContinuation:
         assert "# Existing Team Rules" in agents_after
         assert "Always run pytest." in agents_after
         assert ONBOARD_BEGIN_MARKER not in agents_after
+        assert ONBOARD_BEGIN_MARKER not in (host_repo / ".github" / "copilot-instructions.md").read_text(encoding="utf-8")
+        assert ONBOARD_BEGIN_MARKER not in (host_repo / "GEMINI.md").read_text(encoding="utf-8")
 
         # Source repo guard refuses clobbering ddastoor/itrack without --force
         with pytest.raises(ConflictError) as src_exc:

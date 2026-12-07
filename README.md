@@ -15,7 +15,7 @@ When a user tells an AI agent in a brand-new project:
 
 The agent executes **Bootstrap Mode** once:
 
-1. **Download and unpack the latest release bundle (`itrack-v1.7.0.zip`) into `./itrack/` at the host project root:**
+1. **Download and unpack the latest release bundle (`itrack-v1.7.1.zip`) into `./itrack/` at the host project root:**
    ```bash
    gh release download --repo ddastoor/itrack --pattern 'itrack-v*.zip' --dir .
    unzip -o itrack-v*.zip
@@ -44,15 +44,15 @@ The agent executes **Bootstrap Mode** once:
    ```
    This creates `./itrack-issues/` with `.itrack-marker.json`, `itrack.db`, `assets/`, and a Git-safe `itrack-issues/.gitignore` that ignores **only** ephemeral server/WAL sidecar files (`server.pid`, `server.json`, `server.log`, `server.lock`, `itrack.db-wal`, `itrack.db-shm`, `itrack.db-journal`) while keeping `itrack.db`, `.itrack-marker.json`, and `assets/` cleanly tracked in Git.
 
-4. **Install Continuation Mode instructions in the host repository (`AGENTS.md` & `CLAUDE.md`):**
+4. **Install Continuation Mode instructions in the host repository (`AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, and `GEMINI.md`):**
    ```bash
    python3 itrack/itrack.py onboard install --json
    ```
-   This non-destructively adds a fenced Continuation Mode block (`<!-- BEGIN ITRACK CONTINUATION INSTRUCTIONS --> ... <!-- END ITRACK CONTINUATION INSTRUCTIONS -->`) into `AGENTS.md` and `CLAUDE.md` (configurable via `--files`).
+   This non-destructively adds a fenced Continuation Mode block (`<!-- BEGIN ITRACK CONTINUATION INSTRUCTIONS --> ... <!-- END ITRACK CONTINUATION INSTRUCTIONS -->`) into `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, and `GEMINI.md` by default (covering Antigravity, Claude Code, Codex, OpenCode, Windsurf, GitHub Copilot, and Gemini CLI — configurable via `--files`).
 
 5. **Check the ENTIRE dropped-in iTrack system into the host project's Git repository:**
    ```bash
-   git add itrack/ itrack-issues/ AGENTS.md CLAUDE.md
+   git add itrack/ itrack-issues/ AGENTS.md CLAUDE.md .github/copilot-instructions.md GEMINI.md
    git commit -m "Bootstrap iTrack issue tracker and Continuation Mode instructions"
    ```
    Once dropped in, `itrack/` (`itrack.py`, `itrack-server.py`, `itrack_core-*.egg`, `itrack-requirements.txt`, `INSTALLATION-INSTRUCTIONS.md`) and `itrack-issues/` become a versioned part of the host project. **Do NOT add `itrack/` or `itrack-issues/` to the host repo's `.gitignore`** (only `.venv-itrack/` if you create a local venv for the Web UI).
@@ -61,7 +61,7 @@ The agent executes **Bootstrap Mode** once:
 
 ### Mode 2 — Continuation Mode (Every New Agent, New Session, or New Machine)
 
-Whenever any new agent opens the host repository later — on a fresh session or a completely different machine — the checked-in `AGENTS.md` / `CLAUDE.md` instructions immediately tell it:
+Whenever any new agent opens the host repository later — on a fresh session or a completely different machine — the checked-in `AGENTS.md` / `CLAUDE.md` / `.github/copilot-instructions.md` / `GEMINI.md` instructions immediately tell it:
 
 1. **iTrack is already here:** `./itrack/itrack.py` and `./itrack-issues/` are already checked into the repo. Do **not** re-download iTrack and **never** modify any file inside `./itrack/`.
 2. **Always run `python3 itrack/itrack.py` with zero arguments first** (`itrack.py` -> `--help` -> `--self-learn`) to learn the exact commands, JSON contracts, and operating rules.

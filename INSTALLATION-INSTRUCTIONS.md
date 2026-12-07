@@ -1,10 +1,10 @@
-# iTrack v1.7.0 — Installation & Two-Mode Agent Bootstrap Guide
+# iTrack v1.7.1 — Installation & Two-Mode Agent Bootstrap Guide
 
-This bundle (`itrack-v1.7.0.zip`) provides a self-contained, local-first issue tracker (**iTrack**) with 100% feature parity between its headless CLI (`itrack.py`), built-in stdio MCP server (`itrack.py mcp`), REST API, and optional Web UI (`itrack-server.py`).
+This bundle (`itrack-v1.7.1.zip`) provides a self-contained, local-first issue tracker (**iTrack**) with 100% feature parity between its headless CLI (`itrack.py`), built-in stdio MCP server (`itrack.py mcp`), REST API, and optional Web UI (`itrack-server.py`).
 
 iTrack operates in **two modes**:
-- **Mode 1 — Bootstrap Mode (First-Time Drop-In):** Unpack `itrack-v1.7.0.zip` into `./itrack/` in your host project, start by running **`python3 itrack/itrack.py` with zero arguments** to walk the self-discovery ladder (`itrack.py` -> `--help` -> `--self-learn`), run `python3 itrack/itrack.py --init --json`, install host-repo Continuation Mode instructions (`python3 itrack/itrack.py onboard install --json`), and **check BOTH `./itrack/` and `./itrack-issues/` into the host project's Git repository**.
-- **Mode 2 — Continuation Mode (Every New Agent, New Session, or New Machine):** The host repository already contains `./itrack/itrack.py`, `./itrack-issues/`, and fenced Continuation Mode instructions in `AGENTS.md` / `CLAUDE.md`. Any fresh agent inspecting the repo runs **`python3 itrack/itrack.py` with zero arguments first** (`itrack.py` -> `--help` -> `--self-learn`), runs `python3 itrack/itrack.py resume --json` to scan active issues & `[SYNC-POINT]` handoffs, keeps `./itrack/` strictly immutable, and commits updated `./itrack-issues/` state to Git whenever issues/comments/data change.
+- **Mode 1 — Bootstrap Mode (First-Time Drop-In):** Unpack `itrack-v1.7.1.zip` into `./itrack/` in your host project, start by running **`python3 itrack/itrack.py` with zero arguments** to walk the self-discovery ladder (`itrack.py` -> `--help` -> `--self-learn`), run `python3 itrack/itrack.py --init --json`, install host-repo Continuation Mode instructions (`python3 itrack/itrack.py onboard install --json`), and **check BOTH `./itrack/` and `./itrack-issues/` into the host project's Git repository**.
+- **Mode 2 — Continuation Mode (Every New Agent, New Session, or New Machine):** The host repository already contains `./itrack/itrack.py`, `./itrack-issues/`, and fenced Continuation Mode instructions in `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, and `GEMINI.md`. Any fresh agent inspecting the repo runs **`python3 itrack/itrack.py` with zero arguments first** (`itrack.py` -> `--help` -> `--self-learn`), runs `python3 itrack/itrack.py resume --json` to scan active issues & `[SYNC-POINT]` handoffs, keeps `./itrack/` strictly immutable, and commits updated `./itrack-issues/` state to Git whenever issues/comments/data change.
 
 ---
 
@@ -16,13 +16,13 @@ iTrack operates in **two modes**:
 | `itrack/itrack.py` | CLI entrypoint (automatically loads `itrack_core-*.egg` and runs on Python stdlib) |
 | `itrack/itrack-server.py` | Local Web UI & REST API HTTP server entrypoint |
 | `itrack/itrack-requirements.txt` | Optional runtime packages for Web UI / HTTP server mode |
-| `itrack/itrack_core-1.7.0-py3.12.egg` | Precompiled sourceless `.pyc` bytecode `.egg` bundle of `itrack_core` (loaded automatically via Python `zipimport`) |
+| `itrack/itrack_core-1.7.1-py3.12.egg` | Precompiled sourceless `.pyc` bytecode `.egg` bundle of `itrack_core` (loaded automatically via Python `zipimport`) |
 
 ---
 
 ## Prerequisites
 
-- **Python `3.10`–`3.13`** (with standard-library `sqlite3` / FTS5 enabled). The bundle ships a precompiled `.egg` (`itrack_core-1.7.0-py3.12.egg` / matching host Python tag) **plus** an embedded `EGG-INFO/universal_core.zlib` fallback loader (`_UniversalEggFinder`), so `itrack.py` and `itrack-server.py` run seamlessly across Python `3.10`, `3.11`, `3.12`, and `3.13` on **Linux, macOS, and Windows**.
+- **Python `3.10`–`3.13`** (with standard-library `sqlite3` / FTS5 enabled). The bundle ships a precompiled `.egg` (`itrack_core-1.7.1-py3.12.egg` / matching host Python tag) **plus** an embedded `EGG-INFO/universal_core.zlib` fallback loader (`_UniversalEggFinder`), so `itrack.py` and `itrack-server.py` run seamlessly across Python `3.10`, `3.11`, `3.12`, and `3.13` on **Linux, macOS, and Windows**.
 - Zero external databases, cloud credentials, or network access required.
 
 ---
@@ -30,12 +30,12 @@ iTrack operates in **two modes**:
 ## Mode 1 — Bootstrap Procedure (6 Steps)
 
 ### Step 1 — Unpack Into the Target Project & Keep Tracked in Git
-Download `itrack-v1.7.0.zip` from `ddastoor/itrack` Releases and extract it in the target project's root directory (this creates `./itrack/`):
+Download `itrack-v1.7.1.zip` from `ddastoor/itrack` Releases and extract it in the target project's root directory (this creates `./itrack/`):
 
 ```bash
 gh release download --repo ddastoor/itrack --pattern 'itrack-v*.zip' --dir .
-unzip -o itrack-v1.7.0.zip
-rm -f itrack-v1.7.0.zip
+unzip -o itrack-v1.7.1.zip
+rm -f itrack-v1.7.1.zip
 ```
 
 **Important Checked-In Repo Philosophy:** Once dropped into a host project, **BOTH `./itrack/` AND `./itrack-issues/` MUST be checked into the host project's Git repository** as part of the project so every teammate, machine, and future AI agent session inherits the exact tracker runtime and database. Do **not** add `itrack/` or `itrack-issues/` to the host repo's `.gitignore` (only ignore optional `.venv-itrack/`; ephemeral server/WAL runtime files inside `itrack-issues/` are automatically ignored by `itrack-issues/.gitignore` created during `--init`).
@@ -106,7 +106,7 @@ Verify the JSON response reports `"ok": true`, `"initialized": true`, and `"veri
 
 ### Step 5 — Wire Continuation Mode Repo Instructions (`onboard install`) & Check Into Git
 
-Install the non-destructive fenced Continuation Mode instructions into the host repository (`AGENTS.md` and `CLAUDE.md` by default; pass `--files` to add `GEMINI.md`, `.github/copilot-instructions.md`, etc.):
+Install the non-destructive fenced Continuation Mode instructions into the host repository (`AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, and `GEMINI.md` by default; pass `--files` to customize):
 
 ```bash
 python3 itrack/itrack.py onboard install --json
@@ -116,7 +116,7 @@ python3 itrack/itrack.py onboard status --json
 Then commit the entire dropped-in iTrack system into the host repo so future sessions and machines enter **Continuation Mode** automatically:
 
 ```bash
-git add itrack/ itrack-issues/ AGENTS.md CLAUDE.md
+git add itrack/ itrack-issues/ AGENTS.md CLAUDE.md .github/copilot-instructions.md GEMINI.md
 git commit -m "Bootstrap iTrack issue tracker and Continuation Mode instructions"
 ```
 
@@ -167,7 +167,7 @@ When a new AI agent opens a repository that already has `./itrack/itrack.py` and
 - **Issue types (`--type`):** `bug`, `feature`, `task` (default), `improvement`, `todo`, `epic`, `story`, and `subtask` (with convenience commands `todo add` / `todo list`, `subissue add` / `subissue list`, inline `type <N> <TYPE>`, and `bulk update <N...> --type <TYPE>`).
 - **Ready Queue, Atomic Claiming, Checklists & Hierarchy:** Use `next` to list dependency-unblocked open tickets ordered by priority + downstream fan-out, `claim [<N> | --next]` to atomically claim work (`status=in_progress`, `claimed_by`), `checklist add|list|check|uncheck|toggle|edit|remove` (or `check <N> <ITEM_ID>`) for acceptance checklists, `--parent <N>` / `subissue list|add` for epic -> story -> subtask hierarchies, and `milestone list` for milestone rollups.
 - **Context-Aware Comment & Embedded-Image Viewing:** Every image/attachment in JSON outputs includes `local_path`, `file_url` (`file:///...`), and live `http_url` (when the Web UI server is running). Pass `--display auto|cli|markdown|ide` and `--open-images` on `show`, `context`, `resume`, `comment list`, and `comment show`, or run `itrack.py asset open <ASSET_ID>` to open an image in the OS viewer/browser; in the Web UI, click any embedded image to open the click-to-zoom lightbox viewer.
-- **Workspace Resume, Onboarding, Board, Dependency DAG, Saved Views, Git Traceability, Stats, Events & MCP:** Use `resume [--all]` to scan active issues & `[SYNC-POINT]` resume handoffs, `onboard status|install|remove` to manage Continuation Mode instructions in `AGENTS.md`/`CLAUDE.md`, `board [--group-by priority|milestone|assignee]` for Kanban views, `graph <N>` for dependency DAGs, `view list|create|edit|show|run|delete` for saved presets, `git-sync` / `git-hook install|status|remove` / `commit list|link|unlink` for commit traceability (`Refs #N`, `Fixes #N`, `Closes #N`), `stats` for lead/cycle-time & actor throughput analytics, `events` for live workspace events, and `mcp [--manifest]` for the built-in zero-dependency stdio JSON-RPC 2.0 MCP server.
+- **Workspace Resume, Onboarding, Board, Dependency DAG, Saved Views, Git Traceability, Stats, Events & MCP:** Use `resume [--all]` to scan active issues & `[SYNC-POINT]` resume handoffs, `onboard status|install|remove` to manage Continuation Mode instructions in `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, and `GEMINI.md`, `board [--group-by priority|milestone|assignee]` for Kanban views, `graph <N>` for dependency DAGs, `view list|create|edit|show|run|delete` for saved presets, `git-sync` / `git-hook install|status|remove` / `commit list|link|unlink` for commit traceability (`Refs #N`, `Fixes #N`, `Closes #N`), `stats` for lead/cycle-time & actor throughput analytics, `events` for live workspace events, and `mcp [--manifest]` for the built-in zero-dependency stdio JSON-RPC 2.0 MCP server.
 - **Search, context & sync-point commands:** Use `find [<QUERY>] [filters...]` to check existing issues, `context <N>` to load issue state plus extracted `[SYNC-POINT]` handoff comments, `comment append <N> <CID>` (or `comment edit --append`) to append logs/evidence, and `comment sync <N>` (or `comment add|edit --sync-point [--status <STATUS>]`) to maintain `[SYNC-POINT]` handoffs.
 - **Subcommand help:** Run `python3 itrack/itrack.py <subcommand> --help` for exact flags on any individual command.
 
@@ -197,6 +197,6 @@ To regenerate the compiled `.egg` release archive from the source repository:
 
 ```bash
 python3 scripts/build_release.py
-# Outputs dist/itrack-v1.7.0.zip with itrack_core compiled to sourceless .pyc inside itrack_core-1.7.0-py3.12.egg
+# Outputs dist/itrack-v1.7.1.zip with itrack_core compiled to sourceless .pyc inside itrack_core-1.7.1-py3.12.egg
 # Pass --publish --repo ddastoor/itrack to upload to GitHub Releases.
 ```

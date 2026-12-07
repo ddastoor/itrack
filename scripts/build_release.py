@@ -318,7 +318,10 @@ def verify_release_bundle(zip_path: Path, egg_filename: str) -> None:
             )
             ob_data = json.loads(r_ob.stdout)
             assert ob_data["installed"] is True
-            assert (work_dir / "AGENTS.md").is_file() and (work_dir / "CLAUDE.md").is_file()
+            assert (work_dir / "AGENTS.md").is_file()
+            assert (work_dir / "CLAUDE.md").is_file()
+            assert (work_dir / ".github" / "copilot-instructions.md").is_file()
+            assert (work_dir / "GEMINI.md").is_file()
 
             r_res = subprocess.run([*runner, itrack_cli, "resume", "--json"], cwd=str(work_dir), capture_output=True, text=True, check=True)
             res_data = json.loads(r_res.stdout)
@@ -465,12 +468,10 @@ A self-contained, drop-in issue tracker designed for **both AI agents and humans
    ```
 
 ### What's New in v{version}
-- **Post-Release Extreme Traceability Across GitHub, GitLab & Any VCS (Fixes #16):**
-  - Extended `itrack_core/git_tracker.py` with `parse_vcs_repo_url()` and `derive_vcs_traceability_urls()` to auto-derive commit and release URLs for **GitHub**, **GitLab** (including nested subgroups & self-hosted `gitlab.*`: `/-/commit/<sha>`, `/-/releases/<tag>`), **Bitbucket** (`/commits/<sha>`, `/src/<tag>`), and **Codeberg / Gitea / Forgejo** (`/commit/<sha>`, `/releases/tag/<tag>`), returning `vcs_provider` and `repo_web_url` from `inspect_git_head()`, `GET /api/git-head`, and MCP `itrack_git_head` while preserving full backward compatibility for `parse_github_repo_url()` / `derive_github_traceability_urls()`.
-  - Added `commit_url` and `release_url` inputs (auto-populated by `"Fill from Git"` and editable for any custom/internal release URL) in the Web UI comment composer and edit-comment boxes for 100% CLI ↔ Web UI parity.
-  - Updated `--self-learn` (`post_release_traceability`, `commit_and_release_traceability`, Section 7 & Anti-Pitfall checklist), `INSTALLATION-INSTRUCTIONS.md`, and Continuation Mode `onboard` instructions to mandate chronological post-release traceability comments after every release containing exact version/tag, direct release URL, and full commit SHA across GitHub, GitLab, or any hosting platform.
-- **Full Agent Discretion Over Issue Types & Epic / Story / Sub-Issue / Subtask Decomposition (Fixes #17):**
-  - Updated `--self-learn` (`agile_hierarchy_mapping`, Section 5 work-item mapping, Section 7 protocol) and `INSTALLATION-INSTRUCTIONS.md` to explicitly grant agents full discretion on every change request to pick the best-fitting issue type (`bug`, `feature`, `task`, `improvement`, `todo`, `epic`, `story`, `subtask`) and decide whether to track it as a single ticket or decompose it into epics, child stories/issues, subtasks, and checklists as they see fit.
+- **Universal Default Multi-IDE Onboarding Coverage (Fixes #18):**
+  - Expanded `DEFAULT_ONBOARD_FILES` from `("AGENTS.md", "CLAUDE.md")` to `("AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md", "GEMINI.md")` so running `itrack.py onboard install` (CLI, REST API, MCP, or Web UI) automatically configures Continuation Mode for Antigravity, Claude Code, Codex, OpenCode, Windsurf, GitHub Copilot, and Gemini CLI out-of-the-box without needing extra `--files` flags.
+  - Updated CLI help, MCP manifest descriptions, `--options`, `--self-learn`, `README.md`, `INSTALLATION-INSTRUCTIONS.md`, and compiled `.egg` release verification checks accordingly.
+- **Includes everything from v1.7.0:** Multi-VCS post-release extreme traceability (`GitHub`, `GitLab` incl. nested subgroups/self-hosted, `Bitbucket`, `Codeberg/Gitea/Forgejo`) with Web UI `commit_url`/`release_url` inputs, plus full agent discretion over issue types and epic/story/sub-issue/subtask decomposition.
 
 ### Highlights
 - **Precompiled `.egg` Core:** `itrack_core` is compiled to sourceless `.pyc` bytecode inside `{egg_filename}` and loaded automatically by `itrack.py` and `itrack-server.py` via `zipimport`.
