@@ -396,3 +396,5 @@ class TestSearchFiveInterfaceParityAndSelfLearn:
         assert "--mode hits" in sl_prompt
         assert "itrack_search" in sl_prompt
         assert "tag:decision" in sl_prompt
+        assert "live repo-wide status & current-focus log" in sl_prompt
+        assert "live repo-wide operational status" in sl_payload["rules"]["singleton_repo_issue"]

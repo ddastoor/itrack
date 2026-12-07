@@ -478,6 +478,10 @@ A self-contained, drop-in issue tracker designed for **both AI agents and humans
    ```
 
 ### What's New in v{version}
+- **Sharpened `--self-learn` & Continuation Onboarding Guidance for Live `repo` State & Agent Discretion (Fixes #31):**
+  - Updated Section `0b` and `rules.singleton_repo_issue` in `itrack_core/discovery.py` plus the fenced Continuation Mode snippet in `itrack_core/onboarding.py` to explicitly train AI agents that they may use **any** iTrack features at their discretion and can also maintain a **live repo-wide operational status & current-focus log** (what they are currently working on across the repo and latest updated state) on the ever-open singleton `repo` Captain's Log ticket alongside releases, migrations, decisions, and caveats.
+
+### Previous Milestone (`v2.1.0`)
 - **Awesome Unified Full-Workspace Search Across All 3 Interfaces + REST API + MCP + `--self-learn` (Fixes #30):**
   - **Expanded Live-Synced 12-Column FTS5 Index:** Now indexes issues (`#N`, summary, description, labels, file scopes, milestone, assignee, reporter, remote link), comments (with tags, commit SHA & release metadata), acceptance checklists, linked Git commits (SHA, branch, author, subject, files), verification runs (command, status, excerpt), review notes, attachments, and the singleton `repo` Captain's Log — automatically re-synced on every sub-entity mutation.
   - **Rich GitHub/Linear Query DSL + Boolean + Regex + Fuzzy + Automatic "Did you mean?":** Supports `status:`, `-status:`, `type:`, `priority:`, `label:`, `assignee:me|none`, `reporter:`, `milestone:`, `tag:`, `scope:<glob>`, `sha:/commit:`, `review:`, `verify:`, `has:`, `is:`, `created:/updated:/due:` (relative `>7d`/`>24h` & ISO dates), `in:`, `entity:`, `sort:`, `"exact phrase"`, `OR`, `-negation`, inline `/regex/` or `--regex`, typo-tolerant `--fuzzy`, and automatic `"Did you mean?"` suggestions on zero hits — all zero-dependency stdlib + SQLite FTS5.
