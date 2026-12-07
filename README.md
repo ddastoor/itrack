@@ -1,6 +1,6 @@
 # iTrack — Self-Discoverable Drop-In Issue Tracker for AI Agents & Humans
 
-**iTrack** (`ddastoor/itrack`) is a self-contained, local-first SQLite + FTS5 + local-asset issue tracker built for **both AI coding agents and humans**, with **100% feature parity** between its headless CLI (`itrack.py`), built-in stdio MCP server (`itrack.py mcp`), REST API, and local Web UI (`itrack-server.py`).
+**iTrack** (`ddastoor/itrack`) is a self-contained, local-first SQLite + FTS5 + local-asset issue tracker built for **both AI coding agents and humans**, with **100% feature parity** across its headless CLI (`itrack.py`), zero-dependency stdlib curses Terminal TUI (`itrack.py tui`), built-in stdio MCP server (`itrack.py mcp`), REST API, and local Web UI (`itrack-server.py`).
 
 ---
 
@@ -15,7 +15,7 @@ When a user tells an AI agent in a brand-new project:
 
 The agent executes **Bootstrap Mode** once:
 
-1. **Download and unpack the latest release bundle (`itrack-v1.7.1.zip`) into `./itrack/` at the host project root:**
+1. **Download and unpack the latest release bundle (`itrack-v1.8.0.zip`) into `./itrack/` at the host project root:**
    ```bash
    gh release download --repo ddastoor/itrack --pattern 'itrack-v*.zip' --dir .
    unzip -o itrack-v*.zip
@@ -71,7 +71,21 @@ Whenever any new agent opens the host repository later — on a fresh session or
 
 ---
 
-## Optional Local Web UI (100% CLI ↔ Web UI Feature Parity)
+## Zero-Dependency Terminal TUI (Instant SSH/tmux Dashboard)
+
+Launch the interactive 6-view stdlib `curses` dashboard (`1:Resume`, `2:Issues`, `3:Board`, `4:Detail`, `5:Comments`, `6:Ops`) with **100% CLI ↔ Web GUI ↔ TUI feature parity** without installing any extra packages or starting an HTTP server:
+
+```bash
+python3 itrack/itrack.py tui
+python3 itrack/itrack.py tui --view board
+python3 itrack/itrack.py tui --issue 1
+# Non-interactive snapshot (safe for pipes, CI, and AI agents):
+python3 itrack/itrack.py tui --snapshot --view resume --json
+```
+
+---
+
+## Optional Local Web UI (100% CLI ↔ TUI ↔ Web UI Feature Parity)
 
 ```bash
 python3 -m venv .venv-itrack

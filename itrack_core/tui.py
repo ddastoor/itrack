@@ -1,0 +1,2241 @@
+"""Zero-dependency stdlib curses Terminal UI (TUI) for iTrack — 100% CLI & Web GUI Feature Parity.
+
+Provides an interactive 6-view terminal dashboard (`resume`, `issues`, `board`,
+`detail`, `comments`, `ops`) backed directly by `IssueStore`, with a completely
+headless-testable `TuiController` + text-buffer renderer and a deterministic
+non-interactive `--snapshot` mode for CI, pipes, Web UI preview, MCP, and AI agents.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+import sys
+import textwrap
+from typing import Any, Literal, cast
+
+from itrack_core.analytics import compute_workspace_stats
+from itrack_core.exporter import export_issues, import_issues_json
+from itrack_core.git_tracker import (
+    get_git_hook_status,
+    inspect_git_commit,
+    inspect_git_head,
+    resolve_comment_traceability_with_git,
+    sync_repo_commits,
+)
+from itrack_core.models import (
+    DEFAULT_TUI_VIEW,
+    FEATURES_CATALOG,
+    ITrackError,
+    SYNC_POINT_MARKER,
+    VALID_BOARD_GROUP_BY,
+    VALID_EXPORT_FORMATS,
+    VALID_ISSUE_TYPES,
+    VALID_PRIORITIES,
+    VALID_RELATIONSHIP_TYPES,
+    VALID_RELEASE_STATUSES,
+    VALID_SORT_FIELDS,
+    VALID_STATUSES,
+    VALID_TUI_VIEWS,
+    VERSION,
+    ValidationError,
+    format_timestamp_seconds,
+    normalize_label_list,
+    parse_comment_id,
+    parse_issue_number,
+    parse_positive_int,
+    validate_enum,
+)
+from itrack_core.onboarding import (
+    inspect_repo_onboarding,
+    install_repo_onboarding,
+    remove_repo_onboarding,
+)
+from itrack_core.richtext import render_rich_html_for_cli
+from itrack_core.server_ctl import get_server_status, start_server, stop_server
+from itrack_core.storage import IssueStore
+
+BOARD_STATUS_ORDER: tuple[str, ...] = (
+    "open",
+    "in_progress",
+    "in_review",
+    "blocked",
+    "on_hold",
+    "resolved",
+    "closed",
+)
+
+TUI_KEYBINDINGS: tuple[tuple[str, str, str], ...] = (
+    ("Global", "1-6 / Tab / #", "Views: 1=Resume, 2=Issues, 3=Board, 4=Detail, 5=Comments, 6=Ops | #=Jump to #N"),
+    ("Global", "r / ? / q", "Refresh live store / Toggle Help & Features overlay / Quit TUI"),
+    ("Navigation", "j/k, Up/Down, PgUp/Dn", "Move selection or scroll; g/G top/bottom; Enter open; b/Esc back"),
+    ("Resume", "c / Enter", "Atomically claim next ready issue / Open selected active or [SYNC-POINT] issue"),
+    ("Issues", "/ f P t L A M u H", "Search / Status / Priority / Type / Label / Assignee / Milestone / Ready / Archived"),
+    ("Issues", "s / o / x / n / V", "Sort field / Order / Clear filters / Create issue / Run or Save Saved View"),
+    ("Issues", "Space / B / D", "Multi-select issue / Bulk Update selected / Bulk Delete selected (yes confirm)"),
+    ("Board", "h/l, j/k, m/>/<, g", "Switch cols/cards, move card across workflow cols, cycle swimlane group-by"),
+    ("Detail", "e s p T c X C A D", "Edit / Status / Priority / Type / Claim / Close-Reopen / Clone / Archive / Delete"),
+    ("Detail", "N L U d + Space -", "Add sub-issue / Link add / Link remove / Toggle DAG / Checklist add/toggle/remove"),
+    ("Detail", "a S E z F R K H", "Comment add / [SYNC-POINT] / Edit-Append / Delete / Attach / Rm-Attach / Commit / History"),
+    ("Comments", "[ / ] / / A o x Enter", "Prev/Next page / Search / Author filter / Sort order / Clear / Jump to issue #N"),
+    ("Ops", "l v E M G I U W", "Labels mgr / Views mgr / Export / Import / Git-Sync / Onboard +/- / Web Server"),
+)
+
+
+@dataclass
+class _PromptSession:
+    kind: str
+    steps: list[tuple[str, str, str]]  # (field_key, prompt_label, default_value)
+    step_idx: int = 0
+    buffer: str = ""
+    values: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def current_label(self) -> str:
+        _, label, default = self.steps[self.step_idx]
+        suffix = f" [{default}]" if default else ""
+        return f"{label}{suffix}: {self.buffer}"
+
+
+@dataclass
+class _StyledLine:
+    text: str
+    style: str = "normal"  # normal|header|tab|selected|dim|ok|warn|error|accent
+
+
+def _truncate(text: str, width: int) -> str:
+    if width <= 0:
+        return ""
+    if len(text) <= width:
+        return text
+    if width == 1:
+        return text[:1]
+    return text[: width - 1] + "~"
+
+
+def _pad(text: str, width: int) -> str:
+    return _truncate(text, width).ljust(width)
+
+
+def _format_bytes(size: int) -> str:
+    val = float(max(0, size))
+    for unit in ("B", "KB", "MB", "GB"):
+        if val < 1024.0 or unit == "GB":
+            return f"{int(val)} {unit}" if unit == "B" else f"{val:.1f} {unit}"
+        val /= 1024.0
+    return f"{size} B"
+
+
+def _status_style(status: str) -> str:
+    st = (status or "").lower()
+    if st in ("in_progress", "in_review"):
+        return "accent"
+    if st in ("blocked", "on_hold"):
+        return "warn"
+    if st in ("resolved", "closed"):
+        return "ok"
+    if st == "canceled":
+        return "dim"
+    return "normal"
+
+
+class TuiController:
+    """Headless-testable state machine and text-buffer renderer with 100% CLI/Web UI parity."""
+
+    def __init__(
+        self,
+        store: IssueStore,
+        *,
+        initial_view: str = DEFAULT_TUI_VIEW,
+        issue_number: int | str | None = None,
+        actor: str = "tui",
+        repo_path: str | Path | None = None,
+    ) -> None:
+        self.store = store
+        self.actor = (actor or "tui").strip() or "tui"
+        self.repo_path = Path(repo_path).resolve() if repo_path else Path.cwd().resolve()
+
+        view_clean = validate_enum(initial_view, VALID_TUI_VIEWS, "view")
+        self.view: str = view_clean
+        self.prev_view: str = "issues" if view_clean == "detail" else view_clean
+        self.selected_issue_number: int | None = (
+            parse_issue_number(issue_number) if issue_number is not None else None
+        )
+        if self.selected_issue_number is not None and initial_view == DEFAULT_TUI_VIEW:
+            self.view = "detail"
+
+        # Issues filters, sort, bulk selection & active saved view
+        self.search_query: str = ""
+        self.status_filter: str | None = None
+        self.priority_filter: str | None = None
+        self.type_filter: str | None = None
+        self.label_filter: str | None = None
+        self.assignee_filter: str | None = None
+        self.milestone_filter: str | None = None
+        self.ready_only: bool = False
+        self.include_archived: bool = False
+        self.sort_by: str = "number"
+        self.sort_order: str = "desc"
+        self.selected_bulk: set[int] = set()
+        self.active_saved_view_name: str | None = None
+
+        # Board grouping
+        self.board_group_by: str | None = None
+
+        # Comments view pagination & filters
+        self.comments_page: int = 1
+        self.comments_per_page: int = 20
+        self.comments_search: str = ""
+        self.comments_author: str = ""
+        self.comments_sort_order: str = "desc"
+        self.comments_idx: int = 0
+        self.comments_data: dict[str, Any] = {}
+
+        # Detail toggles & cursors
+        self.show_detail_graph: bool = False
+        self.show_detail_history: bool = False
+        self.detail_graph_data: dict[str, Any] | None = None
+
+        # Selection / scroll cursors
+        self.resume_idx: int = 0
+        self.issues_idx: int = 0
+        self.board_col_idx: int = 0
+        self.board_row_by_col: dict[str, int] = {st: 0 for st in BOARD_STATUS_ORDER}
+        self.detail_scroll: int = 0
+        self.detail_checklist_idx: int = 0
+        self.ops_scroll: int = 0
+
+        # Overlays / prompts / status feedback
+        self.show_help: bool = False
+        self.prompt: _PromptSession | None = None
+        self.status_message: str = "Ready. Press ? for keybindings, 1-6 to switch views, # to jump, q to quit."
+        self.status_level: str = "normal"
+        self.should_quit: bool = False
+
+        # Cached live data
+        self.resume_data: dict[str, Any] = {}
+        self.issues_items: list[dict[str, Any]] = []
+        self.issues_total: int = 0
+        self.board_columns: dict[str, list[dict[str, Any]]] = {st: [] for st in BOARD_STATUS_ORDER}
+        self.board_swimlanes: list[dict[str, Any]] = []
+        self.detail_issue: dict[str, Any] | None = None
+        self.ops_data: dict[str, Any] = {}
+
+        self.refresh()
+
+    # ------------------------------------------------------------------
+    # Data Loading
+    # ------------------------------------------------------------------
+    def _set_status(self, message: str, level: str = "normal") -> None:
+        self.status_message = message
+        self.status_level = level
+
+    def refresh(self) -> None:
+        """Reload all 6 view datasets cleanly from the live SQLite IssueStore."""
+        self.resume_data = self.store.get_resume_briefing(limit=50)
+        resume_items = self.resume_data.get("items") or []
+        self.resume_idx = max(0, min(self.resume_idx, len(resume_items) - 1)) if resume_items else 0
+
+        listed = self.store.list_issues(
+            page=1,
+            per_page=200,
+            status=self.status_filter,
+            priority=self.priority_filter,
+            issue_type=self.type_filter,
+            labels=[self.label_filter] if self.label_filter else None,
+            assignee=self.assignee_filter,
+            milestone=self.milestone_filter,
+            ready_only=self.ready_only,
+            include_archived=self.include_archived,
+            search=self.search_query or None,
+            sort_by=self.sort_by,
+            sort_order=self.sort_order,
+        )
+        self.issues_items = listed.get("items") or []
+        self.issues_total = int(listed.get("total") or 0)
+        self.issues_idx = max(0, min(self.issues_idx, len(self.issues_items) - 1)) if self.issues_items else 0
+        present_nums = {int(i["number"]) for i in self.issues_items}
+        self.selected_bulk &= present_nums
+
+        board = self.store.get_board_data(
+            include_archived=self.include_archived,
+            group_by=self.board_group_by,
+        )
+        cols = board.get("columns") or {}
+        self.board_columns = {st: list(cols.get(st) or []) for st in BOARD_STATUS_ORDER}
+        self.board_swimlanes = list(board.get("swimlanes") or [])
+        for st in BOARD_STATUS_ORDER:
+            col_items = self.board_columns[st]
+            cur_r = self.board_row_by_col.get(st, 0)
+            self.board_row_by_col[st] = max(0, min(cur_r, len(col_items) - 1)) if col_items else 0
+
+        self.comments_data = self.store.list_comments_paginated(
+            page=self.comments_page,
+            per_page=self.comments_per_page,
+            author=self.comments_author or None,
+            search=self.comments_search or None,
+            sort_order=self.comments_sort_order,
+            include_archived=self.include_archived,
+        )
+        self.comments_page = int(self.comments_data.get("page") or 1)
+        cmt_items = self.comments_data.get("items") or []
+        self.comments_idx = max(0, min(self.comments_idx, len(cmt_items) - 1)) if cmt_items else 0
+
+        if self.selected_issue_number is None:
+            if resume_items:
+                self.selected_issue_number = int(resume_items[0]["number"])
+            elif self.issues_items:
+                self.selected_issue_number = int(self.issues_items[0]["number"])
+
+        if self.selected_issue_number is not None:
+            try:
+                self.detail_issue = self.store.get_issue(self.selected_issue_number)
+                cl = self.detail_issue.get("checklist") or []
+                self.detail_checklist_idx = max(0, min(self.detail_checklist_idx, len(cl) - 1)) if cl else 0
+                if self.show_detail_graph:
+                    self.detail_graph_data = self.store.get_dependency_graph(self.selected_issue_number)
+                else:
+                    self.detail_graph_data = None
+            except ITrackError:
+                self.detail_issue = None
+                self.detail_graph_data = None
+                self.selected_issue_number = None
+        else:
+            self.detail_issue = None
+            self.detail_graph_data = None
+
+        self._refresh_ops_data()
+
+    def _refresh_ops_data(self) -> None:
+        stats = compute_workspace_stats(self.store)
+        milestones = self.store.list_milestones(include_archived=self.include_archived)
+        labels = self.store.list_labels()
+        saved_views = self.store.list_saved_views()
+        recent_events = self.store.list_events_since(0, limit=10)
+        db_size = self.store.db_path.stat().st_size if self.store.db_path.is_file() else 0
+        asset_files = [p for p in self.store.assets_dir.iterdir() if p.is_file()] if self.store.assets_dir.is_dir() else []
+        asset_bytes = sum(p.stat().st_size for p in asset_files)
+        try:
+            onboard = inspect_repo_onboarding(self.repo_path)
+        except Exception as exc:  # pragma: no cover - defensive fallback
+            onboard = {"ok": False, "error": str(exc), "files": []}
+        try:
+            git_head = inspect_git_head(self.repo_path)
+        except Exception:  # pragma: no cover
+            git_head = {"available": False}
+        try:
+            git_hook = get_git_hook_status(repo_path=self.repo_path)
+        except Exception:  # pragma: no cover
+            git_hook = {"installed": False}
+        try:
+            server = get_server_status(self.store.data_dir)
+        except Exception:  # pragma: no cover
+            server = {"running": False}
+        from itrack_core.mcp_server import get_mcp_tools_manifest
+
+        mcp_manifest = get_mcp_tools_manifest()
+        self.ops_data = {
+            "stats": stats,
+            "milestones": milestones,
+            "labels": labels,
+            "saved_views": saved_views,
+            "recent_events": recent_events[-5:],
+            "db_size_bytes": db_size,
+            "asset_count": len(asset_files),
+            "asset_bytes": asset_bytes,
+            "onboard": onboard,
+            "git_head": git_head,
+            "git_hook": git_hook,
+            "server": server,
+            "features_count": len(FEATURES_CATALOG),
+            "mcp_tools_count": int(mcp_manifest.get("total") or 0),
+        }
+
+    def open_issue(self, number: int, *, remember_prev: bool = True) -> None:
+        if remember_prev and self.view != "detail":
+            self.prev_view = self.view
+        self.selected_issue_number = int(number)
+        self.detail_scroll = 0
+        self.detail_checklist_idx = 0
+        self.view = "detail"
+        self.refresh()
+        if self.detail_issue is not None:
+            self._set_status(f"Viewing #{self.detail_issue['number']} [{self.detail_issue['status']}]")
+        else:
+            self._set_status(f"Issue #{number} not found.", "error")
+
+    def switch_view(self, target: str) -> None:
+        clean = validate_enum(target, VALID_TUI_VIEWS, "view")
+        if clean != "detail":
+            self.prev_view = clean
+        self.view = clean
+        self.show_help = False
+        self.refresh()
+        self._set_status(f"Switched to {clean.upper()} view.")
+
+    # ------------------------------------------------------------------
+    # Inline Prompt Handling
+    # ------------------------------------------------------------------
+    def _start_prompt(self, kind: str, steps: list[tuple[str, str, str]]) -> None:
+        self.prompt = _PromptSession(kind=kind, steps=steps, step_idx=0, buffer="")
+
+    def _handle_prompt_key(self, key: str) -> bool:
+        assert self.prompt is not None
+        if key in ("ESC", "\x1b"):
+            self.prompt = None
+            self._set_status("Canceled.", "dim")
+            return True
+        if key in ("ENTER", "\n", "\r"):
+            field_key, _, default_val = self.prompt.steps[self.prompt.step_idx]
+            entered = self.prompt.buffer.strip()
+            self.prompt.values[field_key] = entered if entered else default_val
+            if self.prompt.step_idx + 1 < len(self.prompt.steps):
+                self.prompt.step_idx += 1
+                self.prompt.buffer = ""
+                return True
+            finished = self.prompt
+            self.prompt = None
+            self._complete_prompt(finished)
+            return True
+        if key in ("BACKSPACE", "\x7f", "\b"):
+            self.prompt.buffer = self.prompt.buffer[:-1]
+            return True
+        if len(key) == 1 and key.isprintable():
+            self.prompt.buffer += key
+            return True
+        return False
+
+    def _complete_prompt(self, session: _PromptSession) -> None:
+        vals = session.values
+        try:
+            kind = session.kind
+            if kind == "jump_issue":
+                num = parse_issue_number(vals.get("number", ""))
+                self.store.get_issue(num)
+                self.open_issue(num)
+            elif kind == "search":
+                self.search_query = vals.get("query", "").strip()
+                self.issues_idx = 0
+                self.refresh()
+                msg = f"Search filter: '{self.search_query}' ({self.issues_total} match(es))." if self.search_query else "Cleared search filter."
+                self._set_status(msg, "ok")
+            elif kind == "filter_label":
+                self.label_filter = vals.get("label", "").strip() or None
+                self.issues_idx = 0
+                self.refresh()
+                self._set_status(f"Label filter: {self.label_filter or 'all'} ({self.issues_total} issue(s)).")
+            elif kind == "filter_assignee":
+                self.assignee_filter = vals.get("assignee", "").strip() or None
+                self.issues_idx = 0
+                self.refresh()
+                self._set_status(f"Assignee filter: {self.assignee_filter or 'all'} ({self.issues_total} issue(s)).")
+            elif kind == "filter_milestone":
+                self.milestone_filter = vals.get("milestone", "").strip() or None
+                self.issues_idx = 0
+                self.refresh()
+                self._set_status(f"Milestone filter: {self.milestone_filter or 'all'} ({self.issues_total} issue(s)).")
+            elif kind == "create_issue":
+                labels = normalize_label_list(vals.get("labels", "")) if vals.get("labels", "").strip() else []
+                parent_raw = vals.get("parent", "").strip()
+                parent_num = parse_issue_number(parent_raw) if parent_raw else None
+                created = self.store.create_issue(
+                    vals.get("summary", "").strip(),
+                    vals.get("description", "").strip(),
+                    issue_type=vals.get("issue_type", "task").strip().lower() or "task",
+                    priority=vals.get("priority", "medium").strip().lower() or "medium",
+                    labels=labels,
+                    assignee=vals.get("assignee", "").strip() or None,
+                    milestone=vals.get("milestone", "").strip() or None,
+                    due_date=vals.get("due_date", "").strip() or None,
+                    parent_number=parent_num,
+                    actor=self.actor,
+                )
+                self.open_issue(int(created["number"]))
+                self._set_status(f"Created #{created['number']} ({created['issue_type']}/{created['priority']}).", "ok")
+            elif kind == "create_subissue" and self.selected_issue_number is not None:
+                parent_n = int(self.selected_issue_number)
+                created = self.store.create_issue(
+                    vals.get("summary", "").strip(),
+                    vals.get("description", "").strip(),
+                    issue_type=vals.get("issue_type", "subtask").strip().lower() or "subtask",
+                    priority=vals.get("priority", "medium").strip().lower() or "medium",
+                    parent_number=parent_n,
+                    actor=self.actor,
+                )
+                self.refresh()
+                self._set_status(f"Created sub-issue #{created['number']} under #{parent_n}.", "ok")
+            elif kind == "edit_issue" and self.selected_issue_number is not None:
+                num = int(self.selected_issue_number)
+                upd_kwargs: dict[str, Any] = {"actor": self.actor}
+                if vals.get("summary", "").strip():
+                    upd_kwargs["summary"] = vals["summary"].strip()
+                if vals.get("description", "").strip():
+                    upd_kwargs["description"] = vals["description"].strip()
+                if vals.get("issue_type", "").strip():
+                    upd_kwargs["issue_type"] = vals["issue_type"].strip().lower()
+                if vals.get("assignee", "").strip():
+                    a_val = vals["assignee"].strip()
+                    upd_kwargs["assignee"] = None if a_val.lower() in ("none", "clear") else a_val
+                if vals.get("milestone", "").strip():
+                    m_val = vals["milestone"].strip()
+                    upd_kwargs["milestone"] = None if m_val.lower() in ("none", "clear") else m_val
+                if vals.get("due_date", "").strip():
+                    d_val = vals["due_date"].strip()
+                    upd_kwargs["due_date"] = None if d_val.lower() in ("none", "clear") else d_val
+                if vals.get("labels", "").strip():
+                    l_val = vals["labels"].strip()
+                    upd_kwargs["labels"] = [] if l_val.lower() in ("none", "clear") else normalize_label_list(l_val)
+                updated = self.store.update_issue(num, **upd_kwargs)
+                self.refresh()
+                self._set_status(f"Updated #{updated['number']}.", "ok")
+            elif kind == "bulk_update":
+                nums = sorted(self.selected_bulk)
+                if not nums:
+                    raise ValidationError("No issues selected for bulk update.")
+                st = vals.get("status", "").strip().lower() or None
+                pr = vals.get("priority", "").strip().lower() or None
+                it = vals.get("issue_type", "").strip().lower() or None
+                asg_raw = vals.get("assignee", "").strip()
+                asg: Any = ... if not asg_raw else (None if asg_raw.lower() in ("none", "clear") else asg_raw)
+                lbl_raw = vals.get("add_labels", "").strip()
+                add_lbls = normalize_label_list(lbl_raw) if lbl_raw else None
+                res = self.store.bulk_update(
+                    nums,
+                    status=st,
+                    priority=pr,
+                    issue_type=it,
+                    assignee=asg,
+                    add_labels=add_lbls,
+                    actor=self.actor,
+                )
+                self.selected_bulk.clear()
+                self.refresh()
+                self._set_status(f"Bulk updated {res.get('affected_count', len(nums))} issue(s).", "ok")
+            elif kind == "bulk_delete":
+                if vals.get("confirm", "").strip().lower() != "yes":
+                    self._set_status("Bulk delete aborted (confirmation not 'yes').", "warn")
+                    return
+                nums = sorted(self.selected_bulk)
+                res = self.store.bulk_delete(nums, actor=self.actor)
+                self.selected_bulk.clear()
+                self.refresh()
+                self._set_status(f"Bulk deleted {res.get('affected_count', len(nums))} issue(s).", "ok")
+            elif kind == "delete_issue" and self.selected_issue_number is not None:
+                if vals.get("confirm", "").strip().lower() != "yes":
+                    self._set_status("Delete aborted (confirmation not 'yes').", "warn")
+                    return
+                num = int(self.selected_issue_number)
+                self.store.delete_issue(num, actor=self.actor)
+                self.selected_issue_number = None
+                self.switch_view("issues")
+                self._set_status(f"Deleted issue #{num}.", "ok")
+            elif kind == "add_comment" and self.selected_issue_number is not None:
+                cmt = self.store.add_comment(
+                    self.selected_issue_number,
+                    vals.get("body", "").strip(),
+                    author=self.actor,
+                )
+                self.refresh()
+                self._set_status(f"Added comment {cmt['display_id']} on #{self.selected_issue_number}.", "ok")
+            elif kind == "sync_point" and self.selected_issue_number is not None:
+                rel_tag = vals.get("release_tag", "").strip() or None
+                rel_st = vals.get("release_status", "").strip().lower() or None
+                trace = resolve_comment_traceability_with_git(
+                    release_tag=rel_tag,
+                    release_status=rel_st,
+                    auto_git=True,
+                    repo_path=self.repo_path,
+                )
+                cmt = self.store.sync_comment(
+                    self.selected_issue_number,
+                    vals.get("body", "").strip(),
+                    author=self.actor,
+                    **trace,
+                )
+                self.refresh()
+                self._set_status(
+                    f"Posted {SYNC_POINT_MARKER} {cmt['display_id']} on #{self.selected_issue_number}.",
+                    "ok",
+                )
+            elif kind == "edit_comment" and self.selected_issue_number is not None:
+                cid = parse_comment_id(vals.get("comment_id", ""))
+                mode = vals.get("mode", "edit").strip().lower()
+                body = vals.get("body", "").strip()
+                if mode == "append":
+                    cmt = self.store.append_comment(self.selected_issue_number, cid, body, actor=self.actor)
+                    self._set_status(f"Appended to comment {cmt['display_id']}.", "ok")
+                else:
+                    cmt = self.store.update_comment(self.selected_issue_number, cid, body, actor=self.actor)
+                    self._set_status(f"Updated comment {cmt['display_id']}.", "ok")
+                self.refresh()
+            elif kind == "delete_comment" and self.selected_issue_number is not None:
+                if vals.get("confirm", "").strip().lower() != "yes":
+                    self._set_status("Comment delete aborted.", "warn")
+                    return
+                cid = parse_comment_id(vals.get("comment_id", ""))
+                self.store.delete_comment(self.selected_issue_number, cid, actor=self.actor)
+                self.refresh()
+                self._set_status(f"Deleted comment C-{cid}.", "ok")
+            elif kind == "add_checklist" and self.selected_issue_number is not None:
+                item = self.store.add_checklist_item(
+                    self.selected_issue_number,
+                    vals.get("title", "").strip(),
+                    actor=self.actor,
+                )
+                self.refresh()
+                self._set_status(f"Added checklist item #{item['id']} to #{self.selected_issue_number}.", "ok")
+            elif kind == "link_add" and self.selected_issue_number is not None:
+                rel_type = vals.get("relation_type", "relates_to").strip().lower()
+                target = parse_issue_number(vals.get("target", ""))
+                self.store.add_relationship(self.selected_issue_number, rel_type, target, actor=self.actor)
+                self.refresh()
+                self._set_status(f"Linked #{self.selected_issue_number} {rel_type} #{target}.", "ok")
+            elif kind == "link_remove" and self.selected_issue_number is not None:
+                rel_type = vals.get("relation_type", "relates_to").strip().lower()
+                target = parse_issue_number(vals.get("target", ""))
+                self.store.remove_relationship(
+                    self.selected_issue_number,
+                    relation_type=rel_type,
+                    target_number=target,
+                    actor=self.actor,
+                )
+                self.refresh()
+                self._set_status(f"Removed link #{self.selected_issue_number} {rel_type} #{target}.", "ok")
+            elif kind == "attach_add" and self.selected_issue_number is not None:
+                fpath = Path(vals.get("file_path", "").strip()).expanduser()
+                if not fpath.is_file():
+                    raise ValidationError(f"Attachment file not found: {fpath}")
+                att = self.store.add_attachment(
+                    self.selected_issue_number,
+                    fpath.read_bytes(),
+                    fpath.name,
+                    description=vals.get("description", "").strip(),
+                    actor=self.actor,
+                )
+                self.refresh()
+                self._set_status(f"Attached '{att['filename']}' (id={att['id']}) to #{self.selected_issue_number}.", "ok")
+            elif kind == "attach_remove" and self.selected_issue_number is not None:
+                att_id = parse_positive_int(vals.get("attachment_id", ""), "attachment_id")
+                self.store.remove_attachment(self.selected_issue_number, att_id, actor=self.actor)
+                self.refresh()
+                self._set_status(f"Removed attachment #{att_id} from #{self.selected_issue_number}.", "ok")
+            elif kind == "commit_link" and self.selected_issue_number is not None:
+                sha_raw = vals.get("sha", "").strip()
+                kind_raw = vals.get("kind", "refs").strip().lower() or "refs"
+                subj_raw = vals.get("subject", "").strip()
+                inspected: dict[str, Any] | None = None
+                try:
+                    inspected = inspect_git_commit(sha_raw, repo_path=self.repo_path)
+                except ValidationError:
+                    inspected = None
+                cm = self.store.link_commit(
+                    self.selected_issue_number,
+                    inspected["sha"] if inspected else sha_raw,
+                    branch=inspected["branch"] if inspected else "",
+                    author=inspected["author"] if inspected else self.actor,
+                    committed_at=inspected["committed_at"] if inspected else None,
+                    subject=subj_raw or (inspected["subject"] if inspected else ""),
+                    files=inspected["files"] if inspected else [],
+                    link_kind=kind_raw,
+                    actor=self.actor,
+                )
+                self.refresh()
+                self._set_status(f"Linked commit {cm['short_sha']} ({cm['link_kind']}) to #{self.selected_issue_number}.", "ok")
+            elif kind == "set_status" and self.selected_issue_number is not None:
+                updated = self.store.update_issue(
+                    self.selected_issue_number,
+                    status=vals.get("status", "").strip().lower(),
+                    actor=self.actor,
+                )
+                self.refresh()
+                self._set_status(f"#{updated['number']} status -> {updated['status']}.", "ok")
+            elif kind == "set_priority" and self.selected_issue_number is not None:
+                updated = self.store.update_issue(
+                    self.selected_issue_number,
+                    priority=vals.get("priority", "").strip().lower(),
+                    actor=self.actor,
+                )
+                self.refresh()
+                self._set_status(f"#{updated['number']} priority -> {updated['priority']}.", "ok")
+            elif kind == "set_type" and self.selected_issue_number is not None:
+                updated = self.store.update_issue(
+                    self.selected_issue_number,
+                    issue_type=vals.get("issue_type", "").strip().lower(),
+                    actor=self.actor,
+                )
+                self.refresh()
+                self._set_status(f"#{updated['number']} type -> {updated['issue_type']}.", "ok")
+            elif kind == "comments_search":
+                self.comments_search = vals.get("query", "").strip()
+                self.comments_page = 1
+                self.refresh()
+                self._set_status(f"Comments search: '{self.comments_search or 'all'}'.", "ok")
+            elif kind == "comments_author":
+                self.comments_author = vals.get("author", "").strip()
+                self.comments_page = 1
+                self.refresh()
+                self._set_status(f"Comments author filter: {self.comments_author or 'all'}.", "ok")
+            elif kind == "saved_view_action":
+                act = vals.get("action", "run").strip().lower()
+                vname = vals.get("name", "").strip()
+                if act == "create":
+                    filt: dict[str, Any] = {}
+                    if self.status_filter:
+                        filt["status"] = [self.status_filter]
+                    if self.priority_filter:
+                        filt["priority"] = [self.priority_filter]
+                    if self.type_filter:
+                        filt["issue_type"] = [self.type_filter]
+                    if self.label_filter:
+                        filt["labels"] = [self.label_filter]
+                    if self.assignee_filter:
+                        filt["assignee"] = self.assignee_filter
+                    if self.milestone_filter:
+                        filt["milestone"] = self.milestone_filter
+                    if self.ready_only:
+                        filt["ready_only"] = True
+                    if self.search_query:
+                        filt["search"] = self.search_query
+                    v = self.store.create_saved_view(
+                        vname,
+                        filters=filt,
+                        sort_by=self.sort_by,
+                        sort_order=self.sort_order,
+                        view_mode="board" if self.view == "board" else "table",
+                        group_by=self.board_group_by,
+                        actor=self.actor,
+                    )
+                    self.active_saved_view_name = str(v["name"])
+                    self.refresh()
+                    self._set_status(f"Saved view '{v['name']}' created.", "ok")
+                elif act == "delete":
+                    res = self.store.delete_saved_view(vname, actor=self.actor)
+                    if self.active_saved_view_name == res["name"]:
+                        self.active_saved_view_name = None
+                    self.refresh()
+                    self._set_status(f"Deleted saved view '{res['name']}'.", "ok")
+                else:
+                    ran = self.store.run_saved_view(vname, page=1, per_page=200)
+                    v = ran["view"]
+                    filt = v.get("filters") or {}
+                    self.status_filter = (filt.get("status") or [None])[0] if isinstance(filt.get("status"), list) else filt.get("status")
+                    self.priority_filter = (filt.get("priority") or [None])[0] if isinstance(filt.get("priority"), list) else filt.get("priority")
+                    self.type_filter = (filt.get("issue_type") or [None])[0] if isinstance(filt.get("issue_type"), list) else filt.get("issue_type")
+                    self.label_filter = (filt.get("labels") or [None])[0] if isinstance(filt.get("labels"), list) else filt.get("labels")
+                    self.assignee_filter = filt.get("assignee")
+                    self.milestone_filter = filt.get("milestone")
+                    self.ready_only = bool(filt.get("ready_only", False))
+                    self.search_query = str(filt.get("search") or "")
+                    self.sort_by = str(v.get("sort_by") or "number")
+                    self.sort_order = str(v.get("sort_order") or "asc")
+                    self.board_group_by = v.get("group_by")
+                    self.active_saved_view_name = str(v["name"])
+                    self.view = "board" if v.get("view_mode") == "board" else "issues"
+                    self.refresh()
+                    self._set_status(f"Applied saved view '{v['name']}'.", "ok")
+            elif kind == "label_action":
+                act = vals.get("action", "create").strip().lower()
+                name = vals.get("name", "").strip()
+                extra = vals.get("extra", "").strip()
+                if act == "create":
+                    lbl = self.store.create_label(name, color=extra or "#3b82f6")
+                    self.refresh()
+                    self._set_status(f"Created label '{lbl['name']}' ({lbl['color']}).", "ok")
+                elif act == "rename":
+                    if not extra:
+                        raise ValidationError("Provide the new label name for rename.")
+                    lbl = self.store.rename_label(name, extra, actor=self.actor)
+                    self.refresh()
+                    self._set_status(f"Renamed label '{name}' -> '{lbl['name']}'.", "ok")
+                elif act == "delete":
+                    self.store.delete_label(name, actor=self.actor)
+                    self.refresh()
+                    self._set_status(f"Deleted label '{name}'.", "ok")
+                else:
+                    raise ValidationError("Action must be create, rename, or delete.")
+            elif kind == "export_workspace":
+                fmt_raw = validate_enum(vals.get("format", "json"), VALID_EXPORT_FORMATS, "format")
+                out_path = Path(vals.get("path", "").strip()).expanduser()
+                if not str(out_path).strip():
+                    raise ValidationError("Output path is required for export.")
+                exported = export_issues(
+                    self.store,
+                    fmt=cast(Literal["json", "csv", "markdown"], fmt_raw),
+                )
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(exported, encoding="utf-8")
+                self._set_status(f"Exported ({fmt_raw}) -> {out_path} ({len(exported)} chars).", "ok")
+            elif kind == "import_workspace":
+                in_path = Path(vals.get("path", "").strip()).expanduser()
+                if not in_path.is_file():
+                    raise ValidationError(f"Import file not found: {in_path}")
+                res = import_issues_json(self.store, in_path.read_text(encoding="utf-8"), actor=self.actor)
+                self.refresh()
+                self._set_status(f"Imported {res.get('imported_count', 0)} issue(s) from {in_path.name}.", "ok")
+        except ITrackError as err:
+            self._set_status(f"Error: {err.message}", "error")
+        except OSError as exc:
+            self._set_status(f"I/O Error: {exc}", "error")
+
+    # ------------------------------------------------------------------
+    # Key Dispatch
+    # ------------------------------------------------------------------
+    def handle_key(self, key: str) -> bool:
+        """Process a normalized key event ('UP','DOWN','LEFT','RIGHT','ENTER','ESC','TAB','BTAB','PPAGE','NPAGE','BACKSPACE', or single char)."""
+        if self.prompt is not None:
+            return self._handle_prompt_key(key)
+
+        if self.show_help:
+            if key in ("?", "ESC", "\x1b", "q", "ENTER", "\n", "\r"):
+                self.show_help = False
+                return True
+            return False
+
+        # Global keys
+        if key == "q":
+            self.should_quit = True
+            return True
+        if key == "?":
+            self.show_help = True
+            return True
+        if key == "#":
+            self._start_prompt("jump_issue", [("number", "Jump to issue #N", "")])
+            return True
+        if key == "r":
+            self.refresh()
+            self._set_status("Refreshed live data from SQLite.", "ok")
+            return True
+        if key in ("1", "2", "3", "4", "5", "6"):
+            idx = int(key) - 1
+            if idx < len(VALID_TUI_VIEWS):
+                self.switch_view(VALID_TUI_VIEWS[idx])
+                return True
+        if key in ("TAB", "\t"):
+            cur_idx = VALID_TUI_VIEWS.index(self.view)
+            self.switch_view(VALID_TUI_VIEWS[(cur_idx + 1) % len(VALID_TUI_VIEWS)])
+            return True
+        if key == "BTAB":
+            cur_idx = VALID_TUI_VIEWS.index(self.view)
+            self.switch_view(VALID_TUI_VIEWS[(cur_idx - 1) % len(VALID_TUI_VIEWS)])
+            return True
+
+        # View-specific dispatch
+        if self.view == "resume":
+            return self._handle_resume_key(key)
+        if self.view == "issues":
+            return self._handle_issues_key(key)
+        if self.view == "board":
+            return self._handle_board_key(key)
+        if self.view == "detail":
+            return self._handle_detail_key(key)
+        if self.view == "comments":
+            return self._handle_comments_key(key)
+        if self.view == "ops":
+            return self._handle_ops_key(key)
+        return False
+
+    def _handle_resume_key(self, key: str) -> bool:
+        items = self.resume_data.get("items") or []
+        if key in ("j", "DOWN"):
+            if items:
+                self.resume_idx = min(len(items) - 1, self.resume_idx + 1)
+            return True
+        if key in ("k", "UP"):
+            if items:
+                self.resume_idx = max(0, self.resume_idx - 1)
+            return True
+        if key == "g":
+            self.resume_idx = 0
+            return True
+        if key == "G":
+            if items:
+                self.resume_idx = len(items) - 1
+            return True
+        if key in ("ENTER", "\n", "\r"):
+            if items:
+                self.open_issue(int(items[self.resume_idx]["number"]))
+            return True
+        if key == "c":
+            try:
+                claimed = self.store.claim_next_issue(actor=self.actor)
+                self.open_issue(int(claimed["number"]))
+                self._set_status(f"Claimed next ready issue #{claimed['number']}.", "ok")
+            except ITrackError as err:
+                self._set_status(f"Claim failed: {err.message}", "warn")
+            return True
+        return False
+
+    def _handle_issues_key(self, key: str) -> bool:
+        items = self.issues_items
+        if key in ("j", "DOWN"):
+            if items:
+                self.issues_idx = min(len(items) - 1, self.issues_idx + 1)
+            return True
+        if key in ("k", "UP"):
+            if items:
+                self.issues_idx = max(0, self.issues_idx - 1)
+            return True
+        if key == "NPAGE":
+            if items:
+                self.issues_idx = min(len(items) - 1, self.issues_idx + 10)
+            return True
+        if key == "PPAGE":
+            if items:
+                self.issues_idx = max(0, self.issues_idx - 10)
+            return True
+        if key == "g":
+            self.issues_idx = 0
+            return True
+        if key == "G":
+            if items:
+                self.issues_idx = len(items) - 1
+            return True
+        if key in ("ENTER", "\n", "\r"):
+            if items:
+                self.open_issue(int(items[self.issues_idx]["number"]))
+            return True
+        if key == " ":
+            if items:
+                num = int(items[self.issues_idx]["number"])
+                if num in self.selected_bulk:
+                    self.selected_bulk.remove(num)
+                else:
+                    self.selected_bulk.add(num)
+                self._set_status(f"Selected {len(self.selected_bulk)} issue(s) for bulk actions.")
+            return True
+        if key == "B":
+            if not self.selected_bulk:
+                self._set_status("Select issues with Space first before pressing B for Bulk Update.", "warn")
+                return True
+            self._start_prompt(
+                "bulk_update",
+                [
+                    ("status", f"Bulk status ({'/'.join(VALID_STATUSES)}, blank=keep)", ""),
+                    ("priority", f"Bulk priority ({'/'.join(VALID_PRIORITIES)}, blank=keep)", ""),
+                    ("issue_type", f"Bulk type ({'/'.join(VALID_ISSUE_TYPES)}, blank=keep)", ""),
+                    ("assignee", "Bulk assignee ('clear' to unassign, blank=keep)", ""),
+                    ("add_labels", "Add labels CSV (blank=skip)", ""),
+                ],
+            )
+            return True
+        if key == "D":
+            if not self.selected_bulk:
+                self._set_status("Select issues with Space first before pressing D for Bulk Delete.", "warn")
+                return True
+            self._start_prompt(
+                "bulk_delete",
+                [("confirm", f"Type 'yes' to PERMANENTLY delete {len(self.selected_bulk)} selected issue(s)", "")],
+            )
+            return True
+        if key == "/":
+            self._start_prompt("search", [("query", "Search query (blank to clear)", "")])
+            return True
+        if key == "f":
+            cycle: list[str | None] = [None, *VALID_STATUSES]
+            self.status_filter = cycle[(cycle.index(self.status_filter) + 1) % len(cycle)]
+            self.issues_idx = 0
+            self.refresh()
+            self._set_status(f"Status filter: {self.status_filter or 'all'} ({self.issues_total} issue(s)).")
+            return True
+        if key == "P":
+            cycle_p: list[str | None] = [None, *VALID_PRIORITIES]
+            self.priority_filter = cycle_p[(cycle_p.index(self.priority_filter) + 1) % len(cycle_p)]
+            self.issues_idx = 0
+            self.refresh()
+            self._set_status(f"Priority filter: {self.priority_filter or 'all'} ({self.issues_total} issue(s)).")
+            return True
+        if key == "t":
+            cycle_t: list[str | None] = [None, *VALID_ISSUE_TYPES]
+            self.type_filter = cycle_t[(cycle_t.index(self.type_filter) + 1) % len(cycle_t)]
+            self.issues_idx = 0
+            self.refresh()
+            self._set_status(f"Type filter: {self.type_filter or 'all'} ({self.issues_total} issue(s)).")
+            return True
+        if key == "L":
+            self._start_prompt("filter_label", [("label", "Label filter (blank to clear)", "")])
+            return True
+        if key == "A":
+            self._start_prompt("filter_assignee", [("assignee", "Assignee filter (blank to clear)", "")])
+            return True
+        if key == "M":
+            self._start_prompt("filter_milestone", [("milestone", "Milestone filter (blank to clear)", "")])
+            return True
+        if key == "u":
+            self.ready_only = not self.ready_only
+            self.issues_idx = 0
+            self.refresh()
+            self._set_status(
+                f"Ready-only queue: {'ON' if self.ready_only else 'OFF'} ({self.issues_total} issue(s)).",
+                "accent" if self.ready_only else "normal",
+            )
+            return True
+        if key == "H":
+            self.include_archived = not self.include_archived
+            self.issues_idx = 0
+            self.refresh()
+            self._set_status(f"Include archived: {'ON' if self.include_archived else 'OFF'} ({self.issues_total} issue(s)).")
+            return True
+        if key == "s":
+            cur_i = VALID_SORT_FIELDS.index(self.sort_by)
+            self.sort_by = VALID_SORT_FIELDS[(cur_i + 1) % len(VALID_SORT_FIELDS)]
+            self.refresh()
+            self._set_status(f"Sort: {self.sort_by} ({self.sort_order}).")
+            return True
+        if key == "o":
+            self.sort_order = "asc" if self.sort_order == "desc" else "desc"
+            self.refresh()
+            self._set_status(f"Sort: {self.sort_by} ({self.sort_order}).")
+            return True
+        if key == "x":
+            self.search_query = ""
+            self.status_filter = None
+            self.priority_filter = None
+            self.type_filter = None
+            self.label_filter = None
+            self.assignee_filter = None
+            self.milestone_filter = None
+            self.ready_only = False
+            self.include_archived = False
+            self.active_saved_view_name = None
+            self.selected_bulk.clear()
+            self.issues_idx = 0
+            self.refresh()
+            self._set_status("Cleared all issue filters and selections.", "ok")
+            return True
+        if key == "V":
+            self._start_prompt(
+                "saved_view_action",
+                [
+                    ("action", "Saved view action (run/create/delete)", "run"),
+                    ("name", "Saved view name", ""),
+                ],
+            )
+            return True
+        if key == "n":
+            self._start_prompt(
+                "create_issue",
+                [
+                    ("summary", "New issue summary", ""),
+                    ("description", "Description", ""),
+                    ("issue_type", f"Type ({'/'.join(VALID_ISSUE_TYPES)})", "task"),
+                    ("priority", f"Priority ({'/'.join(VALID_PRIORITIES)})", "medium"),
+                    ("labels", "Labels CSV (optional)", ""),
+                    ("assignee", "Assignee (optional)", ""),
+                    ("milestone", "Milestone (optional)", ""),
+                    ("due_date", "Due date YYYY-MM-DD (optional)", ""),
+                    ("parent", "Parent issue #N (optional)", ""),
+                ],
+            )
+            return True
+        return False
+
+    def _current_board_issue(self) -> dict[str, Any] | None:
+        st = BOARD_STATUS_ORDER[self.board_col_idx]
+        col = self.board_columns.get(st) or []
+        if not col:
+            return None
+        row = max(0, min(self.board_row_by_col.get(st, 0), len(col) - 1))
+        return col[row]
+
+    def _handle_board_key(self, key: str) -> bool:
+        st = BOARD_STATUS_ORDER[self.board_col_idx]
+        col = self.board_columns.get(st) or []
+        if key in ("l", "RIGHT"):
+            self.board_col_idx = min(len(BOARD_STATUS_ORDER) - 1, self.board_col_idx + 1)
+            return True
+        if key in ("h", "LEFT"):
+            self.board_col_idx = max(0, self.board_col_idx - 1)
+            return True
+        if key in ("j", "DOWN"):
+            if col:
+                self.board_row_by_col[st] = min(len(col) - 1, self.board_row_by_col.get(st, 0) + 1)
+            return True
+        if key in ("k", "UP"):
+            if col:
+                self.board_row_by_col[st] = max(0, self.board_row_by_col.get(st, 0) - 1)
+            return True
+        if key == "g":
+            cycle_g: list[str | None] = [None, *VALID_BOARD_GROUP_BY]
+            self.board_group_by = cycle_g[(cycle_g.index(self.board_group_by) + 1) % len(cycle_g)]
+            self.refresh()
+            self._set_status(f"Board swimlanes: {self.board_group_by or 'none'}.")
+            return True
+        if key in ("ENTER", "\n", "\r"):
+            card = self._current_board_issue()
+            if card is not None:
+                self.open_issue(int(card["number"]))
+            return True
+        if key in (">", "m"):
+            card = self._current_board_issue()
+            if card is not None and self.board_col_idx + 1 < len(BOARD_STATUS_ORDER):
+                card_num = int(card["number"])
+                target_st = BOARD_STATUS_ORDER[self.board_col_idx + 1]
+                try:
+                    self.store.update_issue(card_num, status=target_st, actor=self.actor)
+                    self.board_col_idx += 1
+                    self.refresh()
+                    for idx, item in enumerate(self.board_columns.get(target_st) or []):
+                        if int(item["number"]) == card_num:
+                            self.board_row_by_col[target_st] = idx
+                            break
+                    self._set_status(f"Moved #{card_num} -> {target_st}.", "ok")
+                except ITrackError as err:
+                    self._set_status(f"Move failed: {err.message}", "error")
+            return True
+        if key == "<":
+            card = self._current_board_issue()
+            if card is not None and self.board_col_idx > 0:
+                card_num = int(card["number"])
+                target_st = BOARD_STATUS_ORDER[self.board_col_idx - 1]
+                try:
+                    self.store.update_issue(card_num, status=target_st, actor=self.actor)
+                    self.board_col_idx -= 1
+                    self.refresh()
+                    for idx, item in enumerate(self.board_columns.get(target_st) or []):
+                        if int(item["number"]) == card_num:
+                            self.board_row_by_col[target_st] = idx
+                            break
+                    self._set_status(f"Moved #{card_num} -> {target_st}.", "ok")
+                except ITrackError as err:
+                    self._set_status(f"Move failed: {err.message}", "error")
+            return True
+        return False
+
+    def _handle_detail_key(self, key: str) -> bool:
+        if key in ("b", "ESC", "\x1b", "BACKSPACE", "\x7f", "\b"):
+            self.switch_view(self.prev_view if self.prev_view != "detail" else "issues")
+            return True
+        if key in ("j", "DOWN"):
+            self.detail_scroll += 1
+            return True
+        if key in ("k", "UP"):
+            self.detail_scroll = max(0, self.detail_scroll - 1)
+            return True
+        if key == "NPAGE":
+            self.detail_scroll += 10
+            return True
+        if key == "PPAGE":
+            self.detail_scroll = max(0, self.detail_scroll - 10)
+            return True
+        if key == "g":
+            self.detail_scroll = 0
+            return True
+        if self.detail_issue is None or self.selected_issue_number is None:
+            return False
+
+        num = int(self.selected_issue_number)
+        if key == "e":
+            self._start_prompt(
+                "edit_issue",
+                [
+                    ("summary", "New summary (blank=keep)", ""),
+                    ("description", "New description (blank=keep)", ""),
+                    ("issue_type", f"Type ({'/'.join(VALID_ISSUE_TYPES)}, blank=keep)", ""),
+                    ("assignee", "Assignee ('clear' to unassign, blank=keep)", ""),
+                    ("milestone", "Milestone ('clear' to remove, blank=keep)", ""),
+                    ("due_date", "Due YYYY-MM-DD ('clear' to remove, blank=keep)", ""),
+                    ("labels", "Set labels CSV ('clear' to remove, blank=keep)", ""),
+                ],
+            )
+            return True
+        if key == "s":
+            self._start_prompt(
+                "set_status",
+                [("status", f"Status ({'/'.join(VALID_STATUSES)})", str(self.detail_issue["status"]))],
+            )
+            return True
+        if key == "p":
+            self._start_prompt(
+                "set_priority",
+                [("priority", f"Priority ({'/'.join(VALID_PRIORITIES)})", str(self.detail_issue["priority"]))],
+            )
+            return True
+        if key == "T":
+            self._start_prompt(
+                "set_type",
+                [("issue_type", f"Type ({'/'.join(VALID_ISSUE_TYPES)})", str(self.detail_issue["issue_type"]))],
+            )
+            return True
+        if key == "c":
+            try:
+                self.store.claim_issue(num, actor=self.actor, force=False)
+                self.refresh()
+                self._set_status(f"Claimed #{num} as {self.actor}.", "ok")
+            except ITrackError as err:
+                self._set_status(f"Claim failed: {err.message}", "warn")
+            return True
+        if key == "X":
+            try:
+                if self.detail_issue["status"] in ("closed", "canceled"):
+                    self.store.reopen_issue(num, actor=self.actor)
+                    self.refresh()
+                    self._set_status(f"Reopened #{num}.", "ok")
+                else:
+                    self.store.close_issue(num, actor=self.actor)
+                    self.refresh()
+                    self._set_status(f"Closed #{num}.", "ok")
+            except ITrackError as err:
+                self._set_status(f"Transition failed: {err.message}", "error")
+            return True
+        if key == "C":
+            try:
+                cloned = self.store.clone_issue(num, actor=self.actor)
+                self.open_issue(int(cloned["number"]))
+                self._set_status(f"Cloned #{num} -> #{cloned['number']}.", "ok")
+            except ITrackError as err:
+                self._set_status(f"Clone failed: {err.message}", "error")
+            return True
+        if key == "A":
+            try:
+                if self.detail_issue.get("archived"):
+                    self.store.restore_issue(num, actor=self.actor)
+                    self.refresh()
+                    self._set_status(f"Restored #{num} from archive.", "ok")
+                else:
+                    self.store.archive_issue(num, actor=self.actor)
+                    self.refresh()
+                    self._set_status(f"Archived #{num}.", "ok")
+            except ITrackError as err:
+                self._set_status(f"Archive/Restore failed: {err.message}", "error")
+            return True
+        if key == "D":
+            self._start_prompt(
+                "delete_issue",
+                [("confirm", f"Type 'yes' to PERMANENTLY delete issue #{num}", "")],
+            )
+            return True
+        if key == "N":
+            self._start_prompt(
+                "create_subissue",
+                [
+                    ("summary", f"Sub-issue summary under #{num}", ""),
+                    ("description", "Sub-issue description", ""),
+                    ("issue_type", f"Type ({'/'.join(VALID_ISSUE_TYPES)})", "subtask"),
+                    ("priority", f"Priority ({'/'.join(VALID_PRIORITIES)})", "medium"),
+                ],
+            )
+            return True
+        if key == "L":
+            self._start_prompt(
+                "link_add",
+                [
+                    ("relation_type", f"Relation ({'/'.join(VALID_RELATIONSHIP_TYPES)})", "relates_to"),
+                    ("target", "Target issue #N", ""),
+                ],
+            )
+            return True
+        if key == "U":
+            self._start_prompt(
+                "link_remove",
+                [
+                    ("relation_type", f"Relation to remove ({'/'.join(VALID_RELATIONSHIP_TYPES)})", "relates_to"),
+                    ("target", "Target issue #N", ""),
+                ],
+            )
+            return True
+        if key == "d":
+            self.show_detail_graph = not self.show_detail_graph
+            self.refresh()
+            self._set_status(f"Dependency DAG graph: {'SHOWN' if self.show_detail_graph else 'hidden'}.")
+            return True
+        if key == "H":
+            self.show_detail_history = not self.show_detail_history
+            self._set_status(f"Activity history: {'SHOWN' if self.show_detail_history else 'hidden'}.")
+            return True
+        if key == "a":
+            self._start_prompt("add_comment", [("body", f"Comment on #{num}", "")])
+            return True
+        if key == "S":
+            self._start_prompt(
+                "sync_point",
+                [
+                    ("body", f"{SYNC_POINT_MARKER} update on #{num}", ""),
+                    ("release_tag", "Optional release tag (e.g. v1.8.0, blank=auto)", ""),
+                    ("release_status", f"Optional release status ({'/'.join(VALID_RELEASE_STATUSES)}, blank=auto)", ""),
+                ],
+            )
+            return True
+        if key == "E":
+            self._start_prompt(
+                "edit_comment",
+                [
+                    ("comment_id", "Comment ID (e.g. C-1 or 1)", ""),
+                    ("mode", "Mode (edit/append)", "edit"),
+                    ("body", "New or appended body text", ""),
+                ],
+            )
+            return True
+        if key == "z":
+            self._start_prompt(
+                "delete_comment",
+                [
+                    ("comment_id", "Comment ID to delete (e.g. C-1)", ""),
+                    ("confirm", "Type 'yes' to delete comment", ""),
+                ],
+            )
+            return True
+        if key == "F":
+            self._start_prompt(
+                "attach_add",
+                [
+                    ("file_path", f"Local file path to attach to #{num}", ""),
+                    ("description", "Attachment description (optional)", ""),
+                ],
+            )
+            return True
+        if key == "R":
+            self._start_prompt("attach_remove", [("attachment_id", "Attachment ID to remove", "")])
+            return True
+        if key == "K":
+            self._start_prompt(
+                "commit_link",
+                [
+                    ("sha", "Git commit SHA (7-40 hex)", ""),
+                    ("kind", "Link kind (refs/fixes/closes)", "refs"),
+                    ("subject", "Commit subject (blank=auto from git)", ""),
+                ],
+            )
+            return True
+        if key == "+":
+            self._start_prompt("add_checklist", [("title", f"New checklist item for #{num}", "")])
+            return True
+        if key == "-":
+            cl = self.detail_issue.get("checklist") or []
+            if cl:
+                item = cl[self.detail_checklist_idx % len(cl)]
+                try:
+                    self.store.delete_checklist_item(num, int(item["id"]), actor=self.actor)
+                    self.refresh()
+                    self._set_status(f"Removed checklist item #{item['id']}.", "ok")
+                except ITrackError as err:
+                    self._set_status(f"Checklist remove failed: {err.message}", "error")
+            else:
+                self._set_status("No checklist items to remove.", "dim")
+            return True
+        if key == " ":
+            cl = self.detail_issue.get("checklist") or []
+            if cl:
+                item = cl[self.detail_checklist_idx % len(cl)]
+                try:
+                    toggled = self.store.toggle_checklist_item(num, int(item["id"]), actor=self.actor)
+                    self.detail_checklist_idx = (self.detail_checklist_idx + 1) % len(cl)
+                    self.refresh()
+                    mark = "checked" if toggled["completed"] else "unchecked"
+                    self._set_status(f"Checklist item #{toggled['id']} {mark}.", "ok")
+                except ITrackError as err:
+                    self._set_status(f"Checklist toggle failed: {err.message}", "error")
+            else:
+                self._set_status("No checklist items on this issue. Press + to add one.", "dim")
+            return True
+        return False
+
+    def _handle_comments_key(self, key: str) -> bool:
+        items = self.comments_data.get("items") or []
+        total_pages = int(self.comments_data.get("total_pages") or 1)
+        if key in ("j", "DOWN"):
+            if items:
+                self.comments_idx = min(len(items) - 1, self.comments_idx + 1)
+            return True
+        if key in ("k", "UP"):
+            if items:
+                self.comments_idx = max(0, self.comments_idx - 1)
+            return True
+        if key == "[":
+            if self.comments_page > 1:
+                self.comments_page -= 1
+                self.comments_idx = 0
+                self.refresh()
+                self._set_status(f"Comments page {self.comments_page}/{total_pages}.")
+            return True
+        if key == "]":
+            if self.comments_page < total_pages:
+                self.comments_page += 1
+                self.comments_idx = 0
+                self.refresh()
+                self._set_status(f"Comments page {self.comments_page}/{total_pages}.")
+            return True
+        if key == "/":
+            self._start_prompt("comments_search", [("query", "Search comments (blank=clear)", "")])
+            return True
+        if key == "A":
+            self._start_prompt("comments_author", [("author", "Filter comments by author (blank=clear)", "")])
+            return True
+        if key == "o":
+            self.comments_sort_order = "asc" if self.comments_sort_order == "desc" else "desc"
+            self.comments_page = 1
+            self.refresh()
+            self._set_status(f"Comments sort order: {self.comments_sort_order}.")
+            return True
+        if key == "x":
+            self.comments_search = ""
+            self.comments_author = ""
+            self.comments_page = 1
+            self.refresh()
+            self._set_status("Cleared comment filters.", "ok")
+            return True
+        if key in ("ENTER", "\n", "\r"):
+            if items:
+                self.open_issue(int(items[self.comments_idx]["issue_number"]))
+            return True
+        return False
+
+    def _handle_ops_key(self, key: str) -> bool:
+        if key in ("j", "DOWN"):
+            self.ops_scroll += 1
+            return True
+        if key in ("k", "UP"):
+            self.ops_scroll = max(0, self.ops_scroll - 1)
+            return True
+        if key == "NPAGE":
+            self.ops_scroll += 10
+            return True
+        if key == "PPAGE":
+            self.ops_scroll = max(0, self.ops_scroll - 10)
+            return True
+        if key == "g":
+            self.ops_scroll = 0
+            return True
+        if key == "l":
+            self._start_prompt(
+                "label_action",
+                [
+                    ("action", "Label action (create/rename/delete)", "create"),
+                    ("name", "Label name", ""),
+                    ("extra", "Color #RRGGBB (create) or New Name (rename)", "#3b82f6"),
+                ],
+            )
+            return True
+        if key == "v":
+            self._start_prompt(
+                "saved_view_action",
+                [
+                    ("action", "Saved view action (run/create/delete)", "run"),
+                    ("name", "Saved view name", ""),
+                ],
+            )
+            return True
+        if key == "E":
+            self._start_prompt(
+                "export_workspace",
+                [
+                    ("format", f"Export format ({'/'.join(VALID_EXPORT_FORMATS)})", "json"),
+                    ("path", "Output file path", "itrack-export.json"),
+                ],
+            )
+            return True
+        if key == "M":
+            self._start_prompt("import_workspace", [("path", "JSON file path to import", "")])
+            return True
+        if key == "I":
+            try:
+                res = install_repo_onboarding(self.repo_path)
+                self.refresh()
+                acts = res.get("actions") or []
+                self._set_status(f"Onboarding updated ({len(acts)} file(s)).", "ok")
+            except ITrackError as err:
+                self._set_status(f"Onboard skipped: {err.message}", "warn")
+            return True
+        if key == "U":
+            try:
+                res = remove_repo_onboarding(self.repo_path)
+                self.refresh()
+                acts = res.get("actions") or []
+                self._set_status(f"Removed onboarding fence ({len(acts)} file(s)).", "ok")
+            except ITrackError as err:
+                self._set_status(f"Onboard remove failed: {err.message}", "warn")
+            return True
+        if key == "G":
+            try:
+                res = sync_repo_commits(self.store, repo_path=self.repo_path, actor=self.actor)
+                self.refresh()
+                self._set_status(
+                    f"Git sync: linked={res['linked_count']}, skipped={res['skipped_existing']}.",
+                    "ok",
+                )
+            except ITrackError as err:
+                self._set_status(f"Git sync failed: {err.message}", "warn")
+            return True
+        if key == "W":
+            try:
+                st = get_server_status(self.store.data_dir)
+                if st.get("running"):
+                    stop_server(self.store.data_dir)
+                    self.refresh()
+                    self._set_status("Stopped background Web UI server.", "ok")
+                else:
+                    started = start_server(self.store.data_dir, port=0)
+                    self.refresh()
+                    self._set_status(f"Started Web UI server at {started.get('url')}.", "ok")
+            except ITrackError as err:
+                self._set_status(f"Server toggle failed: {err.message}", "warn")
+            return True
+        return False
+
+    # ------------------------------------------------------------------
+    # Rendering (Styled Lines -> Plain Snapshot or Curses Screen)
+    # ------------------------------------------------------------------
+    def _render_header(self, width: int) -> list[_StyledLine]:
+        title = f" iTrack v{VERSION} TUI  |  {self.store.data_dir.name} "
+        tabs: list[str] = []
+        for idx, name in enumerate(VALID_TUI_VIEWS, 1):
+            label = f"{idx}:{name.capitalize()}"
+            tabs.append(f"[{label}]" if name == self.view else f" {label} ")
+        tab_bar = " ".join(tabs)
+        right = " #:Jump  ?:Help  q:Quit "
+        top = _pad(title, max(10, width - len(right))) + right[: max(0, width - max(10, width - len(right)))]
+        return [
+            _StyledLine(_pad(top, width), "header"),
+            _StyledLine(_pad(f" {tab_bar}", width), "tab"),
+            _StyledLine("-" * width, "dim"),
+        ]
+
+    def _render_footer(self, width: int) -> list[_StyledLine]:
+        if self.prompt is not None:
+            prompt_bar = f" INPUT ({self.prompt.step_idx + 1}/{len(self.prompt.steps)}): {self.prompt.current_label} "
+            return [
+                _StyledLine("-" * width, "dim"),
+                _StyledLine(_pad(prompt_bar, width), "header"),
+            ]
+        hints_by_view = {
+            "resume": "j/k:Move  Enter:Open  c:Claim Next  #:Jump  r:Refresh  1-6:Views  ?:Help  q:Quit",
+            "issues": "j/k:Move Enter:Open /:Find f/P/t/L/A/M/u/H:Filter Space:Sel B/D:Bulk n:New V:Views x:Clear",
+            "board": "h/l:Col  j/k:Card  Enter:Open  m/>:Next Col  <:Prev Col  g:GroupBy  r:Refresh  1-6:Views",
+            "detail": "e:Edit s/p/T/c/X C:Clone A:Arch D:Del N:Sub L/U:Link d:DAG a/S/E/z:Cmt +/-/Spc:Chk F/R:Att K:Git H:Log",
+            "comments": "j/k:Move  [/]:Page  /:Search  A:Author  o:Sort  x:Clear  Enter:Open Issue  1-6:Views",
+            "ops": "j/k:Scroll  l:Labels  v:Views  E:Export  M:Import  G:GitSync  I/U:Onboard  W:WebServer",
+        }
+        return [
+            _StyledLine("-" * width, "dim"),
+            _StyledLine(_pad(f" {self.status_message}", width), self.status_level),
+            _StyledLine(_pad(f" {hints_by_view.get(self.view, '')}", width), "dim"),
+        ]
+
+    def _render_help_overlay(self, width: int, body_h: int) -> list[_StyledLine]:
+        out: list[_StyledLine] = [
+            _StyledLine(
+                _pad(
+                    f" iTrack v{VERSION} TUI — 100% CLI/Web UI/TUI Parity ({len(FEATURES_CATALOG)} features) [? or Esc to close]",
+                    width,
+                ),
+                "accent",
+            ),
+            _StyledLine("", "normal"),
+        ]
+        for group, keys, desc in TUI_KEYBINDINGS:
+            row = f"  [{group:<10}]  {keys:<22}  {desc}"
+            out.append(_StyledLine(_pad(row, width), "normal"))
+        out.append(_StyledLine("", "normal"))
+        out.append(
+            _StyledLine(
+                _pad("  Agent tip: pass `itrack.py tui --snapshot --view <V> --json` (or MCP `itrack_tui_snapshot`) when non-interactive.", width),
+                "dim",
+            )
+        )
+        return out[:body_h]
+
+    def _render_resume_body(self, width: int, body_h: int) -> list[_StyledLine]:
+        items = self.resume_data.get("items") or []
+        stats = self.ops_data.get("stats") or {}
+        summary = (
+            f" Active/Resume Items: {len(items)}  |  With {SYNC_POINT_MARKER}: {self.resume_data.get('with_sync_point', 0)}"
+            f"  |  Total Issues: {stats.get('total_issues', 0)}  |  Ready Queue: {stats.get('ready_count', 0)}"
+        )
+        lines: list[_StyledLine] = [_StyledLine(_pad(summary, width), "accent")]
+        if not items:
+            lines.append(_StyledLine("", "normal"))
+            lines.append(_StyledLine(_pad("  No active or [SYNC-POINT] issues right now. Press '2' for Issues or 'c' to claim next ready.", width), "dim"))
+            return lines[:body_h]
+
+        lines.append(
+            _StyledLine(
+                _pad(f" {'ID':<6} {'STATUS':<12} {'PRIO':<8} {'TYPE':<10} {'CHK':<6} {'UPDATED (UTC)':<23} SUMMARY", width),
+                "dim",
+            )
+        )
+        avail = max(1, body_h - len(lines) - 4)
+        start = max(0, self.resume_idx - avail + 1)
+        for idx in range(start, min(len(items), start + avail)):
+            it = items[idx]
+            chk = it.get("checklist_progress") or {}
+            chk_str = f"{chk.get('done', 0)}/{chk.get('total', 0)}" if chk.get("total") else "-"
+            upd = format_timestamp_seconds(it.get("updated_at"))
+            prefix = ">" if idx == self.resume_idx else " "
+            row = (
+                f"{prefix}#{it['number']:<5} {it['status']:<12} {it['priority']:<8} "
+                f"{it['issue_type']:<10} {chk_str:<6} {upd:<23} {it['summary']}"
+            )
+            style = "selected" if idx == self.resume_idx else _status_style(str(it["status"]))
+            lines.append(_StyledLine(_pad(row, width), style))
+
+        cur_item = items[self.resume_idx]
+        sp = cur_item.get("latest_sync_point")
+        lines.append(_StyledLine("-" * width, "dim"))
+        if isinstance(sp, dict):
+            sp_ts = format_timestamp_seconds(sp.get("updated_at") or sp.get("created_at"))
+            sp_hdr = f" Latest {SYNC_POINT_MARKER} on #{cur_item['number']} ({sp.get('display_id')}, {sp.get('author')}, {sp_ts}):"
+            lines.append(_StyledLine(_pad(sp_hdr, width), "accent"))
+            excerpt = " ".join((sp.get("body_text") or "").split())
+            for wline in textwrap.wrap(excerpt, width=max(20, width - 3))[:2]:
+                lines.append(_StyledLine(_pad(f"   {wline}", width), "normal"))
+        else:
+            lines.append(
+                _StyledLine(
+                    _pad(f" Selected #{cur_item['number']} has no {SYNC_POINT_MARKER} yet. Press Enter -> 'S' to post one.", width),
+                    "dim",
+                )
+            )
+        return lines[:body_h]
+
+    def _render_issues_body(self, width: int, body_h: int) -> list[_StyledLine]:
+        f_parts = [
+            f"status={self.status_filter or 'all'}",
+            f"prio={self.priority_filter or 'all'}",
+            f"type={self.type_filter or 'all'}",
+            f"ready={'ON' if self.ready_only else 'off'}",
+            f"sort={self.sort_by}:{self.sort_order}",
+        ]
+        if self.label_filter:
+            f_parts.append(f"label={self.label_filter}")
+        if self.assignee_filter:
+            f_parts.append(f"assignee={self.assignee_filter}")
+        if self.milestone_filter:
+            f_parts.append(f"ms={self.milestone_filter}")
+        if self.include_archived:
+            f_parts.append("archived=ON")
+        if self.search_query:
+            f_parts.append(f'q="{self.search_query}"')
+        if self.active_saved_view_name:
+            f_parts.append(f"view={self.active_saved_view_name}")
+        if self.selected_bulk:
+            f_parts.append(f"sel={len(self.selected_bulk)}")
+        header = f" Issues ({self.issues_total}) | " + " ".join(f_parts)
+        lines: list[_StyledLine] = [
+            _StyledLine(_pad(header, width), "accent"),
+            _StyledLine(
+                _pad(f"  {'ID':<6} {'STATUS':<12} {'PRIO':<8} {'TYPE':<10} {'CHK':<6} {'UPDATED (UTC)':<23} SUMMARY", width),
+                "dim",
+            ),
+        ]
+        if not self.issues_items:
+            lines.append(_StyledLine(_pad("  No issues match the current filters. Press 'x' to clear or 'n' to create one.", width), "dim"))
+            return lines[:body_h]
+
+        avail = max(1, body_h - len(lines))
+        start = max(0, self.issues_idx - avail + 1)
+        for idx in range(start, min(len(self.issues_items), start + avail)):
+            it = self.issues_items[idx]
+            num = int(it["number"])
+            chk = it.get("checklist_progress") or {}
+            chk_str = f"{chk.get('done', 0)}/{chk.get('total', 0)}" if chk.get("total") else "-"
+            upd = format_timestamp_seconds(it.get("updated_at"))
+            prefix = ">" if idx == self.issues_idx else " "
+            sel_mark = "*" if num in self.selected_bulk else " "
+            arch_tag = " [ARCH]" if it.get("archived") else ""
+            row = (
+                f"{prefix}{sel_mark}#{num:<5} {it['status']:<12} {it['priority']:<8} "
+                f"{it['issue_type']:<10} {chk_str:<6} {upd:<23} {it['summary']}{arch_tag}"
+            )
+            style = "selected" if idx == self.issues_idx else _status_style(str(it["status"]))
+            lines.append(_StyledLine(_pad(row, width), style))
+        return lines[:body_h]
+
+    def _render_board_body(self, width: int, body_h: int) -> list[_StyledLine]:
+        min_col_w = 22
+        visible_cols = max(1, min(len(BOARD_STATUS_ORDER), width // min_col_w))
+        start_col = max(0, min(self.board_col_idx - visible_cols + 1, len(BOARD_STATUS_ORDER) - visible_cols))
+        end_col = start_col + visible_cols
+        shown_statuses = BOARD_STATUS_ORDER[start_col:end_col]
+        col_w = max(14, (width - (visible_cols - 1)) // visible_cols)
+
+        swim_str = f"  |  Group-By: {self.board_group_by}" if self.board_group_by else ""
+        info = (
+            f" Kanban Board  |  Active Column: {BOARD_STATUS_ORDER[self.board_col_idx].upper()} "
+            f"({self.board_col_idx + 1}/{len(BOARD_STATUS_ORDER)})  |  Cols {start_col + 1}-{end_col}{swim_str}"
+        )
+        lines: list[_StyledLine] = [_StyledLine(_pad(info, width), "accent")]
+
+        hdr_cells: list[str] = []
+        for idx, st in enumerate(shown_statuses, start_col):
+            cnt = len(self.board_columns.get(st) or [])
+            marker = "*" if idx == self.board_col_idx else " "
+            hdr_cells.append(_pad(f"{marker}{st.upper()} ({cnt})", col_w))
+        lines.append(_StyledLine("|".join(hdr_cells)[:width], "tab"))
+
+        avail_rows = max(1, body_h - len(lines))
+        for r in range(avail_rows):
+            row_cells: list[str] = []
+            has_selected_in_row = False
+            for idx, st in enumerate(shown_statuses, start_col):
+                cards = self.board_columns.get(st) or []
+                if r < len(cards):
+                    card = cards[r]
+                    is_sel = idx == self.board_col_idx and r == self.board_row_by_col.get(st, 0)
+                    if is_sel:
+                        has_selected_in_row = True
+                    p_tag = str(card.get("priority") or "")[:1].upper()
+                    mark = ">" if is_sel else " "
+                    lane_suffix = ""
+                    if self.board_group_by == "milestone" and card.get("milestone"):
+                        lane_suffix = f" ({card['milestone']})"
+                    elif self.board_group_by == "assignee" and card.get("assignee"):
+                        lane_suffix = f" (@{card['assignee']})"
+                    txt = f"{mark}#{card['number']} [{p_tag}] {card['summary']}{lane_suffix}"
+                    row_cells.append(_pad(txt, col_w))
+                else:
+                    row_cells.append(" " * col_w)
+            line_txt = "|".join(row_cells)[:width]
+            lines.append(_StyledLine(_pad(line_txt, width), "selected" if has_selected_in_row else "normal"))
+        return lines[:body_h]
+
+    def _build_detail_lines(self, width: int) -> list[_StyledLine]:
+        if self.detail_issue is None:
+            return [
+                _StyledLine(_pad(" No issue selected. Switch to 1:Resume, 2:Issues, or 3:Board and press Enter, or press # to jump.", width), "dim")
+            ]
+        iss = self.detail_issue
+        wrap_w = max(24, width - 4)
+        out: list[_StyledLine] = []
+        arch_badge = " [ARCHIVED]" if iss.get("archived") else ""
+        out.append(_StyledLine(_pad(f" #{iss['number']} — {iss['summary']}{arch_badge}", width), "accent"))
+        meta1 = (
+            f" Status: {iss['status']}  |  Priority: {iss['priority']}  |  Type: {iss['issue_type']}"
+            f"  |  Assignee: {iss.get('assignee') or '-'}  |  Claimed: {iss.get('claimed_by') or '-'}"
+        )
+        out.append(_StyledLine(_pad(meta1, width), _status_style(str(iss["status"]))))
+        labels_str = ", ".join(iss.get("labels") or []) or "-"
+        parent_str = f"#{iss['parent_number']}" if iss.get("parent_number") else "-"
+        meta2 = (
+            f" Labels: {labels_str}  |  Parent: {parent_str}  |  Milestone: {iss.get('milestone') or '-'}"
+            f"  |  Due: {iss.get('due_date') or '-'}"
+        )
+        out.append(_StyledLine(_pad(meta2, width), "dim"))
+        ts_line = (
+            f" Created: {format_timestamp_seconds(iss.get('created_at'))}"
+            f"  |  Updated: {format_timestamp_seconds(iss.get('updated_at'))}"
+            f"  |  Closed: {format_timestamp_seconds(iss.get('closed_at'))}"
+        )
+        out.append(_StyledLine(_pad(ts_line, width), "dim"))
+        out.append(_StyledLine("", "normal"))
+
+        # Description
+        out.append(_StyledLine(_pad(" Description:  (e:Edit)", width), "tab"))
+        rendered_desc = render_rich_html_for_cli(
+            iss.get("description") or "",
+            media_items=iss.get("description_images") or [],
+            display_mode="cli",
+        )
+        for para in rendered_desc.splitlines() or ["(empty)"]:
+            for wline in textwrap.wrap(para, width=wrap_w) or [""]:
+                out.append(_StyledLine(_pad(f"   {wline}", width), "normal"))
+
+        # Checklist
+        cl = iss.get("checklist") or []
+        prog = iss.get("checklist_progress") or {}
+        out.append(_StyledLine("", "normal"))
+        out.append(
+            _StyledLine(
+                _pad(f" Acceptance Checklist ({prog.get('done', 0)}/{prog.get('total', 0)}):  (+:Add  Space:Toggle  -:Remove)", width),
+                "tab",
+            )
+        )
+        if not cl:
+            out.append(_StyledLine(_pad("   (none — press '+' to add an item)", width), "dim"))
+        else:
+            for idx, item in enumerate(cl):
+                box = "[x]" if item.get("completed") else "[ ]"
+                ptr = ">" if idx == self.detail_checklist_idx else " "
+                out.append(
+                    _StyledLine(
+                        _pad(f"  {ptr}{box} (#{item['id']}) {item['title']}", width),
+                        "ok" if item.get("completed") else "normal",
+                    )
+                )
+
+        # Sub-issues & Relationships
+        subissues = iss.get("subissues") or []
+        rels = iss.get("relationships") or []
+        if subissues:
+            out.append(_StyledLine("", "normal"))
+            out.append(_StyledLine(_pad(f" Sub-issues ({len(subissues)}):  (N:Add sub-issue)", width), "tab"))
+            for sub in subissues:
+                out.append(
+                    _StyledLine(
+                        _pad(f"   #{sub['number']} [{sub['status']}] ({sub['issue_type']}) {sub['summary']}", width),
+                        _status_style(str(sub["status"])),
+                    )
+                )
+        if rels:
+            out.append(_StyledLine("", "normal"))
+            out.append(_StyledLine(_pad(f" Relationships ({len(rels)}):  (L:Add  U:Remove  d:DAG)", width), "tab"))
+            for rel in rels:
+                out.append(
+                    _StyledLine(
+                        _pad(
+                            f"   {rel['relation_type']} -> #{rel['target_number']} [{rel.get('target_status', '?')}] {rel.get('target_summary', '')}",
+                            width,
+                        ),
+                        "normal",
+                    )
+                )
+
+        # Optional Dependency DAG Graph (toggled with `d`)
+        if self.show_detail_graph and self.detail_graph_data:
+            g = self.detail_graph_data
+            nodes = g.get("nodes") or []
+            up = [n for n in nodes if int(n.get("layer") or 0) < 0]
+            down = [n for n in nodes if int(n.get("layer") or 0) > 0]
+            out.append(_StyledLine("", "normal"))
+            out.append(_StyledLine(_pad(f" Dependency DAG Graph ({g.get('node_count', len(nodes))} nodes, {g.get('edge_count', 0)} edges) (d to hide):", width), "tab"))
+            out.append(_StyledLine(_pad(f"   Upstream blockers  ({len(up)}): " + (", ".join(f"#{n['number']}[{n['status']}]" for n in up) or "none"), width), "normal"))
+            out.append(_StyledLine(_pad(f"   Downstream blocked ({len(down)}): " + (", ".join(f"#{n['number']}[{n['status']}]" for n in down) or "none"), width), "normal"))
+
+        # Attachments
+        attachments = iss.get("attachments") or []
+        if attachments:
+            out.append(_StyledLine("", "normal"))
+            out.append(_StyledLine(_pad(f" Attachments ({len(attachments)}):  (F:Attach  R:Remove)", width), "tab"))
+            for att in attachments:
+                out.append(
+                    _StyledLine(
+                        _pad(
+                            f"   [#{att['id']}] {att['filename']} ({_format_bytes(int(att.get('size_bytes') or 0))}, {att.get('mime_type', '')}) -> {att.get('local_path') or ''}",
+                            width,
+                        ),
+                        "normal",
+                    )
+                )
+
+        # Linked Git Commits
+        commits = iss.get("commits") or []
+        if commits:
+            out.append(_StyledLine("", "normal"))
+            out.append(_StyledLine(_pad(f" Linked Commits ({len(commits)}):  (K:Link SHA)", width), "tab"))
+            for cm in commits:
+                cts = format_timestamp_seconds(cm.get("committed_at") or cm.get("created_at"))
+                out.append(
+                    _StyledLine(
+                        _pad(f"   {cm['short_sha']} ({cm['link_kind']}) {cm['subject']} [{cts}]", width),
+                        "normal",
+                    )
+                )
+
+        # Comments
+        comments = iss.get("comments") or []
+        out.append(_StyledLine("", "normal"))
+        out.append(_StyledLine(_pad(f" Comments ({len(comments)}):  (a:Add  S:[SYNC-POINT]  E:Edit/Append  z:Delete)", width), "tab"))
+        if not comments:
+            out.append(_StyledLine(_pad("   (no comments yet — press 'a' to add or 'S' for [SYNC-POINT])", width), "dim"))
+        else:
+            for cmt in comments:
+                cts = format_timestamp_seconds(cmt.get("updated_at") or cmt.get("created_at"))
+                badges: list[str] = []
+                if cmt.get("commit_sha"):
+                    badges.append(f"git:{str(cmt['commit_sha'])[:7]}")
+                if cmt.get("release_tag"):
+                    badges.append(f"rel:{cmt['release_tag']}({cmt.get('release_status') or 'tagged'})")
+                badge_str = ("  [" + " | ".join(badges) + "]") if badges else ""
+                is_sp = SYNC_POINT_MARKER.lower() in (cmt.get("body_text") or "").lower()
+                out.append(
+                    _StyledLine(
+                        _pad(f"   [{cmt['display_id']}] {cmt['author']} @ {cts}{badge_str}", width),
+                        "accent" if is_sp else "dim",
+                    )
+                )
+                cbody = render_rich_html_for_cli(
+                    cmt.get("body") or "",
+                    media_items=cmt.get("images") or [],
+                    display_mode="cli",
+                )
+                for para in cbody.splitlines() or [""]:
+                    for wline in textwrap.wrap(para, width=max(20, wrap_w - 2)) or [""]:
+                        out.append(_StyledLine(_pad(f"     {wline}", width), "normal"))
+
+        # Optional Activity Audit Log (toggled with `H`)
+        if self.show_detail_history:
+            acts = iss.get("activity") or []
+            out.append(_StyledLine("", "normal"))
+            out.append(_StyledLine(_pad(f" Activity Audit Log ({len(acts)}) (H to hide):", width), "tab"))
+            for act in acts[-15:]:
+                ats = format_timestamp_seconds(act.get("created_at"))
+                out.append(
+                    _StyledLine(
+                        _pad(f"   [{ats}] {act.get('actor')} — {act.get('summary')}", width),
+                        "dim",
+                    )
+                )
+
+        return out
+
+    def _render_detail_body(self, width: int, body_h: int) -> list[_StyledLine]:
+        all_lines = self._build_detail_lines(width)
+        max_scroll = max(0, len(all_lines) - body_h)
+        self.detail_scroll = max(0, min(self.detail_scroll, max_scroll))
+        return all_lines[self.detail_scroll : self.detail_scroll + body_h]
+
+    def _render_comments_body(self, width: int, body_h: int) -> list[_StyledLine]:
+        data = self.comments_data
+        items = data.get("items") or []
+        total = int(data.get("total") or 0)
+        page = int(data.get("page") or 1)
+        total_pages = int(data.get("total_pages") or 1)
+        f_parts = [f"page={page}/{total_pages}", f"sort={self.comments_sort_order}"]
+        if self.comments_author:
+            f_parts.append(f"author={self.comments_author}")
+        if self.comments_search:
+            f_parts.append(f'q="{self.comments_search}"')
+        lines: list[_StyledLine] = [
+            _StyledLine(_pad(f" Workspace Comments ({total})  |  " + "  ".join(f_parts), width), "accent"),
+            _StyledLine(
+                _pad(f" {'C-ID':<7} {'ISSUE':<7} {'STATUS':<12} {'AUTHOR':<12} {'UPDATED (UTC)':<23} EXCERPT", width),
+                "dim",
+            ),
+        ]
+        if not items:
+            lines.append(_StyledLine(_pad("  No comments match the current filter. Press 'x' to clear.", width), "dim"))
+            return lines[:body_h]
+
+        avail = max(1, body_h - len(lines))
+        start = max(0, self.comments_idx - avail + 1)
+        for idx in range(start, min(len(items), start + avail)):
+            cm = items[idx]
+            prefix = ">" if idx == self.comments_idx else " "
+            upd = format_timestamp_seconds(cm.get("updated_at") or cm.get("created_at"))
+            excerpt = " ".join((cm.get("body_text") or "").split())
+            rel_tag = f" [{cm['release_tag']}]" if cm.get("release_tag") else ""
+            row = (
+                f"{prefix}{cm['display_id']:<6} #{cm['issue_number']:<6} {str(cm.get('issue_status') or '-'):<12} "
+                f"{str(cm.get('author') or '-'):<12} {upd:<23} {excerpt}{rel_tag}"
+            )
+            style = "selected" if idx == self.comments_idx else "normal"
+            lines.append(_StyledLine(_pad(row, width), style))
+        return lines[:body_h]
+
+    def _render_ops_body(self, width: int, body_h: int) -> list[_StyledLine]:
+        ops = self.ops_data
+        stats = ops.get("stats") or {}
+        milestones = ops.get("milestones") or []
+        labels = ops.get("labels") or []
+        saved_views = ops.get("saved_views") or []
+        recent_events = ops.get("recent_events") or []
+        onboard = ops.get("onboard") or {}
+        git_head = ops.get("git_head") or {}
+        git_hook = ops.get("git_hook") or {}
+        server = ops.get("server") or {}
+
+        lines: list[_StyledLine] = [
+            _StyledLine(_pad(" Workspace Operations & Health Overview", width), "accent"),
+            _StyledLine("", "normal"),
+            _StyledLine(_pad(" [Storage, Provenance & Server]  (W:Start/Stop Web Server  E:Export  M:Import)", width), "tab"),
+            _StyledLine(_pad(f"   Data Dir   : {self.store.data_dir}", width), "normal"),
+            _StyledLine(
+                _pad(
+                    f"   SQLite DB  : {_format_bytes(int(ops.get('db_size_bytes') or 0))}  |  "
+                    f"Assets: {ops.get('asset_count', 0)} file(s) ({_format_bytes(int(ops.get('asset_bytes') or 0))})"
+                    f"  |  Features: {ops.get('features_count', 0)}  |  MCP Tools: {ops.get('mcp_tools_count', 0)}",
+                    width,
+                ),
+                "normal",
+            ),
+            _StyledLine(
+                _pad(
+                    f"   Web Server : {'RUNNING ' + str(server.get('url') or '') + ' (PID ' + str(server.get('pid') or '') + ')' if server.get('running') else 'stopped'}",
+                    width,
+                ),
+                "ok" if server.get("running") else "dim",
+            ),
+            _StyledLine("", "normal"),
+            _StyledLine(_pad(" [Workspace Pulse Stats & Milestones]", width), "tab"),
+            _StyledLine(
+                _pad(
+                    f"   Total: {stats.get('total_issues', 0)}  |  Ready: {stats.get('ready_count', 0)}  |  "
+                    f"Blocked: {stats.get('blocked_count', 0)}  |  Archived: {stats.get('archived_count', 0)}",
+                    width,
+                ),
+                "normal",
+            ),
+            _StyledLine(
+                _pad(
+                    f"   Checklists: {(stats.get('checklist_summary') or {}).get('completed', 0)}/"
+                    f"{(stats.get('checklist_summary') or {}).get('total', 0)} "
+                    f"({(stats.get('checklist_summary') or {}).get('completion_pct', 0)}%)"
+                    f"  |  Avg Lead (h): {stats.get('avg_lead_time_hours')}  |  Avg Cycle (h): {stats.get('avg_cycle_time_hours')}",
+                    width,
+                ),
+                "normal",
+            ),
+        ]
+        if milestones:
+            ms_str = ", ".join(f"{m['milestone']}({m.get('completed_issues', 0)}/{m.get('total', 0)})" for m in milestones[:6])
+            lines.append(_StyledLine(_pad(f"   Milestones : {ms_str}", width), "normal"))
+
+        lines.append(_StyledLine("", "normal"))
+        lines.append(_StyledLine(_pad(f" [Labels ({len(labels)}) & Saved Views ({len(saved_views)})]  (l:Labels Mgr  v:Views Mgr)", width), "tab"))
+        lbl_str = ", ".join(f"{lb['name']}({lb.get('issue_count', 0)})" for lb in labels[:8]) or "(none)"
+        vw_str = ", ".join(f"{sv['name']}[{sv['view_mode']}]" for sv in saved_views[:6]) or "(none)"
+        lines.append(_StyledLine(_pad(f"   Labels     : {lbl_str}", width), "normal"))
+        lines.append(_StyledLine(_pad(f"   Saved Views: {vw_str}", width), "normal"))
+
+        lines.append(_StyledLine("", "normal"))
+        lines.append(_StyledLine(_pad(" [Git Traceability & Post-Commit Hook]  (G:Run git-sync)", width), "tab"))
+        lines.append(
+            _StyledLine(
+                _pad(
+                    f"   HEAD       : {git_head.get('short_sha') or '-'} on {git_head.get('git_branch') or '-'} "
+                    f"(tag={git_head.get('release_tag') or '-'}, status={git_head.get('release_status') or '-'})",
+                    width,
+                ),
+                "normal",
+            )
+        )
+        lines.append(
+            _StyledLine(
+                _pad(
+                    f"   Git Hook   : {'INSTALLED' if git_hook.get('installed') else 'not installed'}",
+                    width,
+                ),
+                "ok" if git_hook.get("installed") else "warn",
+            )
+        )
+        lines.append(_StyledLine("", "normal"))
+        lines.append(_StyledLine(_pad(" [Two-Mode Repo Onboarding]  (I:Install/Refresh  U:Remove fence)", width), "tab"))
+        ob_files = onboard.get("files") or []
+        if ob_files:
+            for entry in ob_files:
+                has_blk = bool(entry.get("has_fenced_block"))
+                up_to_date = bool(entry.get("up_to_date"))
+                if has_blk and up_to_date:
+                    st_lbl = "INSTALLED (up to date)"
+                    st_style = "ok"
+                elif has_blk:
+                    st_lbl = "INSTALLED (outdated)"
+                    st_style = "warn"
+                elif entry.get("exists"):
+                    st_lbl = "present (no fence)"
+                    st_style = "warn"
+                else:
+                    st_lbl = "missing"
+                    st_style = "warn"
+                lines.append(
+                    _StyledLine(
+                        _pad(f"   {entry.get('file', '?'):<34} : {st_lbl}", width),
+                        st_style,
+                    )
+                )
+        else:
+            lines.append(_StyledLine(_pad("   (no onboarding status available)", width), "dim"))
+
+        if recent_events:
+            lines.append(_StyledLine("", "normal"))
+            lines.append(_StyledLine(_pad(f" [Recent Workspace Events ({len(recent_events)})]", width), "tab"))
+            for ev in recent_events:
+                ets = format_timestamp_seconds(ev.get("created_at"))
+                lines.append(_StyledLine(_pad(f"   [{ets}] {ev.get('event_type')}: {ev.get('summary')}", width), "dim"))
+
+        max_scroll = max(0, len(lines) - body_h)
+        self.ops_scroll = max(0, min(self.ops_scroll, max_scroll))
+        return lines[self.ops_scroll : self.ops_scroll + body_h]
+
+    def render_styled_lines(self, width: int = 120, height: int = 36) -> list[_StyledLine]:
+        """Render the complete screen buffer as `height` styled lines of width `width`."""
+        w = max(40, int(width))
+        h = max(12, int(height))
+        header = self._render_header(w)
+        footer = self._render_footer(w)
+        body_h = max(1, h - len(header) - len(footer))
+
+        if self.show_help:
+            body = self._render_help_overlay(w, body_h)
+        elif self.view == "resume":
+            body = self._render_resume_body(w, body_h)
+        elif self.view == "issues":
+            body = self._render_issues_body(w, body_h)
+        elif self.view == "board":
+            body = self._render_board_body(w, body_h)
+        elif self.view == "detail":
+            body = self._render_detail_body(w, body_h)
+        elif self.view == "comments":
+            body = self._render_comments_body(w, body_h)
+        else:
+            body = self._render_ops_body(w, body_h)
+
+        while len(body) < body_h:
+            body.append(_StyledLine(" " * w, "normal"))
+        return [*header, *body[:body_h], *footer]
+
+    def render_lines(self, width: int = 120, height: int = 36) -> list[str]:
+        """Return plain text lines representing the current TUI screen."""
+        return [line.text for line in self.render_styled_lines(width=width, height=height)]
+
+    def snapshot_payload(self, width: int = 120, height: int = 36) -> dict[str, Any]:
+        """Return deterministic JSON-serializable snapshot of the current TUI view."""
+        lines = self.render_lines(width=width, height=height)
+        return {
+            "ok": True,
+            "mode": "snapshot",
+            "view": self.view,
+            "available_views": list(VALID_TUI_VIEWS),
+            "width": max(40, int(width)),
+            "height": max(12, int(height)),
+            "selected_issue": self.selected_issue_number,
+            "status_message": self.status_message,
+            "counts": {
+                "resume_items": len(self.resume_data.get("items") or []),
+                "issues_total": self.issues_total,
+                "comments_total": int(self.comments_data.get("total") or 0),
+                "board_columns": {st: len(self.board_columns.get(st) or []) for st in BOARD_STATUS_ORDER},
+            },
+            "keybindings": [
+                {"group": g, "keys": k, "description": d} for g, k, d in TUI_KEYBINDINGS
+            ],
+            "lines": lines,
+            "text": "\n".join(lines),
+        }
+
+
+def render_tui_snapshot(
+    store: IssueStore,
+    *,
+    view: str = DEFAULT_TUI_VIEW,
+    issue_number: int | str | None = None,
+    width: int = 120,
+    height: int = 36,
+    actor: str = "tui",
+    repo_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Render a non-interactive TUI snapshot for CI, scripts, or agent inspection."""
+    if isinstance(width, bool) or not isinstance(width, int) or width < 40 or width > 400:
+        raise ValidationError("--width must be an integer between 40 and 400.")
+    if isinstance(height, bool) or not isinstance(height, int) or height < 12 or height > 200:
+        raise ValidationError("--height must be an integer between 12 and 200.")
+    ctrl = TuiController(
+        store,
+        initial_view=view,
+        issue_number=issue_number,
+        actor=actor,
+        repo_path=repo_path,
+    )
+    return ctrl.snapshot_payload(width=width, height=height)
+
+
+def _decode_curses_key(ch: int, curses_mod: Any) -> str | None:
+    if ch == -1:
+        return None
+    special = {
+        curses_mod.KEY_UP: "UP",
+        curses_mod.KEY_DOWN: "DOWN",
+        curses_mod.KEY_LEFT: "LEFT",
+        curses_mod.KEY_RIGHT: "RIGHT",
+        curses_mod.KEY_PPAGE: "PPAGE",
+        curses_mod.KEY_NPAGE: "NPAGE",
+        curses_mod.KEY_BACKSPACE: "BACKSPACE",
+        curses_mod.KEY_BTAB: "BTAB",
+        curses_mod.KEY_ENTER: "ENTER",
+    }
+    if ch in special:
+        return special[ch]
+    if ch in (10, 13):
+        return "ENTER"
+    if ch == 27:
+        return "ESC"
+    if ch == 9:
+        return "TAB"
+    if ch in (8, 127):
+        return "BACKSPACE"
+    if 32 <= ch <= 126:
+        return chr(ch)
+    return None
+
+
+def run_curses_tui(
+    store: IssueStore,
+    *,
+    initial_view: str = DEFAULT_TUI_VIEW,
+    issue_number: int | str | None = None,
+    actor: str = "tui",
+    repo_path: str | Path | None = None,
+) -> int:
+    """Launch the interactive stdlib curses TUI. Requires an interactive TTY."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise ValidationError(
+            "Interactive `itrack.py tui` requires a TTY terminal. "
+            "Pass `--snapshot [--view resume|issues|board|detail|comments|ops] [--json]` for non-interactive rendering, "
+            "or use headless CLI commands (`list`, `show`, `resume`, `board`, `context`) with `--json`.",
+            code="non_interactive_tty",
+        )
+    try:
+        import curses
+    except ImportError as exc:  # pragma: no cover - platform without curses
+        raise ValidationError(
+            f"Python `curses` module is not available on this platform ({exc}). "
+            "Use `--snapshot` or the Web UI (`itrack.py server start`) instead.",
+            code="curses_unavailable",
+        ) from exc
+
+    ctrl = TuiController(
+        store,
+        initial_view=initial_view,
+        issue_number=issue_number,
+        actor=actor,
+        repo_path=repo_path,
+    )
+
+    def _main(stdscr: Any) -> None:  # pragma: no cover - interactive terminal loop
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        stdscr.keypad(True)
+        stdscr.timeout(250)
+
+        attrs: dict[str, int] = {
+            "normal": curses.A_NORMAL,
+            "header": curses.A_REVERSE | curses.A_BOLD,
+            "tab": curses.A_BOLD,
+            "selected": curses.A_REVERSE,
+            "dim": curses.A_DIM,
+            "ok": curses.A_BOLD,
+            "warn": curses.A_BOLD,
+            "error": curses.A_BOLD,
+            "accent": curses.A_BOLD,
+        }
+        if curses.has_colors():
+            try:
+                curses.start_color()
+                curses.use_default_colors()
+                curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_CYAN)     # header
+                curses.init_pair(2, curses.COLOR_CYAN, -1)                     # accent / tab
+                curses.init_pair(3, curses.COLOR_GREEN, -1)                    # ok
+                curses.init_pair(4, curses.COLOR_YELLOW, -1)                   # warn
+                curses.init_pair(5, curses.COLOR_RED, -1)                      # error
+                curses.init_pair(6, curses.COLOR_BLACK, curses.COLOR_WHITE)    # selected
+                attrs["header"] = curses.color_pair(1) | curses.A_BOLD
+                attrs["tab"] = curses.color_pair(2) | curses.A_BOLD
+                attrs["accent"] = curses.color_pair(2) | curses.A_BOLD
+                attrs["ok"] = curses.color_pair(3) | curses.A_BOLD
+                attrs["warn"] = curses.color_pair(4) | curses.A_BOLD
+                attrs["error"] = curses.color_pair(5) | curses.A_BOLD
+                attrs["selected"] = curses.color_pair(6) | curses.A_BOLD
+            except curses.error:
+                pass
+
+        while not ctrl.should_quit:
+            h, w = stdscr.getmaxyx()
+            stdscr.erase()
+            styled_lines = ctrl.render_styled_lines(width=max(40, w), height=max(12, h))
+            for row_idx, sline in enumerate(styled_lines[:h]):
+                attr = attrs.get(sline.style, curses.A_NORMAL)
+                try:
+                    text = sline.text[: max(0, w - 1)] if row_idx == h - 1 else sline.text[:w]
+                    stdscr.addnstr(row_idx, 0, text, max(0, len(text)), attr)
+                except curses.error:
+                    pass
+            stdscr.refresh()
+            ch = stdscr.getch()
+            if ch == curses.KEY_RESIZE:
+                continue
+            decoded = _decode_curses_key(ch, curses)
+            if decoded is not None:
+                ctrl.handle_key(decoded)
+
+    curses.wrapper(_main)
+    return 0

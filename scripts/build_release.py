@@ -382,6 +382,16 @@ def verify_release_bundle(zip_path: Path, egg_filename: str) -> None:
                 assert ".egg/itrack.py" not in hook_text, f"Broken .egg path in post-commit hook: {hook_text}"
                 assert str(Path(itrack_cli).resolve()) in hook_text, f"Expected real itrack.py path in hook: {hook_text}"
 
+                r_tui = subprocess.run(
+                    [*runner, itrack_cli, "tui", "--snapshot", "--view", "resume", "--width", "100", "--height", "22", "--json"],
+                    cwd=str(work_dir),
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                tui_snap = json.loads(r_tui.stdout)
+                assert tui_snap["ok"] is True and tui_snap["view"] == "resume" and len(tui_snap["lines"]) == 22
+
         # Verify background server lifecycle if fastapi, python-multipart & uvicorn are installed in sys.executable
         has_server_deps = subprocess.run(
             [sys.executable, "-c", "import fastapi, multipart, uvicorn"],
@@ -468,10 +478,13 @@ A self-contained, drop-in issue tracker designed for **both AI agents and humans
    ```
 
 ### What's New in v{version}
-- **Universal Default Multi-IDE Onboarding Coverage (Fixes #18):**
-  - Expanded `DEFAULT_ONBOARD_FILES` from `("AGENTS.md", "CLAUDE.md")` to `("AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md", "GEMINI.md")` so running `itrack.py onboard install` (CLI, REST API, MCP, or Web UI) automatically configures Continuation Mode for Antigravity, Claude Code, Codex, OpenCode, Windsurf, GitHub Copilot, and Gemini CLI out-of-the-box without needing extra `--files` flags.
-  - Updated CLI help, MCP manifest descriptions, `--options`, `--self-learn`, `README.md`, `INSTALLATION-INSTRUCTIONS.md`, and compiled `.egg` release verification checks accordingly.
-- **Includes everything from v1.7.0:** Multi-VCS post-release extreme traceability (`GitHub`, `GitLab` incl. nested subgroups/self-hosted, `Bitbucket`, `Codeberg/Gitea/Forgejo`) with Web UI `commit_url`/`release_url` inputs, plus full agent discretion over issue types and epic/story/sub-issue/subtask decomposition.
+- **Zero-Dependency Interactive Terminal TUI with 100% CLI ↔ Web GUI ↔ TUI Three-Way Parity (Fixes #25):**
+  - Added `itrack_core/tui.py` — a 100% stdlib `curses` interactive Terminal UI (`itrack.py tui`) with **6 full-parity views** (`1:Resume`, `2:Issues`, `3:Board`, `4:Detail`, `5:Comments`, `6:Ops`) covering all 20 iTrack feature areas (full CRUD, multi-field filters & FTS5 search, Saved Views, Bulk update/delete, Kanban column moves & swimlanes, sub-issues, relationships & dependency DAG, checklists, attachments, comments add/edit/append/`[SYNC-POINT]`/delete, activity audit log, labels manager, milestones, git-sync & commit linking, JSON/CSV/Markdown export & JSON import, Two-Mode repo onboarding, and Web UI server start/stop) without requiring any external packages or running an HTTP server.
+  - Added deterministic non-interactive `--snapshot [--view ...] [--issue N] [--width W] [--height H] [--json]` mode (plus `non_interactive_tty` safety guard so autonomous agent shells never hang on a TTY), REST endpoint `GET /api/tui/snapshot`, MCP tool `itrack_tui_snapshot`, and a live Terminal TUI snapshot preview card in the Web UI Features/Help modal.
+- **Complete `--self-learn`, `--options` & Stricter Triage-First Pause Instructions:**
+  - Documented comprehensive agent instructions for the Terminal TUI (all 6 views, keybindings, `--snapshot` vs interactive TTY rules, MCP/REST parity) in `--self-learn`, `--options`, `onboarding.py`, `README.md`, and `INSTALLATION-INSTRUCTIONS.md`.
+  - Tightened `triage_first_wait_for_go_ahead` across `--self-learn` and Continuation Mode onboarding so agents never misread imperative prompts (*"build out X"*, *"implement Y"*) as permission to skip logging tickets and pausing for explicit go-ahead.
+- **Includes everything from v1.7.1:** Universal 4-file default multi-IDE onboarding (`AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, `GEMINI.md`), multi-VCS post-release extreme traceability, and full agent discretion over agile hierarchy types.
 
 ### Highlights
 - **Precompiled `.egg` Core:** `itrack_core` is compiled to sourceless `.pyc` bytecode inside `{egg_filename}` and loaded automatically by `itrack.py` and `itrack-server.py` via `zipimport`.

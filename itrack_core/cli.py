@@ -38,6 +38,7 @@ from itrack_core.git_tracker import (
 from itrack_core.mcp_server import get_mcp_tools_manifest, run_mcp_stdio_server
 from itrack_core.models import (
     DEFAULT_DISPLAY_MODE,
+    DEFAULT_TUI_VIEW,
     FEATURES_CATALOG,
     ITrackError,
     NotFoundError,
@@ -46,6 +47,7 @@ from itrack_core.models import (
     VALID_EXPORT_FORMATS,
     VALID_ISSUE_TYPES,
     VALID_STATUSES,
+    VALID_TUI_VIEWS,
     VERSION,
     ValidationError,
     format_timestamp_seconds,
@@ -84,6 +86,7 @@ from itrack_core.storage import (
     init_workspace,
     resolve_data_dir,
 )
+from itrack_core.tui import render_tui_snapshot, run_curses_tui
 
 
 def _parse_unique_attachment_ids(raw_ids: Sequence[str] | None) -> list[int]:
@@ -930,6 +933,28 @@ def build_parser() -> _ITrackArgumentParser:
     p_mcp = subparsers.add_parser("mcp", parents=[global_parent], help="Start zero-dependency stdio JSON-RPC 2.0 MCP server (or inspect --manifest).")
     p_mcp.add_argument("--manifest", action="store_true", help="Print MCP tool manifest and exit.")
     p_mcp.set_defaults(_handler="mcp")
+
+    p_tui = subparsers.add_parser(
+        "tui",
+        parents=[global_parent],
+        help="Launch zero-dependency stdlib curses Terminal UI (or render a non-interactive --snapshot).",
+    )
+    p_tui.add_argument(
+        "--view",
+        default=DEFAULT_TUI_VIEW,
+        choices=list(VALID_TUI_VIEWS),
+        help="Initial TUI view (resume|issues|board|detail|comments|ops, default: resume).",
+    )
+    p_tui.add_argument("--issue", default=None, help="Optional issue number to open directly in Detail view.")
+    p_tui.add_argument(
+        "--snapshot",
+        action="store_true",
+        help="Render a single non-interactive screen snapshot (safe for pipes, CI, and AI agents) instead of launching curses.",
+    )
+    p_tui.add_argument("--width", type=int, default=120, help="Snapshot width in columns (40-400, default: 120).")
+    p_tui.add_argument("--height", type=int, default=36, help="Snapshot height in rows (12-200, default: 36).")
+    p_tui.add_argument("--repo", default=None, help="Host repository path for Ops/Git/Onboarding inspection (default: current directory).")
+    p_tui.set_defaults(_handler="tui")
 
     # Workspace-wide Resume / Sync-Point Scanner
     p_resume = subparsers.add_parser(
@@ -3769,6 +3794,30 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
 
             if handler == "mcp":
                 return run_mcp_stdio_server(store)
+
+            if handler == "tui":
+                if args.snapshot:
+                    snap = render_tui_snapshot(
+                        store,
+                        view=args.view,
+                        issue_number=args.issue,
+                        width=args.width,
+                        height=args.height,
+                        actor=actor,
+                        repo_path=args.repo,
+                    )
+                    if json_mode:
+                        _print_json(snap)
+                    else:
+                        sys.stdout.write(snap["text"] + "\n")
+                    return 0
+                return run_curses_tui(
+                    store,
+                    initial_view=args.view,
+                    issue_number=args.issue,
+                    actor=actor,
+                    repo_path=args.repo,
+                )
 
             raise ValidationError(f"Unknown command handler: {handler}")
         finally:

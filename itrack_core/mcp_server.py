@@ -31,6 +31,7 @@ from itrack_core.models import (
     ValidationError,
 )
 from itrack_core.storage import IssueStore
+from itrack_core.tui import render_tui_snapshot
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
@@ -433,6 +434,20 @@ MCP_TOOLS_CATALOG: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "itrack_tui_snapshot",
+        "description": "Render a non-interactive snapshot of any iTrack Terminal TUI view (resume|issues|board|detail|comments|ops) plus keybindings.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "view": {"type": "string", "enum": ["resume", "issues", "board", "detail", "comments", "ops"], "default": "resume"},
+                "issue_number": {"type": ["integer", "string"]},
+                "width": {"type": "integer", "default": 120},
+                "height": {"type": "integer", "default": 36},
+                "repo_path": {"type": "string"},
+            },
+        },
+    },
 ]
 
 
@@ -675,6 +690,15 @@ def _dispatch_tool(store: IssueStore, name: str, args: dict[str, Any]) -> Any:
     if name == "itrack_get_asset_meta":
         _fp, meta = store.get_asset(args["asset_id"])
         return {"ok": True, **meta}
+    if name == "itrack_tui_snapshot":
+        return render_tui_snapshot(
+            store,
+            view=str(args.get("view") or "resume"),
+            issue_number=args.get("issue_number"),
+            width=int(args.get("width", 120)),
+            height=int(args.get("height", 36)),
+            repo_path=args.get("repo_path"),
+        )
     raise ValidationError(f"Unknown MCP tool '{name}'.", code="unknown_tool")
 
 

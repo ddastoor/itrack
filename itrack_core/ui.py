@@ -1492,6 +1492,26 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <div class="error-banner hidden" data-testid="onboard-error-banner" style="margin-top:8px;"></div>
           <pre class="onboard-snippet" data-testid="onboard-snippet-preview"></pre>
         </section>
+        <section data-testid="features-tui-panel" style="margin-bottom:16px; border:1px solid var(--border); border-radius:8px; padding:12px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+            <h3 style="margin:0;">Zero-Dep Terminal TUI (<code class="mono">itrack.py tui</code>)</h3>
+            <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+              <select data-testid="tui-preview-view-select" aria-label="TUI preview view" style="width:auto;">
+                <option value="resume">resume</option>
+                <option value="issues">issues</option>
+                <option value="board">board</option>
+                <option value="detail">detail</option>
+                <option value="comments">comments</option>
+                <option value="ops">ops</option>
+              </select>
+              <button type="button" class="btn btn-sm" data-testid="btn-tui-preview-refresh">Refresh Preview</button>
+            </div>
+          </div>
+          <div style="font-size:12px; color:var(--muted); margin-bottom:6px;">
+            100% CLI &harr; Web GUI &harr; TUI parity over SSH/tmux without starting the HTTP server: <code class="mono">python3 itrack/itrack.py tui</code> (keys: <code class="mono">1-6</code> views, <code class="mono">#</code> jump, <code class="mono">j/k</code> move, <code class="mono">/</code> search, <code class="mono">Space/B/D</code> bulk, <code class="mono">n/e/C/A/D</code> CRUD, <code class="mono">m/g</code> board, <code class="mono">a/S/E/z</code> comments, <code class="mono">l/v/E/M/G/I/W</code> ops, <code class="mono">?</code> help, <code class="mono">q</code> quit).
+          </div>
+          <pre class="onboard-snippet" data-testid="tui-snapshot-preview" style="max-height:220px; overflow:auto; font-size:11px; line-height:1.25;"></pre>
+        </section>
         <div data-testid="features-list"></div>
         <section data-testid="features-mcp-panel" style="margin-top:16px; border-top:1px solid var(--border); padding-top:12px;">
           <h3 style="margin:0 0 8px;">Built-in MCP Server Tools (<code class="mono">itrack.py mcp</code>)</h3>
@@ -4576,6 +4596,19 @@ _SPA_HTML = r"""<!DOCTYPE html>
     if (snipEl) snipEl.textContent = ob.snippet || "";
   }
 
+  async function loadTuiSnapshotPreview() {
+    const pre = byTestId("tui-snapshot-preview");
+    const sel = byTestId("tui-preview-view-select");
+    if (!pre) return;
+    const view = (sel && sel.value) || "resume";
+    try {
+      const snap = await apiFetch(`/api/tui/snapshot?view=${encodeURIComponent(view)}&width=100&height=20`);
+      pre.textContent = (snap && snap.text) || "";
+    } catch (err) {
+      pre.textContent = `Unable to render TUI preview: ${err.message || err}`;
+    }
+  }
+
   async function loadFeaturesView() {
     try {
       const [data, health, mcpData, onboardData] = await Promise.all([
@@ -4585,6 +4618,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         apiFetch("/api/onboard/status").catch(() => null),
       ]);
       renderOnboardPanel(onboardData);
+      loadTuiSnapshotPreview();
       const wsInfo = byTestId("features-workspace-info");
       if (wsInfo) {
         if (health && health.data_dir) {
@@ -4895,6 +4929,10 @@ _SPA_HTML = r"""<!DOCTYPE html>
     byTestId("btn-close-features").addEventListener("click", () => {
       byTestId("features-view").classList.add("hidden");
     });
+    const tuiSel = byTestId("tui-preview-view-select");
+    if (tuiSel) tuiSel.addEventListener("change", () => loadTuiSnapshotPreview());
+    const tuiRefBtn = byTestId("btn-tui-preview-refresh");
+    if (tuiRefBtn) tuiRefBtn.addEventListener("click", () => loadTuiSnapshotPreview());
 
     // Direct issue jump
     byTestId("btn-issue-jump").addEventListener("click", () => {

@@ -28,6 +28,7 @@ from itrack_core.git_tracker import (
 )
 from itrack_core.mcp_server import get_mcp_tools_manifest
 from itrack_core.models import (
+    DEFAULT_TUI_VIEW,
     FEATURES_CATALOG,
     ITrackError,
     VALID_EXPORT_FORMATS,
@@ -49,6 +50,7 @@ from itrack_core.storage import (
     _UNSET as _STORE_UNSET,
     attach_http_urls_to_media,
 )
+from itrack_core.tui import render_tui_snapshot
 from itrack_core.ui import render_spa_html
 
 _UNSET = object()
@@ -1171,6 +1173,23 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
     @app.get("/api/mcp/tools")
     async def mcp_tools_endpoint() -> dict[str, Any]:
         return get_mcp_tools_manifest()
+
+    @app.get("/api/tui/snapshot")
+    async def tui_snapshot_endpoint(
+        view: str = Query(DEFAULT_TUI_VIEW),
+        issue: str | None = Query(None),
+        width: int = Query(120),
+        height: int = Query(36),
+        repo_path: str | None = Query(None),
+    ) -> dict[str, Any]:
+        return render_tui_snapshot(
+            store,
+            view=view,
+            issue_number=issue,
+            width=width,
+            height=height,
+            repo_path=repo_path,
+        )
 
     @app.get("/api/events")
     async def sse_events_endpoint(

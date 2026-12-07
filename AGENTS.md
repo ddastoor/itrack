@@ -13,16 +13,17 @@ This repository dogfoods **iTrack** to track all of its own work (epics, stories
 - **Track Every Change, Wait for Go-Ahead & Link Commits:** Whenever the user requests a new change, modifies an existing change, or adds a follow-up, first search existing issues (`find`/`list`/`next`), create or update the matching ticket(s) in `./itrack-issues/`, report on screen which issue(s) were added or updated (with `#N`, status, priority, timestamp, and summary), and **pause to ask for explicit user go-ahead before starting implementation** (unless the user already explicitly told you to go ahead). Once approved, move ticket(s) to `in_progress`, check off checklist items, post chronological milestone/`[SYNC-POINT]` comments with plain-English state + exact full commit SHA & GitHub release status (`--auto-git` / `--release-tag` / `--release-status`), transition status (`in_review`/`resolved`/`closed`), and reference `Refs #N` / `Fixes #N` / `Closes #N` in commit messages so `.git/hooks/post-commit` auto-links commits.
 - **Immutability Exception (This Repo Only):** `--self-learn` forbids editing iTrack source files when dropped into *external host projects*. Inside *this* repository (`ddastoor/itrack`), modifying `itrack_core/`, `itrack.py`, `itrack-server.py`, and `scripts/` is the product work — still NEVER edit files inside `.itrack-dogfood/itrack/` directly; refresh `.itrack-dogfood/` from `dist/itrack-v<VERSION>.zip` after cutting a verified release.
 
-## 100% CLI <-> Web UI Feature Parity (Hard Invariant)
+## 100% CLI <-> Web UI <-> TUI Feature Parity (Hard Invariant)
 
-- Every new feature, command, filter, display field, or workflow change MUST maintain **100% feature parity** across:
+- Every existing and new feature, command, filter, display field, or workflow change MUST maintain **100% three-way feature parity** across:
   1. Backing storage (`itrack_core/storage.py`) and canonical constants/validators (`itrack_core/models.py`),
   2. Local REST API (`itrack_core/api.py`) and MCP server (`itrack_core/mcp_server.py` where applicable),
   3. Headless CLI (`itrack_core/cli.py`, both `--json` and human-readable output),
   4. Browser Web UI (`itrack_core/ui.py`),
-  5. Self-discovery (`itrack_core/discovery.py`: `--options`, `--self-learn`, `FEATURES_CATALOG`), and
-  6. Unit/CLI tests (`tests/unit_and_cli/`) plus Playwright E2E CLI↔UI parity tests (`tests/ui_e2e/`).
-- Never ship a CLI-only or UI-only user-facing capability without its matching counterpart (except strictly terminal-only `--editor` which corresponds to the Web UI's rich-text editor).
+  5. Zero-Dependency Terminal TUI (`itrack_core/tui.py`),
+  6. Self-discovery (`itrack_core/discovery.py`: `--options`, `--self-learn`, `FEATURES_CATALOG`), and
+  7. Unit/CLI/TUI tests (`tests/unit_and_cli/`) plus Playwright E2E parity tests (`tests/ui_e2e/`).
+- Never ship a CLI-only, Web-UI-only, or TUI-only user-facing capability without its matching counterparts across all three interfaces (except strictly terminal-only `--editor` which corresponds to the Web UI's rich-text editor and TUI inline input).
 
 ## Auto-Commit, Push, and Publish GitHub Release After Every Change
 

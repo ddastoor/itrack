@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-VERSION: str = "1.7.1"
+VERSION: str = "1.8.0"
 MAX_SQLITE_INT: int = (1 << 63) - 1
 
 VALID_STATUSES: tuple[str, ...] = (
@@ -91,6 +91,8 @@ DEFAULT_ONBOARD_FILES: tuple[str, ...] = (
     "GEMINI.md",
 )
 RESUME_ACTIVE_STATUSES: tuple[str, ...] = ("in_progress", "on_hold", "blocked", "in_review")
+VALID_TUI_VIEWS: tuple[str, ...] = ("resume", "issues", "board", "detail", "comments", "ops")
+DEFAULT_TUI_VIEW: str = "resume"
 VALID_EVENT_TYPES: tuple[str, ...] = (
     "issue_created",
     "issue_updated",
@@ -526,10 +528,10 @@ FEATURES_CATALOG: list[dict[str, str]] = [
     },
     {
         "slug": "paginated-listing",
-        "title": "Paginated Listing, Ready Queue & Kanban Board",
-        "description": "Lists issues in paginated Table or interactive Kanban Board views (columns & priority/milestone/assignee swimlanes), Saved Views presets, and dependency-aware Ready Queue prioritized by priority + downstream fan-out.",
-        "ui_location": "Issues list table, Saved Views bar, Board tab (nav-board) & Stats tab (nav-stats)",
-        "cli_command": "itrack.py list [--ready] [--parent N] [--page N] [--per-page N] | itrack.py next | itrack.py board [--group-by ...] | itrack.py view list|create|edit|run|delete",
+        "title": "Paginated Listing, Ready Queue, Kanban Board & Interactive Terminal TUI",
+        "description": "Lists issues in paginated Table, interactive Web Kanban Board, or zero-dependency stdlib curses Terminal TUI (`itrack.py tui` across 6 full-parity views: Resume, Issues, Board, Detail, Comments & Ops with `--snapshot` support), plus Saved Views presets and dependency-aware Ready Queue.",
+        "ui_location": "Issues list table, Saved Views bar, Board tab (nav-board), Stats tab (nav-stats) & Terminal TUI (`itrack.py tui`)",
+        "cli_command": "itrack.py list [--ready] [--parent N] [--page N] [--per-page N] | itrack.py next | itrack.py board [--group-by ...] | itrack.py tui [--view resume|issues|board|detail|comments|ops] [--issue N] [--snapshot] | itrack.py view list|create|edit|run|delete",
     },
     {
         "slug": "multi-field-filtering",
