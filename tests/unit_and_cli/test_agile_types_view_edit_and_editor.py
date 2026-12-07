@@ -45,6 +45,7 @@ class TestSelfLearnSingleSourceOfTruthAndAgileTypes:
         rules = sl_payload["rules"]
         for key in (
             "single_source_of_truth",
+            "conversational_human_interface",
             "agile_hierarchy_mapping",
             "cross_session_persistence",
             "non_interactive",
@@ -60,6 +61,11 @@ class TestSelfLearnSingleSourceOfTruthAndAgileTypes:
         # Explicit going-forward single source of truth & no parallel trackers
         for phrase in (
             "MANDATORY SINGLE SOURCE OF TRUTH FOR ALL PROJECT WORK",
+            "CONVERSATIONAL INTERFACE FOR THE HUMAN USER",
+            "Serve Natural-Language Human Queries & Display Results Clearly on Screen",
+            "List out the open issues",
+            "Add this as a new issue",
+            "NEVER answer human issue-tracker questions from memory",
             "DO NOT MAINTAIN PARALLEL TASK TRACKERS",
             "TODO.md",
             "CROSS-SESSION CONTINUITY",
