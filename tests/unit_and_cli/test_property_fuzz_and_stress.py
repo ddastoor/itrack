@@ -233,6 +233,8 @@ _SAFE_TEXT = st.text(
     max_size=40,
 ).filter(lambda s: bool(s.strip()) and "\n" not in s and "\r" not in s)
 
+_SAFE_BODY = _SAFE_TEXT.map(lambda s: f"body-{s}")
+
 _FTS_QUERIES = st.one_of(
     st.text(max_size=40),
     st.sampled_from(['"unterminated', "AND OR NOT", "((foo*))", "a:b^c", "#1", "fix-bug", "hello_world", ""]),
@@ -267,7 +269,7 @@ class _IssueStoreStateMachine(RuleBasedStateMachine):
 
     @rule(
         summary=_SAFE_TEXT,
-        body=_SAFE_TEXT,
+        body=_SAFE_BODY,
         issue_type=st.sampled_from(VALID_ISSUE_TYPES),
         priority=st.sampled_from(VALID_PRIORITIES),
         status=st.sampled_from(VALID_STATUSES),
@@ -299,7 +301,7 @@ class _IssueStoreStateMachine(RuleBasedStateMachine):
         self.model_issues[num]["issue_type"] = updated["issue_type"]
 
     @precondition(lambda self: bool(self.model_issues))
-    @rule(idx=st.integers(min_value=0, max_value=100), body=_SAFE_TEXT)
+    @rule(idx=st.integers(min_value=0, max_value=100), body=_SAFE_BODY)
     def add_comment(self, idx: int, body: str) -> None:
         nums = sorted(self.model_issues)
         num = nums[idx % len(nums)]

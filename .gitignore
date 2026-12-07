@@ -1,0 +1,21 @@
+# Local dogfood iTrack database & pinned release runner (never commit SQLite/runtime files)
+itrack-issues/
+.itrack-dogfood/
+.itrack_data/
+
+# Release artifacts & local workflow scratch
+dist/
+.workflow/
+
+# Python bytecode, coverage, lint & test caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.venv/
+.venv-itrack/

@@ -2,6 +2,17 @@
 
 These rules apply **strictly to the `/home/dastoor/Projects/itrack` repository**.
 
+## Dogfooding iTrack on This Repository (Single Source of Truth)
+
+This repository dogfoods **iTrack** to track all of its own work (epics, stories, subtasks, bugs, features, improvements, tasks, and to-dos):
+
+- **Pinned Dogfood Runner & Store:** Always operate the live dogfood workspace (`./itrack-issues/`) via the gitignored pinned release runner:
+  `/home/dastoor/.venvs/itrack/bin/python -B .itrack-dogfood/itrack/itrack.py ... --json`
+  *(If `.itrack-dogfood/` is missing on a fresh clone, unpack the latest `dist/itrack-v<VERSION>.zip` into `.itrack-dogfood/` and run `--init --json` + `git-hook install --json`.)*
+- **NEVER Delete or Stage Dogfood Data:** `./itrack-issues/` and `.itrack-dogfood/` are intentional, live local directories ignored in `.gitignore`. NEVER delete them and NEVER `git add` them.
+- **Track Every Change & Link Commits:** Before starting work, search existing issues (`find`/`list`/`next`), create or load the matching ticket (`#N`), move it to `in_progress`, check off checklist items, maintain `[SYNC-POINT]` handoffs when pausing, transition status (`in_review`/`resolved`/`closed`) as appropriate, and reference `Refs #N` / `Fixes #N` / `Closes #N` in commit messages so the installed `.git/hooks/post-commit` hook auto-links commits.
+- **Immutability Exception (This Repo Only):** `--self-learn` forbids editing iTrack source files when dropped into *external host projects*. Inside *this* repository (`ddastoor/itrack`), modifying `itrack_core/`, `itrack.py`, `itrack-server.py`, and `scripts/` is the product work — still NEVER edit files inside `.itrack-dogfood/itrack/` directly; refresh `.itrack-dogfood/` from `dist/itrack-v<VERSION>.zip` after cutting a verified release.
+
 ## Auto-Commit, Push, and Publish GitHub Release After Every Change
 
 Whenever you finish making any change in this repository (code, documentation, tests, scripts, or project-local customizations), automatically verify, bump version, commit, push, and create a new GitHub Release before concluding the task.
@@ -26,12 +37,12 @@ Only skip this workflow when a turn is strictly read-only Q&A with zero reposito
    - Run `/home/dastoor/.venvs/itrack/bin/python scripts/build_release.py` and confirm clean exit `0`.
 
 4. **Stage Only Intentional Files**
-   - Ensure stray test/data artifacts (e.g., `itrack-issues/`) do not exist in the repo root.
-   - Run `git add <explicit-paths>` naming ONLY intentional changed/added files (NEVER run `git add .` or `git add -A`, and NEVER stage `dist/`, `.workflow/`, `__pycache__/`, `itrack-issues/`, or `.itrack_data/`).
+   - Keep `./itrack-issues/` and `.itrack-dogfood/` intact and untracked (ignored via `.gitignore`).
+   - Run `git add <explicit-paths>` naming ONLY intentional changed/added files (NEVER run `git add .` or `git add -A`, and NEVER stage `dist/`, `.workflow/`, `__pycache__/`, `itrack-issues/`, `.itrack-dogfood/`, or `.itrack_data/`).
    - Verify clean staging with `git status -s`.
 
 5. **Commit, Tag, Push & Publish GitHub Release**
-   - Commit to `main`, create an annotated tag `v<VERSION>`, push `main` and `v<VERSION>`, and publish via `scripts/build_release.py`:
+   - Commit to `main` (including `Refs #N` / `Fixes #N` / `Closes #N` when linked to dogfood tickets), create an annotated tag `v<VERSION>`, push `main` and `v<VERSION>`, and publish via `scripts/build_release.py`:
      ```bash
      git commit -m "<concise message> (v<VERSION>)" && \
      git tag -a v<VERSION> -m "iTrack v<VERSION>" && \
@@ -39,4 +50,5 @@ Only skip this workflow when a turn is strictly read-only Q&A with zero reposito
      git push origin v<VERSION> && \
      /home/dastoor/.venvs/itrack/bin/python scripts/build_release.py --publish --repo ddastoor/itrack
      ```
+   - Refresh `.itrack-dogfood/` from `dist/itrack-v<VERSION>.zip` and reinstall `git-hook` if needed so dogfooding stays pinned to the latest verified release.
    - Verify the live GitHub Release and clean working tree with `git status -s`, `git log -n 1 --decorate --oneline`, and `gh release list --repo ddastoor/itrack`.

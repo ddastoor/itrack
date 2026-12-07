@@ -270,6 +270,14 @@ def get_git_hook_status(*, repo_path: str | Path | None = None) -> dict[str, Any
     }
 
 
+def _resolve_default_itrack_script() -> Path:
+    """Resolve `itrack.py` beside either raw `itrack_core/` or a compiled `itrack_core-*.egg`."""
+    cur = Path(__file__).resolve().parent.parent
+    while not cur.is_dir() and cur.parent != cur:
+        cur = cur.parent
+    return cur / "itrack.py"
+
+
 def install_git_hook(
     *,
     repo_path: str | Path | None = None,
@@ -282,7 +290,7 @@ def install_git_hook(
     if itrack_script is not None:
         script_path = Path(itrack_script).expanduser().resolve()
     else:
-        script_path = Path(__file__).resolve().parent.parent / "itrack.py"
+        script_path = _resolve_default_itrack_script()
     py_exe = sys.executable or "python3"
     cmd_parts = [shlex.quote(py_exe), "-B", shlex.quote(str(script_path)), "git-sync", "--repo", shlex.quote(str(repo_root))]
     if data_dir is not None:

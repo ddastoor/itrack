@@ -19,12 +19,13 @@ Whenever you finish making any repository change (code, docs, tests, scripts, or
 3. **Build & Verify Release Bundle:**
    - Run `/home/dastoor/.venvs/itrack/bin/python scripts/build_release.py`.
 4. **Stage Explicitly & Verify Tree:**
-   - Remove any accidental root `itrack-issues/` directory if present.
-   - Run `git add <explicit-paths>` (never `git add .` / `git add -A`; never stage `dist/`, `.workflow/`, `__pycache__/`, `itrack-issues/`, or `.itrack_data/`).
+   - Keep `./itrack-issues/` and `.itrack-dogfood/` intact and untracked (ignored in `.gitignore`; never delete or stage them).
+   - Run `git add <explicit-paths>` (never `git add .` / `git add -A`; never stage `dist/`, `.workflow/`, `__pycache__/`, `itrack-issues/`, `.itrack-dogfood/`, or `.itrack_data/`).
    - Confirm staged set via `git status -s`.
 5. **Commit, Tag, Push & Publish Release:**
-   - `git commit -m "<message> (v<VERSION>)"`
+   - `git commit -m "<message> (v<VERSION>)"` (include `Refs #N` / `Fixes #N` / `Closes #N` for tracked dogfood tickets)
    - `git tag -a v<VERSION> -m "iTrack v<VERSION>"`
    - `git push origin main && git push origin v<VERSION>`
    - `/home/dastoor/.venvs/itrack/bin/python scripts/build_release.py --publish --repo ddastoor/itrack`
+   - Refresh `.itrack-dogfood/` from `dist/itrack-v<VERSION>.zip` when releasing new versions.
    - Confirm via `git status -s`, `git log -n 1 --decorate --oneline`, and `gh release list --repo ddastoor/itrack`.

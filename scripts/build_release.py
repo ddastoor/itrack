@@ -346,6 +346,22 @@ def verify_release_bundle(zip_path: Path, egg_filename: str) -> None:
             todo_issue = json.loads(r_todo.stdout)
             assert todo_issue["number"] == 2 and todo_issue["issue_type"] == "todo"
 
+            # Verify `git-hook install` from compiled .egg writes a valid path to `itrack.py` (never `.egg/itrack.py`)
+            if idx == 0:
+                subprocess.run(["git", "init"], cwd=str(work_dir), check=True, capture_output=True)
+                r_hook = subprocess.run(
+                    [*runner, itrack_cli, "git-hook", "install", "--repo", str(work_dir), "--json"],
+                    cwd=str(work_dir),
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                hook_info = json.loads(r_hook.stdout)
+                assert hook_info["installed"] is True
+                hook_text = Path(hook_info["hook_path"]).read_text(encoding="utf-8")
+                assert ".egg/itrack.py" not in hook_text, f"Broken .egg path in post-commit hook: {hook_text}"
+                assert str(Path(itrack_cli).resolve()) in hook_text, f"Expected real itrack.py path in hook: {hook_text}"
+
         # Verify background server lifecycle if fastapi, python-multipart & uvicorn are installed in sys.executable
         has_server_deps = subprocess.run(
             [sys.executable, "-c", "import fastapi, multipart, uvicorn"],
@@ -432,11 +448,9 @@ A self-contained, drop-in issue tracker designed for **both AI agents and humans
    ```
 
 ### What's New in v{version}
-- **Expanded 8-State Issue Workflow Lifecycle (`open`, `in_progress`, `in_review`, `blocked`, `on_hold`, `resolved`, `closed`, `canceled`):**
-  - Added three first-class workflow states (`in_review`, `on_hold`, `canceled`) across `models.py` (`VALID_STATUSES`, `STATUS_SORT_RANK`, `TERMINAL_STATUSES`, `DONE_STATUSES`), SQLite sorting & rollups (`storage.py`), analytics & milestones (`analytics.py`), CLI (`cli.py`), REST API (`api.py`), MCP schemas (`mcp_server.py`), Web UI badges/selects/scrollable 8-column Kanban board (`ui.py`), `--options`, `--self-learn`, and `INSTALLATION-INSTRUCTIONS.md`.
-  - `canceled` acts as a terminal done state: automatically stamps `closed_at` (and clears it if reopened or moved to a non-terminal state), unblocks downstream `blocks`/`blocked_by` dependents in the Ready Queue (`next`), and counts as settled in sub-issue & milestone rollups.
-  - `in_review` and `on_hold` act as active non-terminal states: clear `closed_at`, preserve upstream blocking until settled, and appear across Kanban columns, filters, bulk actions, comment status transitions, and analytics.
-- **Prior v1.2.x Capabilities Preserved:** Native Agile issue types (`epic`, `story`, `subtask`), mandatory single-source-of-truth `--self-learn`, 100% CLI↔Web UI parity (`view edit`, Web UI git-hook toggle, comment append & status transitions, opt-in human CLI `--editor`), and the full zero-bug QA stack (`ruff`, `mypy`, `bandit`, Hypothesis fuzzing, WAL concurrency stress, Playwright responsive/a11y/navigation E2E, and multi-Python CI).
+- **Bugfix — Compiled `.egg` `git-hook install` Path Resolution (Fixes #2, caught via dogfooding!):** Fixed `git_tracker.py`, `cli.py`, and `api.py` resolving `itrack.py` via `Path(__file__).resolve().parent.parent / "itrack.py"`, which produced an invalid `.../itrack_core-<ver>-py3.12.egg/itrack.py` path inside `.git/hooks/post-commit` when running from the compiled drop-in `.egg` bundle. Now resolves the real parent directory via `DEFAULT_REPO_ROOT` / `_resolve_default_itrack_script()` and is permanently verified by `scripts/build_release.py`.
+- **Self-Dogfooding Infrastructure (Fixes #1):** Added root `.gitignore` (`itrack-issues/`, `.itrack-dogfood/`, `dist/`, caches), retired obsolete legacy `todo.md`, and updated `AGENTS.md` + `.agents/rules/auto-commit-push-release.md` to track all iTrack work in the pinned dogfood workspace.
+- **Prior v1.3.0 Capabilities Preserved:** 8-state workflow (`open`, `in_progress`, `in_review`, `blocked`, `on_hold`, `resolved`, `closed`, `canceled`), 8 Agile issue types (`bug`, `feature`, `task`, `improvement`, `todo`, `epic`, `story`, `subtask`), 100% CLI↔Web UI parity, opt-in human CLI `--editor`, single-source-of-truth `--self-learn`, and the full 6-stage QA stack (`scripts/verify_all.py`).
 
 ### Highlights
 - **Precompiled `.egg` Core:** `itrack_core` is compiled to sourceless `.pyc` bytecode inside `{egg_filename}` and loaded automatically by `itrack.py` and `itrack-server.py` via `zipimport`.

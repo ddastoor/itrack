@@ -36,7 +36,7 @@ from itrack_core.models import (
     validate_enum,
     validate_optional_text,
 )
-from itrack_core.storage import IssueStore
+from itrack_core.storage import DEFAULT_REPO_ROOT, IssueStore
 from itrack_core.ui import render_spa_html
 
 _UNSET = object()
@@ -988,7 +988,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         act = raw_action.strip().lower()
         repo_path = payload.get("repo_path")
         if act == "install":
-            itrack_entry = Path(__file__).resolve().parent.parent / "itrack.py"
+            itrack_entry = DEFAULT_REPO_ROOT / "itrack.py"
             return install_git_hook(
                 repo_path=repo_path,
                 itrack_script=itrack_entry if itrack_entry.is_file() else None,

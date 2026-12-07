@@ -1,6 +1,6 @@
-# iTrack v1.3.0 — Installation & Agent Bootstrap Instructions
+# iTrack v1.3.1 — Installation & Agent Bootstrap Instructions
 
-This bundle (`itrack-v1.3.0.zip`) provides a self-contained, local-first issue tracker (**iTrack**) with 100% feature parity between its headless CLI (`itrack.py`) and optional Web UI (`itrack-server.py`).
+This bundle (`itrack-v1.3.1.zip`) provides a self-contained, local-first issue tracker (**iTrack**) with 100% feature parity between its headless CLI (`itrack.py`) and optional Web UI (`itrack-server.py`).
 
 If you are an **AI agent** setting up iTrack in another project, follow Steps 1–5 below in order. You do **not** need external databases, cloud APIs, or pre-existing documentation—iTrack teaches you its full command set via `itrack.py --self-learn`.
 
@@ -20,7 +20,7 @@ If you are an **AI agent** setting up iTrack in another project, follow Steps 1�
 
 ## Prerequisites
 
-- **Python `3.10`–`3.13`** (with standard-library `sqlite3` / FTS5 enabled). The bundle ships a precompiled `.egg` (`itrack_core-1.3.0-py3.12.egg` / matching host Python tag) **plus** an embedded `EGG-INFO/universal_core.zlib` fallback loader (`_UniversalEggFinder`), so `itrack.py` and `itrack-server.py` run seamlessly across Python `3.10`, `3.11`, `3.12`, and `3.13` on **Linux, macOS, and Windows**.
+- **Python `3.10`–`3.13`** (with standard-library `sqlite3` / FTS5 enabled). The bundle ships a precompiled `.egg` (`itrack_core-1.3.1-py3.12.egg` / matching host Python tag) **plus** an embedded `EGG-INFO/universal_core.zlib` fallback loader (`_UniversalEggFinder`), so `itrack.py` and `itrack-server.py` run seamlessly across Python `3.10`, `3.11`, `3.12`, and `3.13` on **Linux, macOS, and Windows**.
 - Zero external databases, cloud credentials, or network access required.
 
 ---
@@ -28,10 +28,10 @@ If you are an **AI agent** setting up iTrack in another project, follow Steps 1�
 ## Agent & Human Bootstrap Procedure (5 Steps)
 
 ### Step 1 — Unpack Into the Target Project
-Extract `itrack-v1.3.0.zip` in the target project's root directory (this creates `./itrack/`):
+Extract `itrack-v1.3.1.zip` in the target project's root directory (this creates `./itrack/`):
 
 ```bash
-unzip itrack-v1.3.0.zip
+unzip itrack-v1.3.1.zip
 ```
 
 *(Optional)* If you do not want generated issue data or the vendored `itrack/` folder tracked in the target project's Git repository, add `itrack-issues/` (and optionally `itrack/` and `.venv-itrack/`) to `.gitignore` or `.git/info/exclude`.
@@ -157,6 +157,6 @@ To regenerate the compiled `.egg` release archive from the source repository:
 
 ```bash
 python3 scripts/build_release.py
-# Outputs dist/itrack-v1.3.0.zip with itrack_core compiled to sourceless .pyc inside itrack_core-1.3.0-py3.12.egg
+# Outputs dist/itrack-v1.3.1.zip with itrack_core compiled to sourceless .pyc inside itrack_core-1.3.1-py3.12.egg
 # Pass --publish --repo ddastoor/itrack to upload to GitHub Releases.
 ```

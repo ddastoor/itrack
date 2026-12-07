@@ -66,7 +66,7 @@ from itrack_core.server_ctl import (
     start_server,
     stop_server,
 )
-from itrack_core.storage import IssueStore, init_workspace, resolve_data_dir
+from itrack_core.storage import DEFAULT_REPO_ROOT, IssueStore, init_workspace, resolve_data_dir
 
 
 def _parse_unique_attachment_ids(raw_ids: Sequence[str] | None) -> list[int]:
@@ -1700,7 +1700,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if handler == "git_hook_install":
-            itrack_entry = Path(__file__).resolve().parent.parent / "itrack.py"
+            itrack_entry = DEFAULT_REPO_ROOT / "itrack.py"
             res = install_git_hook(
                 repo_path=args.repo,
                 itrack_script=itrack_entry if itrack_entry.is_file() else None,
