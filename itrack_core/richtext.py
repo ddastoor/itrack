@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import html
+import os
 import re
+import sys
 from html.parser import HTMLParser
 from typing import Any
 
@@ -455,8 +458,72 @@ def validate_mandatory_rich_text(
     return sanitized, search_text, images
 
 
+_IDE_ENV_INDICATORS: tuple[tuple[str, str], ...] = (
+    ("ANTIGRAVITY_AGENT", "antigravity"),
+    ("ANTIGRAVITY_SESSION", "antigravity"),
+    ("ANTIGRAVITY_CONVERSATION_ID", "antigravity"),
+    ("CLAUDECODE", "claude-code"),
+    ("CLAUDE_CODE_ENTRYPOINT", "claude-code"),
+    ("CURSOR_AGENT", "cursor"),
+    ("CURSOR_TRACE_ID", "cursor"),
+    ("WINDSURF_SESSION", "windsurf"),
+    ("CODEX_CI", "codex"),
+    ("CODEX_THREAD_ID", "codex"),
+    ("AIDER_MODEL", "aider"),
+    ("CLINE_ACTIVE", "cline"),
+    ("ROO_CODE_SESSION", "roo-code"),
+    ("OPENCODE", "opencode"),
+)
+
+
+def detect_caller_surface(
+    *,
+    stdout_isatty: bool | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Detect whether output is being viewed in an Agentic IDE, interactive terminal TTY, or piped stdout."""
+    env_map = env if env is not None else os.environ
+    for var_name, host_name in _IDE_ENV_INDICATORS:
+        if str(env_map.get(var_name, "")).strip():
+            return {
+                "surface": "ide",
+                "recommended_display": "ide",
+                "osc8_supported": False,
+                "detected_host": host_name,
+            }
+
+    if stdout_isatty is None:
+        try:
+            is_tty = bool(sys.stdout.isatty())
+        except Exception:
+            is_tty = False
+    else:
+        is_tty = bool(stdout_isatty)
+
+    no_color_or_dumb = str(env_map.get("TERM", "")).strip().lower() == "dumb"
+    osc8_ok = bool(is_tty and not no_color_or_dumb)
+    return {
+        "surface": "tty" if is_tty else "pipe",
+        "recommended_display": "cli",
+        "osc8_supported": osc8_ok,
+        "detected_host": str(env_map.get("TERM_PROGRAM", "")).strip() or None,
+    }
+
+
+def format_osc8_link(url: str, label: str) -> str:
+    """Wrap label in an ANSI OSC-8 terminal hyperlink (`ESC ] 8 ; ; url ESC \\ label ESC ] 8 ; ; ESC \\`)."""
+    clean_url = url.replace("\x1b", "").replace("\x07", "")
+    return f"\x1b]8;;{clean_url}\x1b\\{label}\x1b]8;;\x1b\\"
+
+
 class _CliRichRenderer(HTMLParser):
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        media_map: dict[str, dict[str, Any]] | None = None,
+        display_mode: str = "cli",
+        osc8: bool = False,
+    ) -> None:
         super().__init__(convert_charrefs=True)
         self.out: list[str] = []
         self._list_stack: list[tuple[str, int]] = []
@@ -465,6 +532,9 @@ class _CliRichRenderer(HTMLParser):
         self._in_blockquote = False
         self._blockquote_started = False
         self._bq_after_br = False
+        self._media_map: dict[str, dict[str, Any]] = media_map or {}
+        self._display_mode = display_mode
+        self._osc8 = osc8
 
     def _ensure_blank_line(self) -> None:
         joined = "".join(self.out)
@@ -550,10 +620,45 @@ class _CliRichRenderer(HTMLParser):
         elif tag_l == "img":
             src = attr_map.get("src", "").strip()
             alt = attr_map.get("alt", "").strip()
-            if alt:
-                self.out.append(f"[Image: {alt} ({src})]")
+            media = self._media_map.get(src)
+            if media is None and src.startswith("/api/assets/"):
+                aid_key = src.removeprefix("/api/assets/").split("?", 1)[0].split("#", 1)[0].strip()
+                media = self._media_map.get(aid_key)
+            if media is not None:
+                label = alt or str(media.get("alt") or "").strip() or str(media.get("asset_id") or "image")
+                file_url = str(media.get("file_url") or "").strip()
+                http_url = str(media.get("http_url") or "").strip()
+                aid = str(media.get("asset_id") or "").strip()
+                primary_url = file_url or http_url or src
+                if self._display_mode in ("markdown", "ide"):
+                    parts = [
+                        f"![{label}]({primary_url})",
+                        f"[View image: {label}]({primary_url})",
+                        f"[Image: {label} ({primary_url})]",
+                    ]
+                    if http_url and http_url != primary_url:
+                        parts.append(f"([Web UI]({http_url}))")
+                    self.out.append(" ".join(parts))
+                elif self._osc8 and primary_url:
+                    clickable = format_osc8_link(primary_url, f"Open image: {label}")
+                    extra_parts: list[str] = [f"[Image: {label} ({primary_url}) | {clickable}"]
+                    if http_url and http_url != primary_url:
+                        extra_parts.append(f"| Web: {format_osc8_link(http_url, http_url)}")
+                    if aid:
+                        extra_parts.append(f"| or run: itrack.py asset open {aid}")
+                    self.out.append(" ".join(extra_parts) + "]")
+                else:
+                    extra_parts = [f"[Image: {label} ({primary_url}"]
+                    if http_url and http_url != primary_url:
+                        extra_parts.append(f"| Web: {http_url}")
+                    if aid:
+                        extra_parts.append(f"| open: itrack.py asset open {aid}")
+                    self.out.append(" ".join(extra_parts) + ")]")
             else:
-                self.out.append(f"[Image: ({src})]")
+                if alt:
+                    self.out.append(f"[Image: {alt} ({src})]")
+                else:
+                    self.out.append(f"[Image: ({src})]")
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self.handle_starttag(tag, attrs)
@@ -613,11 +718,29 @@ class _CliRichRenderer(HTMLParser):
             self.out.append(data)
 
 
-def render_rich_html_for_cli(sanitized_html: str) -> str:
-    """Render sanitized rich HTML into legible ANSI-free CLI text preserving links and images."""
+def render_rich_html_for_cli(
+    sanitized_html: str,
+    *,
+    media_items: Sequence[dict[str, Any]] | None = None,
+    display_mode: str = "cli",
+    osc8: bool = False,
+) -> str:
+    """Render sanitized rich HTML into legible CLI/Markdown/IDE text preserving links and clickable images."""
     if not sanitized_html:
         return ""
-    parser = _CliRichRenderer()
+    media_map: dict[str, dict[str, Any]] = {}
+    if media_items:
+        for item in media_items:
+            if not isinstance(item, dict):
+                continue
+            src = str(item.get("src") or "").strip()
+            aid = str(item.get("asset_id") or "").strip()
+            if src:
+                media_map[src] = item
+            if aid:
+                media_map[aid] = item
+                media_map[f"/api/assets/{aid}"] = item
+    parser = _CliRichRenderer(media_map=media_map, display_mode=display_mode, osc8=osc8)
     parser.feed(sanitized_html)
     parser.close()
     text = "".join(parser.out)

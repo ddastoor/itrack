@@ -24,6 +24,8 @@ from itrack_core.models import (
     INVERSE_RELATIONSHIP_MAP,
     MAX_SQLITE_INT,
     NotFoundError,
+    PRIORITY_SORT_RANK,
+    RESUME_ACTIVE_STATUSES,
     STATUS_SORT_RANK,
     SYNC_POINT_MARKER,
     TERMINAL_STATUSES,
@@ -132,9 +134,23 @@ PROVENANCE_MARKER_FILENAME: str = ".itrack-marker.json"
 PROVENANCE_APP_ID: str = "itrack"
 PROVENANCE_MARKER_TYPE: str = "itrack-data-dir"
 PROVENANCE_SCHEMA_VERSION: int = 1
+DATA_DIR_GITIGNORE_FILENAME: str = ".gitignore"
+DATA_DIR_GITIGNORE_CONTENT: str = (
+    "# iTrack ephemeral runtime & SQLite transient files (do not commit)\n"
+    "# Keep itrack.db, .itrack-marker.json, and assets/ checked into Git!\n"
+    "server.pid\n"
+    "server.json\n"
+    "server.log\n"
+    "server.lock\n"
+    "itrack.db-wal\n"
+    "itrack.db-shm\n"
+    "itrack.db-journal\n"
+    ".itrack-marker.json.tmp.*\n"
+)
 ITRACK_KNOWN_DATA_DIR_ENTRIES: frozenset[str] = frozenset(
     {
         PROVENANCE_MARKER_FILENAME,
+        DATA_DIR_GITIGNORE_FILENAME,
         "itrack.db",
         "itrack.db-wal",
         "itrack.db-shm",
@@ -494,6 +510,36 @@ def ensure_itrack_directory(
         }
 
 
+def ensure_data_dir_gitignore(target: Path) -> Path:
+    """Create a Git-safe `.gitignore` inside `itrack-issues/` if absent (preserving any user customizations)."""
+    gitignore_path = target / DATA_DIR_GITIGNORE_FILENAME
+    if not gitignore_path.exists():
+        try:
+            gitignore_path.write_text(DATA_DIR_GITIGNORE_CONTENT, encoding="utf-8")
+        except OSError:
+            pass
+    return gitignore_path
+
+
+def attach_http_urls_to_media(payload: Any, base_url: str | None) -> Any:
+    """Recursively populate `http_url` on enriched media/attachment dicts when a live server base URL is available."""
+    base = (base_url or "").strip().rstrip("/")
+    if not base:
+        return payload
+    if isinstance(payload, list):
+        for item in payload:
+            attach_http_urls_to_media(item, base)
+        return payload
+    if isinstance(payload, dict):
+        aid = payload.get("asset_id")
+        if isinstance(aid, str) and aid and "http_url" in payload and not payload.get("http_url"):
+            payload["http_url"] = f"{base}/api/assets/{aid}"
+        for val in payload.values():
+            if isinstance(val, (dict, list)):
+                attach_http_urls_to_media(val, base)
+    return payload
+
+
 def init_workspace(
     data_dir: str | Path | None = None,
     *,
@@ -505,6 +551,7 @@ def init_workspace(
         marker_existed = (target / PROVENANCE_MARKER_FILENAME).is_file()
         db_existed = (target / "itrack.db").is_file()
         prov = ensure_itrack_directory(target)
+        gitignore_path = ensure_data_dir_gitignore(target)
         store = IssueStore(target)
         try:
             info = store.provenance_info()
@@ -531,6 +578,7 @@ def init_workspace(
         "provenance_source": prov_source,
         "data_dir": str(target),
         "marker_file": str(target / PROVENANCE_MARKER_FILENAME),
+        "gitignore_file": str(gitignore_path),
         "db_path": str(target / "itrack.db"),
         "assets_dir": str(target / "assets"),
         "app": info["app"],
@@ -684,8 +732,20 @@ class IssueStore:
     def assets_dir(self) -> Path:
         return self._assets_dir
 
+    def checkpoint(self) -> None:
+        """Flush WAL frames into the primary SQLite database file so Git commits stay complete."""
+        with self._lock:
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            except Exception:
+                pass
+
     def close(self) -> None:
         with self._lock:
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            except Exception:
+                pass
             try:
                 self._conn.close()
             except Exception:
@@ -1314,11 +1374,44 @@ class IssueStore:
             except OSError:
                 pass
 
+    def _resolve_asset_paths(self, asset_id: str | None) -> tuple[str | None, str | None]:
+        aid = (asset_id or "").strip()
+        if not aid or not _ASSET_ID_SAFE_RE.match(aid):
+            return None, None
+        candidate = (self._assets_dir / aid).resolve()
+        return str(candidate), candidate.as_uri()
+
+    def _enrich_image_list(self, raw_images: Any) -> list[dict[str, Any]]:
+        if not isinstance(raw_images, list):
+            return []
+        enriched: list[dict[str, Any]] = []
+        for item in raw_images:
+            if not isinstance(item, dict):
+                continue
+            entry = dict(item)
+            src = str(entry.get("src") or "").strip()
+            aid = str(entry.get("asset_id") or "").strip() or None
+            if aid is None and src.startswith("/api/assets/"):
+                cand = src.removeprefix("/api/assets/").split("?", 1)[0].split("#", 1)[0].strip()
+                if cand and _ASSET_ID_SAFE_RE.match(cand):
+                    aid = cand
+                    entry["asset_id"] = aid
+            local_path, file_url = self._resolve_asset_paths(aid)
+            entry["local_path"] = local_path
+            entry["file_url"] = file_url
+            if src.startswith(("http://", "https://")):
+                entry.setdefault("http_url", src)
+            else:
+                entry.setdefault("http_url", None)
+            enriched.append(entry)
+        return enriched
+
     def _row_to_attachment(self, row: sqlite3.Row) -> dict[str, Any]:
         att_id = int(row["id"])
         issue_num = int(row["issue_number"])
         cid = int(row["comment_id"]) if row["comment_id"] is not None else None
         aid = row["asset_id"]
+        local_path, file_url = self._resolve_asset_paths(aid)
         return {
             "id": att_id,
             "issue_number": issue_num,
@@ -1333,6 +1426,9 @@ class IssueStore:
             "uploaded_by": row["uploaded_by"],
             "url": f"/api/assets/{aid}",
             "download_url": f"/api/issues/{issue_num}/attachments/{att_id}/download",
+            "local_path": local_path,
+            "file_url": file_url,
+            "http_url": None,
             "created_at": row["created_at"],
         }
 
@@ -1376,7 +1472,7 @@ class IssueStore:
             "summary": row["summary"],
             "description": row["description"],
             "description_text": row["description_text"],
-            "description_images": json.loads(row["description_images_json"] or "[]"),
+            "description_images": self._enrich_image_list(json.loads(row["description_images_json"] or "[]")),
             "status": row["status"],
             "priority": row["priority"],
             "issue_type": row["issue_type"],
@@ -1472,7 +1568,7 @@ class IssueStore:
             "author": row["author"],
             "body": row["body"],
             "body_text": row["body_text"],
-            "images": json.loads(row["images_json"] or "[]"),
+            "images": self._enrich_image_list(json.loads(row["images_json"] or "[]")),
             "attachments": att_list,
             "is_edited": bool(row["is_edited"]),
             "commit_sha": row["commit_sha"],
@@ -1576,9 +1672,13 @@ class IssueStore:
                     except OSError:
                         pass
                 raise
+        local_path, file_url = self._resolve_asset_paths(asset_id)
         return {
             "asset_id": asset_id,
             "url": f"/api/assets/{asset_id}",
+            "local_path": local_path,
+            "file_url": file_url,
+            "http_url": None,
             "original_filename": clean_filename,
             "mime_type": mime,
             "size_bytes": size_bytes,
@@ -1816,9 +1916,13 @@ class IssueStore:
         file_path = self._assets_dir / asset_id
         if not file_path.is_file():
             raise NotFoundError(f"Asset file '{asset_id}' not found.")
+        resolved_fp = file_path.resolve()
         meta = {
             "asset_id": row["asset_id"],
             "url": f"/api/assets/{row['asset_id']}",
+            "local_path": str(resolved_fp),
+            "file_url": resolved_fp.as_uri(),
+            "http_url": None,
             "original_filename": row["original_filename"],
             "mime_type": row["mime_type"],
             "size_bytes": int(row["size_bytes"]),
@@ -2037,6 +2141,139 @@ class IssueStore:
             "comment_count": issue["comment_count"],
             "attachment_count": issue["attachment_count"],
             "relationship_count": len(issue["relationships"]),
+        }
+
+    def get_resume_briefing(
+        self,
+        *,
+        include_closed: bool = False,
+        include_archived: bool = False,
+        statuses: Sequence[str] | str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Scan workspace issues for active work and [SYNC-POINT] resume handoff comments."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 500:
+            raise ValidationError("limit must be an integer between 1 and 500.")
+        status_filters = _normalize_multi_filter(statuses, VALID_STATUSES, "status")
+        marker_lower = SYNC_POINT_MARKER.lower()
+
+        with self._lock:
+            cur = self._conn.cursor()
+            where_clauses: list[str] = []
+            params: list[Any] = []
+            if not include_archived:
+                where_clauses.append("archived = 0")
+            if status_filters:
+                placeholders = ",".join("?" for _ in status_filters)
+                where_clauses.append(f"status IN ({placeholders})")
+                params.extend(status_filters)
+            where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+            rows = cur.execute(
+                f"SELECT * FROM issues {where_sql} ORDER BY updated_at DESC, number DESC;",
+                params,
+            ).fetchall()
+
+            candidates: list[dict[str, Any]] = []
+            counts_by_status: dict[str, int] = {}
+            with_sync_point = 0
+            active_without_sync_point = 0
+
+            for row in rows:
+                num = int(row["number"])
+                st = str(row["status"])
+                comments = self._list_comments_cur(cur, num)
+                sync_points = [
+                    c for c in comments if marker_lower in (c.get("body_text") or "").lower()
+                ]
+                has_sp = bool(sync_points)
+                is_active_status = st in RESUME_ACTIVE_STATUSES
+
+                include_row = bool(
+                    status_filters
+                    or is_active_status
+                    or (st == "open" and has_sp)
+                    or (include_closed and has_sp)
+                )
+
+                if not include_row:
+                    continue
+
+                summary_obj = self._row_to_issue_summary(cur, row)
+                latest_sp = sync_points[-1] if sync_points else None
+                latest_cmt = comments[-1] if comments else None
+                if has_sp:
+                    with_sync_point += 1
+                elif is_active_status:
+                    active_without_sync_point += 1
+                counts_by_status[st] = counts_by_status.get(st, 0) + 1
+
+                candidates.append(
+                    {
+                        "number": summary_obj["number"],
+                        "display_id": summary_obj["display_id"],
+                        "summary": summary_obj["summary"],
+                        "status": st,
+                        "priority": summary_obj["priority"],
+                        "issue_type": summary_obj["issue_type"],
+                        "assignee": summary_obj["assignee"],
+                        "claimed_by": summary_obj["claimed_by"],
+                        "milestone": summary_obj["milestone"],
+                        "labels": summary_obj["labels"],
+                        "archived": summary_obj["archived"],
+                        "checklist_progress": summary_obj["checklist_progress"],
+                        "comment_count": summary_obj["comment_count"],
+                        "sync_point_count": len(sync_points),
+                        "has_sync_point": has_sp,
+                        "latest_sync_point": latest_sp,
+                        "latest_comment": latest_cmt,
+                        "sync_points": sync_points,
+                        "updated_at": summary_obj["updated_at"],
+                        "created_at": summary_obj["created_at"],
+                    }
+                )
+
+        bucket_rank = {
+            "in_progress": 0,
+            "in_review": 1,
+            "blocked": 2,
+            "on_hold": 3,
+            "open": 4,
+            "resolved": 5,
+            "closed": 6,
+            "canceled": 7,
+        }
+
+        # Sort cleanly: status bucket asc, has_sync_point desc, latest sync_point/issue updated_at desc, priority desc
+        candidates.sort(
+            key=lambda it: (
+                str(
+                    (it["latest_sync_point"].get("updated_at") or it["latest_sync_point"].get("created_at") or "")
+                    if isinstance(it.get("latest_sync_point"), dict)
+                    else ""
+                ),
+                str(it.get("updated_at") or ""),
+                PRIORITY_SORT_RANK.get(str(it.get("priority") or ""), 0),
+                int(it.get("number") or 0),
+            ),
+            reverse=True,
+        )
+        candidates.sort(
+            key=lambda it: (
+                bucket_rank.get(str(it.get("status") or ""), 99),
+                0 if it.get("has_sync_point") else 1,
+            )
+        )
+        total = len(candidates)
+        limited = candidates[:limit]
+        return {
+            "ok": True,
+            "generated_at": utc_now_iso(),
+            "total": total,
+            "returned": len(limited),
+            "with_sync_point": with_sync_point,
+            "active_without_sync_point": active_without_sync_point,
+            "counts_by_status": counts_by_status,
+            "items": limited,
         }
 
     def list_issues(

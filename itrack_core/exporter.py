@@ -95,6 +95,37 @@ def _collect_referenced_assets(store: IssueStore, issues: list[dict[str, Any]]) 
     return assets_out
 
 
+def _strip_machine_local_media_fields(issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Strip host-specific runtime paths (local_path, file_url, http_url) so JSON exports remain portable."""
+    local_keys = ("local_path", "file_url", "http_url")
+    cleaned_issues: list[dict[str, Any]] = []
+    for raw_iss in issues:
+        iss = dict(raw_iss)
+        iss["description_images"] = [
+            {k: v for k, v in img.items() if k not in local_keys}
+            for img in (iss.get("description_images") or [])
+        ]
+        iss["attachments"] = [
+            {k: v for k, v in att.items() if k not in local_keys}
+            for att in (iss.get("attachments") or [])
+        ]
+        cleaned_cmts: list[dict[str, Any]] = []
+        for raw_cmt in iss.get("comments") or []:
+            cmt = dict(raw_cmt)
+            cmt["images"] = [
+                {k: v for k, v in img.items() if k not in local_keys}
+                for img in (cmt.get("images") or [])
+            ]
+            cmt["attachments"] = [
+                {k: v for k, v in att.items() if k not in local_keys}
+                for att in (cmt.get("attachments") or [])
+            ]
+            cleaned_cmts.append(cmt)
+        iss["comments"] = cleaned_cmts
+        cleaned_issues.append(iss)
+    return cleaned_issues
+
+
 def export_issues(
     store: IssueStore,
     *,
@@ -104,7 +135,9 @@ def export_issues(
 ) -> str:
     """Export single issue, filtered issues, or all issues to JSON, CSV, or Markdown."""
     clean_fmt = validate_enum(fmt, VALID_EXPORT_FORMATS, "format")
-    issues = _collect_issues_for_export(store, issue_number=issue_number, filter_kwargs=filter_kwargs)
+    issues = _strip_machine_local_media_fields(
+        _collect_issues_for_export(store, issue_number=issue_number, filter_kwargs=filter_kwargs)
+    )
 
     if clean_fmt == "json":
         assets = _collect_referenced_assets(store, issues)

@@ -37,10 +37,12 @@ from itrack_core.git_tracker import (
 )
 from itrack_core.mcp_server import get_mcp_tools_manifest, run_mcp_stdio_server
 from itrack_core.models import (
+    DEFAULT_DISPLAY_MODE,
     FEATURES_CATALOG,
     ITrackError,
     NotFoundError,
     ServerError,
+    VALID_DISPLAY_MODES,
     VALID_EXPORT_FORMATS,
     VALID_ISSUE_TYPES,
     VALID_STATUSES,
@@ -52,7 +54,12 @@ from itrack_core.models import (
     parse_positive_int,
     validate_enum,
 )
-from itrack_core.richtext import render_rich_html_for_cli
+from itrack_core.onboarding import (
+    inspect_repo_onboarding,
+    install_repo_onboarding,
+    remove_repo_onboarding,
+)
+from itrack_core.richtext import detect_caller_surface, render_rich_html_for_cli
 from itrack_core.server_ctl import (
     DEFAULT_SERVER_HOST,
     DEFAULT_SERVER_PORT,
@@ -63,6 +70,7 @@ from itrack_core.server_ctl import (
     _validate_host,
     _validate_port,
     _validate_timeout,
+    get_server_paths,
     get_server_status,
     restart_server,
     start_server,
@@ -72,6 +80,7 @@ from itrack_core.storage import (
     DEFAULT_REPO_ROOT,
     IssueStore,
     _UNSET as _STORE_UNSET,
+    attach_http_urls_to_media,
     init_workspace,
     resolve_data_dir,
 )
@@ -274,6 +283,16 @@ def _register_issue_subcommands(
     for cmd_name in show_cmds:
         p_show = subparsers.add_parser(cmd_name, parents=[global_parent], help="Show full issue details.")
         p_show.add_argument("issue_number", help="Issue number (e.g. 1 or #1).")
+        p_show.add_argument(
+            "--display",
+            default=DEFAULT_DISPLAY_MODE,
+            help="Caller display surface mode (auto|cli|markdown|ide, default: auto).",
+        )
+        p_show.add_argument(
+            "--open-images",
+            action="store_true",
+            help="Open embedded images in the OS image viewer/browser.",
+        )
         p_show.set_defaults(_handler="show")
 
     # context
@@ -283,6 +302,16 @@ def _register_issue_subcommands(
         help="Show full issue context including [SYNC-POINT] handoff comments.",
     )
     p_context.add_argument("issue_number", help="Issue number (e.g. 1 or #1).")
+    p_context.add_argument(
+        "--display",
+        default=DEFAULT_DISPLAY_MODE,
+        help="Caller display surface mode (auto|cli|markdown|ide, default: auto).",
+    )
+    p_context.add_argument(
+        "--open-images",
+        action="store_true",
+        help="Open embedded images in the OS image viewer/browser.",
+    )
     p_context.set_defaults(_handler="context")
 
     # edit
@@ -514,11 +543,31 @@ def build_parser() -> _ITrackArgumentParser:
     p_cmt_list.add_argument("--search", default=None, help="Filter comments by text, author, issue summary, or C-<ID>.")
     p_cmt_list.add_argument("--sort-order", default=None, help="Sort order (asc|desc).")
     p_cmt_list.add_argument("--include-archived", action="store_true", help="Include comments from archived issues when listing all comments.")
+    p_cmt_list.add_argument(
+        "--display",
+        default=DEFAULT_DISPLAY_MODE,
+        help="Caller display surface mode (auto|cli|markdown|ide, default: auto).",
+    )
+    p_cmt_list.add_argument(
+        "--open-images",
+        action="store_true",
+        help="Open embedded comment images in the OS viewer/browser.",
+    )
     p_cmt_list.set_defaults(_handler="comment_list")
 
     p_cmt_show = cmt_sub.add_parser("show", parents=[global_parent], help="Show a specific comment by globally unique C-<ID> or <issue_number> <comment_id>.")
     p_cmt_show.add_argument("target", help="Globally unique comment ID (e.g. C-4 or 4) OR issue number when paired with comment_id.")
     p_cmt_show.add_argument("comment_id", nargs="?", default=None, help="Optional comment ID when first argument is an issue number.")
+    p_cmt_show.add_argument(
+        "--display",
+        default=DEFAULT_DISPLAY_MODE,
+        help="Caller display surface mode (auto|cli|markdown|ide, default: auto).",
+    )
+    p_cmt_show.add_argument(
+        "--open-images",
+        action="store_true",
+        help="Open embedded comment images in the OS viewer/browser.",
+    )
     p_cmt_show.set_defaults(_handler="comment_show")
 
     p_cmt_edit = cmt_sub.add_parser("edit", parents=[global_parent], help="Edit an existing rich-text comment.")
@@ -882,6 +931,58 @@ def build_parser() -> _ITrackArgumentParser:
     p_mcp.add_argument("--manifest", action="store_true", help="Print MCP tool manifest and exit.")
     p_mcp.set_defaults(_handler="mcp")
 
+    # Workspace-wide Resume / Sync-Point Scanner
+    p_resume = subparsers.add_parser(
+        "resume",
+        parents=[global_parent],
+        help="Scan all active/interrupted issues and surface their latest [SYNC-POINT] resume instructions.",
+    )
+    p_resume.add_argument("--all", dest="include_closed", action="store_true", help="Also include resolved/closed/canceled issues that have [SYNC-POINT] comments.")
+    p_resume.add_argument("--include-closed", dest="include_closed", action="store_true", help="Alias for --all.")
+    p_resume.add_argument("--include-archived", action="store_true", help="Include archived issues.")
+    p_resume.add_argument("--status", action="append", default=None, help="Filter to specific status(es) (repeatable or CSV).")
+    p_resume.add_argument("--limit", type=int, default=50, help="Maximum issues to return (default: 50).")
+    p_resume.add_argument(
+        "--display",
+        default=DEFAULT_DISPLAY_MODE,
+        help="Caller display surface mode (auto|cli|markdown|ide, default: auto).",
+    )
+    p_resume.add_argument("--open-images", action="store_true", help="Open embedded images from surfaced sync-point comments.")
+    p_resume.set_defaults(_handler="resume")
+
+    # Two-Mode Bootstrap / Continuation Repo Onboarding
+    p_onboard = subparsers.add_parser(
+        "onboard",
+        parents=[global_parent],
+        help="Inspect or install non-destructive Continuation Mode instructions (AGENTS.md, CLAUDE.md) in a host repository.",
+    )
+    onboard_sub = p_onboard.add_subparsers(dest="onboard_action", metavar="<status|install|remove>")
+    for act in ("status", "install", "remove"):
+        p_ob_act = onboard_sub.add_parser(
+            act,
+            parents=[global_parent],
+            help=f"{act.title()} host-repository Continuation Mode onboarding instructions.",
+        )
+        p_ob_act.add_argument("--repo", default=None, help="Target host repository directory (default: current directory).")
+        p_ob_act.add_argument("--files", default=None, help="Comma-separated repo-relative instruction files (default: AGENTS.md,CLAUDE.md).")
+        if act == "install":
+            p_ob_act.add_argument("--force", action="store_true", help="Allow installing even inside the upstream iTrack source repository.")
+        p_ob_act.set_defaults(_handler=f"onboard_{act}")
+    p_onboard.set_defaults(_handler="onboard_help")
+
+    # Asset Inspection & Opening
+    p_asset = subparsers.add_parser("asset", parents=[global_parent], help="Inspect or open stored image/file assets.")
+    asset_sub = p_asset.add_subparsers(dest="asset_action", metavar="<open|meta>")
+    p_asset_open = asset_sub.add_parser("open", parents=[global_parent], help="Open an embedded image/asset in the OS viewer or browser.")
+    p_asset_open.add_argument("asset_id", help="Asset ID (e.g. abc123.png) or /api/assets/<ID> URL.")
+    p_asset_open.add_argument("--no-launch", action="store_true", help="Resolve and print local/HTTP URLs without launching the OS viewer.")
+    p_asset_open.set_defaults(_handler="asset_open")
+
+    p_asset_meta = asset_sub.add_parser("meta", parents=[global_parent], help="Show metadata and local/file/HTTP URLs for a stored asset.")
+    p_asset_meta.add_argument("asset_id", help="Asset ID (e.g. abc123.png) or /api/assets/<ID> URL.")
+    p_asset_meta.set_defaults(_handler="asset_meta")
+    p_asset.set_defaults(_handler="asset_help")
+
     return parser
 
 
@@ -1153,7 +1254,124 @@ def _resolve_cli_comment_traceability(args: argparse.Namespace, *, partial: bool
     return out, has_any
 
 
-def _print_issue_detail_human(issue: dict[str, Any]) -> None:
+def _resolve_display_context(raw_display: str | None) -> tuple[str, bool, dict[str, Any]]:
+    mode_in = validate_enum(raw_display or DEFAULT_DISPLAY_MODE, VALID_DISPLAY_MODES, "display")
+    surface = detect_caller_surface()
+    if mode_in == "auto":
+        effective = str(surface["recommended_display"])
+        osc8 = bool(surface["osc8_supported"]) and effective == "cli"
+    else:
+        effective = mode_in
+        osc8 = bool(surface["osc8_supported"]) and effective == "cli"
+    return effective, osc8, surface
+
+
+def _get_live_server_url(data_dir: str | Path | None) -> str | None:
+    try:
+        paths = get_server_paths(data_dir)
+        if not paths.meta_file.is_file():
+            return None
+        st = get_server_status(data_dir)
+        if st.get("running") and st.get("url"):
+            return str(st["url"]).rstrip("/")
+    except Exception:
+        return None
+    return None
+
+
+def _collect_media_targets(payload: Any) -> list[dict[str, str]]:
+    found: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def _walk(obj: Any) -> None:
+        if isinstance(obj, list):
+            for it in obj:
+                _walk(it)
+            return
+        if not isinstance(obj, dict):
+            return
+        if "file_url" in obj and ("src" in obj or "asset_id" in obj):
+            f_url = str(obj.get("file_url") or "").strip()
+            h_url = str(obj.get("http_url") or "").strip()
+            target = f_url or h_url
+            if target and target not in seen:
+                seen.add(target)
+                found.append(
+                    {
+                        "asset_id": str(obj.get("asset_id") or ""),
+                        "alt": str(obj.get("alt") or obj.get("filename") or obj.get("original_filename") or ""),
+                        "url": target,
+                        "local_path": str(obj.get("local_path") or ""),
+                    }
+                )
+        for key in ("description_images", "images", "comments", "items", "issue", "latest_sync_point"):
+            if key in obj:
+                _walk(obj[key])
+
+    _walk(payload)
+    return found
+
+
+def _open_media_url(url: str, *, no_launch: bool = False) -> bool:
+    if no_launch or os.environ.get("ITRACK_NO_BROWSER", "").strip() in ("1", "true", "yes"):
+        return False
+    try:
+        return bool(webbrowser.open(url))
+    except Exception:
+        return False
+
+
+def _maybe_open_images(payload: Any, *, open_images: bool, no_launch: bool = False) -> list[dict[str, Any]]:
+    if not open_images:
+        return []
+    targets = _collect_media_targets(payload)
+    opened: list[dict[str, Any]] = []
+    for t in targets:
+        launched = _open_media_url(t["url"], no_launch=no_launch)
+        opened.append({**t, "launched": launched})
+    return opened
+
+
+def _format_comment_markdown_card(c: dict[str, Any], *, include_issue_header: bool = False) -> str:
+    c_uid = c.get("display_id") or f"C-{c['id']}"
+    created = format_timestamp_seconds(c.get("created_at"))
+    edited = f" *(edited {format_timestamp_seconds(c.get('updated_at'))})*" if c.get("is_edited") else ""
+    issue_part = ""
+    if include_issue_header:
+        st_lbl = c.get("issue_status") or "unknown"
+        sum_lbl = c.get("issue_summary") or ""
+        issue_part = f" — `#{c['issue_number']}` [{st_lbl}] {sum_lbl}"
+    header = f"### [{c_uid}]{issue_part}\n**Author:** {c.get('author') or 'anonymous'} | **Timestamp:** `{created}`{edited}"
+    trace_line = _format_comment_traceability_line(c)
+    body = render_rich_html_for_cli(
+        c.get("body", ""),
+        media_items=c.get("images") or [],
+        display_mode="ide",
+        osc8=False,
+    )
+    parts = [header]
+    if trace_line:
+        parts.append(f"**{trace_line}**")
+    parts.append("")
+    parts.append(body)
+    atts = c.get("attachments") or []
+    if atts:
+        parts.append("")
+        for catt in atts:
+            f_url = catt.get("file_url")
+            if f_url:
+                parts.append(f"- [Attachment #{catt['id']}] [{catt['filename']}]({f_url}) ({catt['mime_type']}, {catt['size_bytes']} bytes)")
+            else:
+                parts.append(f"- [Attachment #{catt['id']}] {catt['filename']} ({catt['mime_type']}, {catt['size_bytes']} bytes)")
+    return "\n".join(parts)
+
+
+def _print_issue_detail_human(
+    issue: dict[str, Any],
+    *,
+    display_mode: str = "cli",
+    osc8: bool = False,
+) -> None:
     lines: list[str] = [
         f"{issue['display_id']} — {issue['summary']}",
         f"Status: {issue['status']} | Priority: {issue['priority']} | Type: {issue['issue_type']}"
@@ -1173,7 +1391,14 @@ def _print_issue_detail_human(issue: dict[str, Any]) -> None:
     lines.append(f"Ready Queue Eligible: {'yes' if issue.get('is_ready') else 'no'}")
     lines.append("")
     lines.append("Description:")
-    lines.append(render_rich_html_for_cli(issue.get("description", "")))
+    lines.append(
+        render_rich_html_for_cli(
+            issue.get("description", ""),
+            media_items=issue.get("description_images") or [],
+            display_mode=display_mode,
+            osc8=osc8,
+        )
+    )
 
     checklist = issue.get("checklist", [])
     cl_prog = issue.get("checklist_progress") or {"done": 0, "total": len(checklist), "pct": 0.0}
@@ -1245,19 +1470,29 @@ def _print_issue_detail_human(issue: dict[str, Any]) -> None:
     lines.append(f"Comments ({len(comments)}):")
     if comments:
         for c in comments:
+            if display_mode in ("markdown", "ide"):
+                lines.append("")
+                lines.append(_format_comment_markdown_card(c, include_issue_header=False))
+                continue
             edited = f" [edited {format_timestamp_seconds(c['updated_at'])}]" if c.get("is_edited") else ""
             c_uid = c.get("display_id") or f"C-{c['id']}"
             lines.append(f"  [{c_uid}] Comment #{c['id']} by {c['author']} ({format_timestamp_seconds(c['created_at'])}){edited}:")
             trace_line = _format_comment_traceability_line(c)
             if trace_line:
                 lines.append(f"    {trace_line}")
-            rendered = render_rich_html_for_cli(c.get("body", ""))
+            rendered = render_rich_html_for_cli(
+                c.get("body", ""),
+                media_items=c.get("images") or [],
+                display_mode=display_mode,
+                osc8=osc8,
+            )
             for rline in rendered.splitlines() or [""]:
                 lines.append(f"    {rline}")
             for catt in c.get("attachments", []):
                 catt_ts = format_timestamp_seconds(catt.get("created_at"))
+                catt_link = f" -> {catt['file_url']}" if catt.get("file_url") else ""
                 lines.append(
-                    f"    [Attachment #{catt['id']}] {catt['filename']} ({catt['mime_type']}, {catt['size_bytes']} bytes, {catt_ts})"
+                    f"    [Attachment #{catt['id']}] {catt['filename']} ({catt['mime_type']}, {catt['size_bytes']} bytes, {catt_ts}){catt_link}"
                 )
     else:
         lines.append("  (none)")
@@ -1274,22 +1509,94 @@ def _print_issue_detail_human(issue: dict[str, Any]) -> None:
     sys.stdout.write("\n".join(lines) + "\n")
 
 
-def _print_issue_context_human(ctx: dict[str, Any]) -> None:
+def _print_issue_context_human(
+    ctx: dict[str, Any],
+    *,
+    display_mode: str = "cli",
+    osc8: bool = False,
+) -> None:
     issue = ctx["issue"]
-    _print_issue_detail_human(issue)
+    _print_issue_detail_human(issue, display_mode=display_mode, osc8=osc8)
     sys.stdout.write(
         f"\nSync Points: {ctx['sync_point_count']} | Comments: {ctx['comment_count']} | "
         f"Attachments: {ctx['attachment_count']} | Relationships: {ctx['relationship_count']}\n"
     )
     latest = ctx.get("latest_sync_point")
     if latest:
+        l_uid = latest.get("display_id") or f"C-{latest['id']}"
         sys.stdout.write(
-            f"Latest [SYNC-POINT] (Comment #{latest['id']} by {latest['author']} at {format_timestamp_seconds(latest['updated_at'])}):\n"
+            f"Latest [SYNC-POINT] (Comment #{latest['id']} [{l_uid}] by {latest['author']} at {format_timestamp_seconds(latest['updated_at'])}):\n"
         )
-        for line in render_rich_html_for_cli(latest.get("body", "")).splitlines() or [""]:
+        for line in render_rich_html_for_cli(
+            latest.get("body", ""),
+            media_items=latest.get("images") or [],
+            display_mode=display_mode,
+            osc8=osc8,
+        ).splitlines() or [""]:
             sys.stdout.write(f"  {line}\n")
     else:
         sys.stdout.write("Latest [SYNC-POINT]: (none)\n")
+
+
+def _print_resume_briefing_human(
+    res: dict[str, Any],
+    *,
+    display_mode: str = "cli",
+    osc8: bool = False,
+) -> None:
+    items = res.get("items") or []
+    sys.stdout.write(
+        f"iTrack Resume Briefing (generated {format_timestamp_seconds(res.get('generated_at'))}) — "
+        f"Total: {res['total']} | With [SYNC-POINT]: {res['with_sync_point']} | "
+        f"Active Without Sync Point: {res['active_without_sync_point']}\n"
+    )
+    if not items:
+        sys.stdout.write("  No active issues or [SYNC-POINT] resume handoffs found.\n")
+        return
+    for it in items:
+        cl = it.get("checklist_progress") or {"done": 0, "total": 0}
+        sys.stdout.write(
+            f"\n{it['display_id']} [{it['status']}] ({it['priority']}, {it['issue_type']}) — {it['summary']} "
+            f"[Updated: {format_timestamp_seconds(it.get('updated_at'))} | Checklist: {cl['done']}/{cl['total']} | Sync Points: {it['sync_point_count']}]\n"
+        )
+        latest = it.get("latest_sync_point")
+        if isinstance(latest, dict):
+            if display_mode in ("markdown", "ide"):
+                sys.stdout.write(_format_comment_markdown_card(latest, include_issue_header=False) + "\n")
+            else:
+                l_uid = latest.get("display_id") or f"C-{latest['id']}"
+                sys.stdout.write(
+                    f"  Latest [SYNC-POINT] [{l_uid}] by {latest['author']} ({format_timestamp_seconds(latest.get('updated_at') or latest.get('created_at'))}):\n"
+                )
+                trace_line = _format_comment_traceability_line(latest)
+                if trace_line:
+                    sys.stdout.write(f"    {trace_line}\n")
+                for line in render_rich_html_for_cli(
+                    latest.get("body", ""),
+                    media_items=latest.get("images") or [],
+                    display_mode=display_mode,
+                    osc8=osc8,
+                ).splitlines() or [""]:
+                    sys.stdout.write(f"    {line}\n")
+        else:
+            sys.stdout.write("  Latest [SYNC-POINT]: (none recorded yet)\n")
+
+
+def _print_onboard_status_human(res: dict[str, Any]) -> None:
+    sys.stdout.write(
+        f"iTrack Repo Onboarding — Mode: {res['mode']} | Repo: {res['repo_root']}\n"
+        f"  itrack.py: {res['itrack_rel_path']} ({'present' if res['itrack_present'] else 'missing'}, "
+        f"git_tracked={'yes' if res['git_tracked']['itrack'] else 'no'})\n"
+        f"  Data dir : {res['data_dir_rel_path']}/ "
+        f"({'initialized' if res['data_dir_initialized'] else 'not initialized'}, "
+        f".gitignore={'present' if res['data_dir_gitignore_present'] else 'missing'}, "
+        f"git_tracked={'yes' if res['git_tracked']['data_dir'] else 'no'})\n"
+    )
+    for f_info in res.get("files") or []:
+        st = "up-to-date" if f_info["up_to_date"] else ("installed (outdated)" if f_info["has_fenced_block"] else "not installed")
+        sys.stdout.write(f"  File     : {f_info['file']} — {st}\n")
+    for act in res.get("actions") or []:
+        sys.stdout.write(f"  Action   : {act['file']} -> {act['action']}\n")
 
 
 def _finalize_comment_attachments_and_status(
@@ -1701,6 +2008,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             "view_help",
             "git_hook_help",
             "commit_help",
+            "onboard_help",
+            "asset_help",
         ):
             raise ValidationError("Incomplete subcommand. Run with --help to see available subcommands.")
 
@@ -1817,6 +2126,35 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 sys.stdout.write(f"{msg} iTrack post-commit hook block at {res['hook_path']}\n")
             return 0
 
+        if handler == "onboard_status":
+            res = inspect_repo_onboarding(repo_path=args.repo, data_dir=data_dir_arg, files=args.files)
+            if json_mode:
+                _print_json(res)
+            else:
+                _print_onboard_status_human(res)
+            return 0
+
+        if handler == "onboard_install":
+            res = install_repo_onboarding(
+                repo_path=args.repo,
+                data_dir=data_dir_arg,
+                files=args.files,
+                force=bool(getattr(args, "force", False)),
+            )
+            if json_mode:
+                _print_json(res)
+            else:
+                _print_onboard_status_human(res)
+            return 0
+
+        if handler == "onboard_remove":
+            res = remove_repo_onboarding(repo_path=args.repo, data_dir=data_dir_arg, files=args.files)
+            if json_mode:
+                _print_json(res)
+            else:
+                _print_onboard_status_human(res)
+            return 0
+
         store = IssueStore(data_dir_arg)
         try:
             if handler in ("create", "subissue_add"):
@@ -1910,19 +2248,71 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 return 0
 
             if handler == "show":
+                disp_mode, osc8, _surf = _resolve_display_context(getattr(args, "display", DEFAULT_DISPLAY_MODE))
                 issue = store.get_issue(args.issue_number)
+                attach_http_urls_to_media(issue, _get_live_server_url(store.data_dir))
+                opened = _maybe_open_images(issue, open_images=bool(getattr(args, "open_images", False)))
                 if json_mode:
+                    if opened:
+                        issue["opened_images"] = opened
                     _print_json(issue)
                 else:
-                    _print_issue_detail_human(issue)
+                    _print_issue_detail_human(issue, display_mode=disp_mode, osc8=osc8)
                 return 0
 
             if handler == "context":
+                disp_mode, osc8, _surf = _resolve_display_context(getattr(args, "display", DEFAULT_DISPLAY_MODE))
                 ctx = store.get_issue_context(args.issue_number)
+                attach_http_urls_to_media(ctx, _get_live_server_url(store.data_dir))
+                opened = _maybe_open_images(ctx, open_images=bool(getattr(args, "open_images", False)))
                 if json_mode:
+                    if opened:
+                        ctx["opened_images"] = opened
                     _print_json(ctx)
                 else:
-                    _print_issue_context_human(ctx)
+                    _print_issue_context_human(ctx, display_mode=disp_mode, osc8=osc8)
+                return 0
+
+            if handler == "resume":
+                disp_mode, osc8, _surf = _resolve_display_context(getattr(args, "display", DEFAULT_DISPLAY_MODE))
+                res = store.get_resume_briefing(
+                    include_closed=bool(getattr(args, "include_closed", False)),
+                    include_archived=bool(getattr(args, "include_archived", False)),
+                    statuses=getattr(args, "status", None),
+                    limit=int(getattr(args, "limit", 50)),
+                )
+                attach_http_urls_to_media(res, _get_live_server_url(store.data_dir))
+                opened = _maybe_open_images(res, open_images=bool(getattr(args, "open_images", False)))
+                if json_mode:
+                    if opened:
+                        res["opened_images"] = opened
+                    _print_json(res)
+                else:
+                    _print_resume_briefing_human(res, display_mode=disp_mode, osc8=osc8)
+                return 0
+
+            if handler in ("asset_open", "asset_meta"):
+                raw_aid = str(args.asset_id).strip()
+                if raw_aid.startswith("/api/assets/"):
+                    raw_aid = raw_aid.removeprefix("/api/assets/").split("?", 1)[0].split("#", 1)[0].strip()
+                _fp, meta = store.get_asset(raw_aid)
+                attach_http_urls_to_media(meta, _get_live_server_url(store.data_dir))
+                launched = False
+                if handler == "asset_open":
+                    target_url = str(meta.get("file_url") or meta.get("http_url") or "")
+                    launched = _open_media_url(target_url, no_launch=bool(getattr(args, "no_launch", False)))
+                    meta["launched"] = launched
+                if json_mode:
+                    _print_json({"ok": True, **meta})
+                else:
+                    action_lbl = "Opened" if launched else "Resolved"
+                    sys.stdout.write(
+                        f"{action_lbl} asset {meta['asset_id']} ({meta['original_filename']}, {meta['mime_type']}, {meta['size_bytes']} bytes)\n"
+                        f"  File URL  : {meta['file_url']}\n"
+                        f"  Local Path: {meta['local_path']}\n"
+                    )
+                    if meta.get("http_url"):
+                        sys.stdout.write(f"  Web UI URL: {meta['http_url']}\n")
                 return 0
 
             if handler == "edit":
@@ -2306,6 +2696,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 return 0
 
             if handler == "comment_list":
+                disp_mode, osc8, _surf = _resolve_display_context(getattr(args, "display", DEFAULT_DISPLAY_MODE))
                 if args.issue_number is not None and args.issue_filter is not None:
                     raise ValidationError("Specify either positional <issue_number> or --issue, not both.")
                 if args.all_comments and (args.issue_number is not None or args.issue_filter is not None):
@@ -2345,7 +2736,11 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         sort_order=args.sort_order,
                         include_archived=bool(args.include_archived),
                     )
+                attach_http_urls_to_media(payload, _get_live_server_url(store.data_dir))
+                opened = _maybe_open_images(payload, open_images=bool(getattr(args, "open_images", False)))
                 if json_mode:
+                    if opened:
+                        payload["opened_images"] = opened
                     _print_json(payload)
                 else:
                     cmts_out = payload["items"]
@@ -2357,6 +2752,9 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     if not cmts_out:
                         sys.stdout.write("  No matching comments found.\n")
                     for c in cmts_out:
+                        if disp_mode in ("markdown", "ide"):
+                            sys.stdout.write("\n" + _format_comment_markdown_card(c, include_issue_header=(payload["issue_number"] is None)) + "\n")
+                            continue
                         edited = f" [edited {format_timestamp_seconds(c['updated_at'])}]" if c.get("is_edited") else ""
                         c_uid = c.get("display_id") or f"C-{c['id']}"
                         issue_ctx = ""
@@ -2370,32 +2768,49 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         trace_line = _format_comment_traceability_line(c)
                         if trace_line:
                             sys.stdout.write(f"    {trace_line}\n")
-                        for line in render_rich_html_for_cli(c["body"]).splitlines() or [""]:
+                        for line in render_rich_html_for_cli(
+                            c["body"],
+                            media_items=c.get("images") or [],
+                            display_mode=disp_mode,
+                            osc8=osc8,
+                        ).splitlines() or [""]:
                             sys.stdout.write(f"    {line}\n")
                         for catt in c.get("attachments", []):
-                            sys.stdout.write(f"    [Attachment #{catt['id']}] {catt['filename']}\n")
+                            catt_link = f" -> {catt['file_url']}" if catt.get("file_url") else ""
+                            sys.stdout.write(f"    [Attachment #{catt['id']}] {catt['filename']}{catt_link}\n")
                 return 0
 
             if handler == "comment_show":
+                disp_mode, osc8, _surf = _resolve_display_context(getattr(args, "display", DEFAULT_DISPLAY_MODE))
                 if args.comment_id is None:
                     cmt = store.get_comment_by_id(args.target)
                 else:
                     cmt = store.get_comment(args.target, args.comment_id)
+                attach_http_urls_to_media(cmt, _get_live_server_url(store.data_dir))
+                opened = _maybe_open_images(cmt, open_images=bool(getattr(args, "open_images", False)))
                 if json_mode:
+                    if opened:
+                        cmt["opened_images"] = opened
                     _print_json(cmt)
                 else:
-                    edited = f" [edited {format_timestamp_seconds(cmt['updated_at'])}]" if cmt.get("is_edited") else ""
-                    c_uid = cmt.get("display_id") or f"C-{cmt['id']}"
-                    st_ctx = f" [{cmt['issue_status']}]" if cmt.get("issue_status") else ""
-                    sys.stdout.write(
-                        f"[{c_uid}] Comment #{cmt['id']} on #{cmt['issue_number']}{st_ctx} by {cmt['author']} ({format_timestamp_seconds(cmt['created_at'])}){edited}:\n"
-                    )
-                    trace_line = _format_comment_traceability_line(cmt)
-                    if trace_line:
-                        sys.stdout.write(f"  {trace_line}\n")
-                    sys.stdout.write(f"{render_rich_html_for_cli(cmt['body'])}\n")
-                    for catt in cmt.get("attachments", []):
-                        sys.stdout.write(f"  [Attachment #{catt['id']}] {catt['filename']}\n")
+                    if disp_mode in ("markdown", "ide"):
+                        sys.stdout.write(_format_comment_markdown_card(cmt, include_issue_header=True) + "\n")
+                    else:
+                        edited = f" [edited {format_timestamp_seconds(cmt['updated_at'])}]" if cmt.get("is_edited") else ""
+                        c_uid = cmt.get("display_id") or f"C-{cmt['id']}"
+                        st_ctx = f" [{cmt['issue_status']}]" if cmt.get("issue_status") else ""
+                        sys.stdout.write(
+                            f"[{c_uid}] Comment #{cmt['id']} on #{cmt['issue_number']}{st_ctx} by {cmt['author']} ({format_timestamp_seconds(cmt['created_at'])}){edited}:\n"
+                        )
+                        trace_line = _format_comment_traceability_line(cmt)
+                        if trace_line:
+                            sys.stdout.write(f"  {trace_line}\n")
+                        sys.stdout.write(
+                            f"{render_rich_html_for_cli(cmt['body'], media_items=cmt.get('images') or [], display_mode=disp_mode, osc8=osc8)}\n"
+                        )
+                        for catt in cmt.get("attachments", []):
+                            catt_link = f" -> {catt['file_url']}" if catt.get("file_url") else ""
+                            sys.stdout.write(f"  [Attachment #{catt['id']}] {catt['filename']}{catt_link}\n")
                 return 0
 
             if handler in ("comment_edit", "comment_append"):

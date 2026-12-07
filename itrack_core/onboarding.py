@@ -1,0 +1,319 @@
+"""Two-mode (Bootstrap vs. Continuation) host-repository onboarding and instruction manager."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import subprocess
+from typing import Any
+
+from itrack_core.models import (
+    ConflictError,
+    DEFAULT_ONBOARD_FILES,
+    SYNC_POINT_MARKER,
+    ValidationError,
+    VERSION,
+)
+from itrack_core.storage import (
+    DEFAULT_REPO_ROOT,
+    PROVENANCE_MARKER_FILENAME,
+    resolve_data_dir,
+)
+
+ONBOARD_BEGIN_MARKER: str = "<!-- BEGIN ITRACK CONTINUATION INSTRUCTIONS -->"
+ONBOARD_END_MARKER: str = "<!-- END ITRACK CONTINUATION INSTRUCTIONS -->"
+_FENCED_BLOCK_RE = re.compile(
+    re.escape(ONBOARD_BEGIN_MARKER) + r".*?" + re.escape(ONBOARD_END_MARKER) + r"\n?",
+    flags=re.DOTALL,
+)
+
+
+def _normalize_target_files(files: list[str] | tuple[str, ...] | str | None) -> list[str]:
+    if files is None:
+        return list(DEFAULT_ONBOARD_FILES)
+    raw_items: list[str] = []
+    if isinstance(files, str):
+        raw_items = [p.strip() for p in files.split(",") if p.strip()]
+    else:
+        for item in files:
+            if not isinstance(item, str):
+                raise ValidationError("Onboarding file paths must be strings.")
+            raw_items.extend(p.strip() for p in item.split(",") if p.strip())
+    if not raw_items:
+        raise ValidationError("At least one onboarding instruction file must be specified.")
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for rel in raw_items:
+        if "\n" in rel or "\r" in rel:
+            raise ValidationError(f"Invalid onboarding file path '{rel}': newlines are not allowed.")
+        p = Path(rel)
+        if p.is_absolute() or ".." in p.parts:
+            raise ValidationError(
+                f"Invalid onboarding file path '{rel}': must be a relative path inside the repository."
+            )
+        norm = p.as_posix()
+        if norm in ("", "."):
+            raise ValidationError(f"Invalid onboarding file path '{rel}'.")
+        if norm not in seen:
+            seen.add(norm)
+            cleaned.append(norm)
+    return cleaned
+
+
+def _resolve_repo_root(repo_path: str | Path | None = None) -> Path:
+    base = Path(repo_path).expanduser().resolve() if repo_path else Path.cwd().resolve()
+    if not base.exists() or not base.is_dir():
+        raise ValidationError(f"Repository path '{base}' does not exist or is not a directory.")
+    return base
+
+
+def _is_git_repo(repo_root: Path) -> bool:
+    if (repo_root / ".git").exists():
+        return True
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--is-inside-work-tree"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
+    except Exception:
+        return False
+
+
+def _git_has_tracked_files(repo_root: Path, rel_path: str) -> bool:
+    if not _is_git_repo(repo_root):
+        return False
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "ls-files", "--", rel_path],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return proc.returncode == 0 and bool(proc.stdout.strip())
+    except Exception:
+        return False
+
+
+def _detect_itrack_script(repo_root: Path) -> tuple[Path, str, bool]:
+    candidates = [
+        repo_root / "itrack" / "itrack.py",
+        repo_root / "itrack.py",
+        DEFAULT_REPO_ROOT / "itrack.py",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                rel = cand.resolve().relative_to(repo_root.resolve()).as_posix()
+                return cand.resolve(), rel, True
+            except ValueError:
+                continue
+    default_rel = "itrack/itrack.py"
+    return (repo_root / default_rel), default_rel, False
+
+
+def _rel_display(path: Path, repo_root: Path) -> str:
+    try:
+        return path.resolve().relative_to(repo_root.resolve()).as_posix()
+    except ValueError:
+        return os.path.relpath(str(path.resolve()), str(repo_root.resolve())).replace("\\", "/")
+
+
+def render_continuation_instructions(
+    itrack_rel_path: str = "itrack/itrack.py",
+    data_dir_rel_path: str = "itrack-issues",
+) -> str:
+    """Render the canonical fenced Continuation Mode instructions for host repositories."""
+    script_ref = itrack_rel_path.strip() or "itrack/itrack.py"
+    data_ref = data_dir_rel_path.strip().rstrip("/") or "itrack-issues"
+    itrack_dir_ref = str(Path(script_ref).parent.as_posix())
+    checked_in_paths = (
+        f"`{itrack_dir_ref}/` and `{data_ref}/`"
+        if itrack_dir_ref not in ("", ".")
+        else f"`{script_ref}` and `{data_ref}/`"
+    )
+    lines = [
+        ONBOARD_BEGIN_MARKER,
+        f"## iTrack Issue Tracker — Continuation Mode (v{VERSION})",
+        "",
+        f"This repository already has **iTrack** checked in at `{script_ref}` with its checked-in issue database and assets in `{data_ref}/`. You are in **Continuation Mode** (do **NOT** re-download iTrack from `ddastoor/itrack`, and **NEVER** modify, edit, or patch any file inside `{itrack_dir_ref if itrack_dir_ref not in ('', '.') else 'itrack'}/`).",
+        "",
+        "### Mandatory First Steps in Every New Session or Fresh Machine",
+        f"1. **Self-learn from zero arguments first:** Run `python3 {script_ref}` with **no arguments**, then follow the discovery ladder (`python3 {script_ref} --help` -> `python3 {script_ref} --self-learn`) before operating iTrack.",
+        f"2. **Scan for active work & `{SYNC_POINT_MARKER}` resume instructions:** Right after self-learning, run `python3 {script_ref} resume --json` to inspect all active/interrupted issues and their latest `{SYNC_POINT_MARKER}` resume comments, present a concise briefing (`#N`, `Status`, `C-<ID>`, timestamp, Git SHA, next step), and confirm with the user before resuming implementation (unless they already asked you to resume).",
+        "3. **Track ALL work exclusively in iTrack & wait for go-ahead:** Triage new/updated requests into iTrack first, report added/updated `#N` issues on screen (always including `Status` and second-precision timestamps), and pause for user go-ahead before coding.",
+        f"4. **Keep iTrack checked into Git on every change:** Both {checked_in_paths} (`itrack.db`, `.itrack-marker.json`, `assets/`) are versioned parts of this repository. Whenever issues, comments, checklists, attachments, or statuses are added, updated, or deleted, stage and commit the updated `{data_ref}/` files (ephemeral `server.*` & SQLite `-wal`/`-shm` files remain ignored via `{data_ref}/.gitignore`).",
+        f"5. **Save chronological `{SYNC_POINT_MARKER}` handoffs on pause or interruption:** Before stopping for the day, restarting, or pausing mid-work, post a **new chronological `{SYNC_POINT_MARKER}` comment** (`python3 {script_ref} comment sync <N> --auto-git --body \"...\" --json`) on every ongoing issue covering completed work, modified files & Git SHA/branch, verification status, exact next step, and blockers — and commit `{data_ref}/`.",
+        ONBOARD_END_MARKER,
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def inspect_repo_onboarding(
+    repo_path: str | Path | None = None,
+    data_dir: str | Path | None = None,
+    files: list[str] | tuple[str, ...] | str | None = None,
+) -> dict[str, Any]:
+    """Inspect Bootstrap vs. Continuation Mode readiness for a host repository."""
+    repo_root = _resolve_repo_root(repo_path)
+    target_files = _normalize_target_files(files)
+    resolved_data = resolve_data_dir(data_dir, base_dir=repo_root)
+    data_rel = _rel_display(resolved_data, repo_root)
+    script_abs, script_rel, script_present = _detect_itrack_script(repo_root)
+
+    is_source_repo = (repo_root / "itrack_core" / "__init__.py").is_file()
+    data_initialized = (resolved_data / PROVENANCE_MARKER_FILENAME).is_file() and (resolved_data / "itrack.db").is_file()
+    data_gitignore_present = (resolved_data / ".gitignore").is_file()
+    expected_block = render_continuation_instructions(script_rel, data_rel)
+
+    file_statuses: list[dict[str, Any]] = []
+    any_installed = False
+    all_up_to_date = True
+    for rel in target_files:
+        fp = repo_root / rel
+        exists = fp.is_file()
+        content = fp.read_text(encoding="utf-8", errors="replace") if exists else ""
+        match = _FENCED_BLOCK_RE.search(content) if exists else None
+        has_block = match is not None
+        up_to_date = bool(match is not None and match.group(0).strip() == expected_block.strip())
+        if has_block:
+            any_installed = True
+        if not up_to_date:
+            all_up_to_date = False
+        file_statuses.append(
+            {
+                "file": rel,
+                "path": str(fp),
+                "exists": exists,
+                "has_fenced_block": has_block,
+                "up_to_date": up_to_date,
+            }
+        )
+
+    git_repo = _is_git_repo(repo_root)
+    itrack_dir_rel = str(Path(script_rel).parent.as_posix())
+    itrack_track_target = itrack_dir_rel if itrack_dir_rel not in ("", ".") else script_rel
+    itrack_tracked = _git_has_tracked_files(repo_root, itrack_track_target) if git_repo else False
+    data_tracked = _git_has_tracked_files(repo_root, data_rel) if git_repo else False
+
+    if script_present and data_initialized and any_installed:
+        mode = "continuation"
+    elif script_present or data_initialized or any_installed:
+        mode = "bootstrap_in_progress"
+    else:
+        mode = "bootstrap"
+
+    return {
+        "ok": True,
+        "mode": mode,
+        "repo_root": str(repo_root),
+        "is_itrack_source_repo": is_source_repo,
+        "itrack_script_path": str(script_abs),
+        "itrack_rel_path": script_rel,
+        "itrack_present": script_present,
+        "data_dir": str(resolved_data),
+        "data_dir_rel_path": data_rel,
+        "data_dir_initialized": data_initialized,
+        "data_dir_gitignore_present": data_gitignore_present,
+        "git_repo": git_repo,
+        "git_tracked": {
+            "itrack": itrack_tracked,
+            "data_dir": data_tracked,
+        },
+        "installed": any_installed,
+        "all_up_to_date": all_up_to_date and bool(file_statuses),
+        "files": file_statuses,
+        "snippet": expected_block,
+    }
+
+
+def install_repo_onboarding(
+    repo_path: str | Path | None = None,
+    data_dir: str | Path | None = None,
+    files: list[str] | tuple[str, ...] | str | None = None,
+    *,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Idempotently install or refresh the fenced Continuation Mode instructions in host repo files."""
+    status = inspect_repo_onboarding(repo_path=repo_path, data_dir=data_dir, files=files)
+    if status["is_itrack_source_repo"] and not force:
+        raise ConflictError(
+            "Refusing to modify instruction files inside the upstream iTrack source repository itself "
+            "(pass --force only if you intentionally want to write the Continuation Mode block here).",
+            code="itrack_source_repo",
+        )
+
+    repo_root = Path(status["repo_root"])
+    block = status["snippet"]
+    updated_files: list[dict[str, Any]] = []
+
+    for f_info in status["files"]:
+        fp = Path(f_info["path"])
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        if fp.is_file():
+            existing = fp.read_text(encoding="utf-8")
+            if _FENCED_BLOCK_RE.search(existing):
+                new_text = _FENCED_BLOCK_RE.sub(lambda _m: block, existing, count=1)
+                action = "unchanged" if new_text == existing else "updated"
+            else:
+                sep = "" if not existing.strip() else ("\n" if existing.endswith("\n\n") else ("\n\n" if existing.endswith("\n") else "\n\n"))
+                new_text = existing + sep + block
+                action = "appended"
+        else:
+            heading = f"# {fp.name} — Repository Agent Instructions\n\n"
+            new_text = heading + block
+            action = "created"
+
+        if action != "unchanged":
+            fp.write_text(new_text, encoding="utf-8")
+        updated_files.append({"file": f_info["file"], "path": str(fp), "action": action})
+
+    final_status = inspect_repo_onboarding(
+        repo_path=repo_root,
+        data_dir=data_dir,
+        files=[f["file"] for f in status["files"]],
+    )
+    final_status["actions"] = updated_files
+    return final_status
+
+
+def remove_repo_onboarding(
+    repo_path: str | Path | None = None,
+    data_dir: str | Path | None = None,
+    files: list[str] | tuple[str, ...] | str | None = None,
+) -> dict[str, Any]:
+    """Non-destructively remove only the fenced Continuation Mode block from host repo instruction files."""
+    status = inspect_repo_onboarding(repo_path=repo_path, data_dir=data_dir, files=files)
+    repo_root = Path(status["repo_root"])
+    actions: list[dict[str, Any]] = []
+
+    for f_info in status["files"]:
+        fp = Path(f_info["path"])
+        if not fp.is_file():
+            actions.append({"file": f_info["file"], "path": str(fp), "action": "absent"})
+            continue
+        existing = fp.read_text(encoding="utf-8")
+        if not _FENCED_BLOCK_RE.search(existing):
+            actions.append({"file": f_info["file"], "path": str(fp), "action": "not_present"})
+            continue
+        cleaned = _FENCED_BLOCK_RE.sub("", existing)
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+        if cleaned:
+            fp.write_text(cleaned + "\n", encoding="utf-8")
+            actions.append({"file": f_info["file"], "path": str(fp), "action": "removed"})
+        else:
+            fp.write_text("", encoding="utf-8")
+            actions.append({"file": f_info["file"], "path": str(fp), "action": "removed"})
+
+    final_status = inspect_repo_onboarding(
+        repo_path=repo_root,
+        data_dir=data_dir,
+        files=[f["file"] for f in status["files"]],
+    )
+    final_status["actions"] = actions
+    return final_status

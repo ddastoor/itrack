@@ -570,6 +570,16 @@ _SPA_HTML = r"""<!DOCTYPE html>
     display: flex; justify-content: space-between; align-items: center;
   }
   .palette-item:hover { border-color: var(--primary); }
+  .rich-rendered img { cursor: zoom-in; border-radius: 6px; border: 1px solid var(--border); transition: opacity 0.12s ease; }
+  .rich-rendered img:hover { opacity: 0.9; }
+  .lightbox-card { max-width: 92vw; width: auto; max-height: 90vh; display: flex; flex-direction: column; gap: 10px; }
+  .lightbox-img-wrap { display: flex; justify-content: center; align-items: center; overflow: auto; max-height: 70vh; background: var(--surface-muted); border: 1px solid var(--border); border-radius: 6px; padding: 8px; }
+  .lightbox-img { max-width: 86vw; max-height: 66vh; object-fit: contain; border-radius: 4px; }
+  .resume-summary-grid { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+  .resume-stat-pill { padding: 6px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface-muted); font-size: 13px; }
+  .resume-card { border: 1px solid var(--border); border-radius: 8px; padding: 12px; margin-bottom: 12px; background: var(--surface); }
+  .resume-card-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+  .onboard-snippet { margin: 8px 0 0; padding: 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface-muted); font-family: var(--mono); font-size: 12px; overflow-x: auto; white-space: pre-wrap; max-height: 220px; }
 </style>
 </head>
 <body>
@@ -580,6 +590,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         <button class="btn btn-nav" data-testid="nav-issues">Issues</button>
         <button class="btn btn-nav" data-testid="nav-board">Board</button>
         <button class="btn btn-nav" data-testid="nav-comments">Comments</button>
+        <button class="btn btn-nav" data-testid="nav-resume">Resume</button>
         <button class="btn btn-nav" data-testid="nav-stats">Stats</button>
         <button class="btn btn-nav" data-testid="nav-labels">Labels</button>
         <button class="btn btn-nav" data-testid="nav-export-import">Export / Import</button>
@@ -939,6 +950,31 @@ _SPA_HTML = r"""<!DOCTYPE html>
             <button type="button" class="btn btn-sm" data-testid="btn-comments-all-last">Last</button>
           </div>
         </div>
+      </div>
+    </section>
+
+    <!-- RESUME / SYNC POINTS VIEW -->
+    <section id="resume-view" class="hidden" data-testid="resume-view">
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px;">
+          <div>
+            <h2 style="margin:0;">Resume &amp; [SYNC-POINT] Handoffs</h2>
+            <div style="font-size:12px; color:var(--muted); margin-top:2px;">
+              Active issues (<code class="mono">in_progress</code>, <code class="mono">in_review</code>, <code class="mono">blocked</code>, <code class="mono">on_hold</code>) and open issues with <code class="mono">[SYNC-POINT]</code> resume comments.
+            </div>
+          </div>
+          <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+            <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer; font-size:12px;">
+              <input type="checkbox" data-testid="resume-include-closed" /> Include closed with sync points
+            </label>
+            <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer; font-size:12px;">
+              <input type="checkbox" data-testid="resume-include-archived" /> Include archived
+            </label>
+            <button type="button" class="btn btn-sm btn-primary" data-testid="btn-resume-refresh">Refresh</button>
+          </div>
+        </div>
+        <div class="resume-summary-grid" data-testid="resume-summary"></div>
+        <div data-testid="resume-list"></div>
       </div>
     </section>
 
@@ -1438,6 +1474,20 @@ _SPA_HTML = r"""<!DOCTYPE html>
           <button class="btn btn-sm" data-testid="btn-close-features">Close</button>
         </div>
         <div data-testid="features-workspace-info" class="meta-grid" style="margin-bottom:12px;"></div>
+        <section data-testid="features-onboard-panel" style="margin-bottom:16px; border:1px solid var(--border); border-radius:8px; padding:12px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+            <h3 style="margin:0;">Two-Mode Repo Onboarding (Bootstrap vs. Continuation)</h3>
+            <span class="badge" data-testid="onboard-mode-badge">checking...</span>
+          </div>
+          <div data-testid="onboard-status-summary" style="font-size:13px; margin-bottom:8px;"></div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+            <button type="button" class="btn btn-sm btn-primary" data-testid="btn-onboard-install">Install / Refresh Continuation Instructions</button>
+            <button type="button" class="btn btn-sm" data-testid="btn-onboard-remove">Remove Fenced Block</button>
+            <button type="button" class="btn btn-sm" data-testid="btn-onboard-copy">Copy Snippet</button>
+          </div>
+          <div class="error-banner hidden" data-testid="onboard-error-banner" style="margin-top:8px;"></div>
+          <pre class="onboard-snippet" data-testid="onboard-snippet-preview"></pre>
+        </section>
         <div data-testid="features-list"></div>
         <section data-testid="features-mcp-panel" style="margin-top:16px; border-top:1px solid var(--border); padding-top:12px;">
           <h3 style="margin:0 0 8px;">Built-in MCP Server Tools (<code class="mono">itrack.py mcp</code>)</h3>
@@ -1490,6 +1540,23 @@ _SPA_HTML = r"""<!DOCTYPE html>
         </div>
         <input type="text" data-testid="command-palette-input" placeholder="Type command, #issue, or view name..." />
         <div class="palette-results" data-testid="command-palette-results"></div>
+      </div>
+    </div>
+
+    <!-- IMAGE LIGHTBOX MODAL -->
+    <div class="modal-backdrop hidden" data-testid="image-lightbox-modal" role="dialog" aria-modal="true" aria-label="Embedded image viewer">
+      <div class="modal-card lightbox-card">
+        <div class="modal-header">
+          <h2 style="margin:0; font-size:16px;" data-testid="lightbox-caption">Image Preview</h2>
+          <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+            <a class="btn btn-sm" data-testid="lightbox-open-tab" href="#" target="_blank" rel="noopener noreferrer">Open in New Tab</a>
+            <a class="btn btn-sm" data-testid="lightbox-download" href="#" download>Download</a>
+            <button type="button" class="btn btn-sm btn-primary" data-testid="btn-close-lightbox">Close</button>
+          </div>
+        </div>
+        <div class="lightbox-img-wrap">
+          <img class="lightbox-img hidden" data-testid="lightbox-image" alt="Embedded image preview" />
+        </div>
       </div>
     </div>
 
@@ -2639,7 +2706,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
   }
 
   function showOnlySection(sectionId) {
-    ["#list-view", "#board-view", "#stats-view", "#comments-view", "#detail-view"].forEach((id) => {
+    ["#list-view", "#board-view", "#stats-view", "#comments-view", "#resume-view", "#detail-view"].forEach((id) => {
       const el = qs(id);
       if (el) {
         if (id === sectionId) el.classList.remove("hidden");
@@ -2690,6 +2757,140 @@ _SPA_HTML = r"""<!DOCTYPE html>
     state.currentIssue = null;
     if (!opts.skipHash) setHashRoute("#/comments");
     loadAllComments();
+  }
+
+  function showResumeView(opts = {}) {
+    state.detailReqSeq += 1;
+    state.activeView = "resume";
+    clearNotFoundError();
+    resetDetailTransientState(true);
+    showOnlySection("#resume-view");
+    state.currentIssue = null;
+    if (!opts.skipHash) setHashRoute("#/resume");
+    loadResumeView();
+  }
+
+  function openImageLightbox(src, altText) {
+    const modal = byTestId("image-lightbox-modal");
+    const imgEl = byTestId("lightbox-image");
+    const capEl = byTestId("lightbox-caption");
+    const tabEl = byTestId("lightbox-open-tab");
+    const dlEl = byTestId("lightbox-download");
+    if (!modal || !imgEl || !src) return;
+    imgEl.src = src;
+    imgEl.alt = altText || "Embedded image";
+    imgEl.classList.remove("hidden");
+    if (capEl) capEl.textContent = altText || "Embedded Image";
+    if (tabEl) tabEl.href = src;
+    if (dlEl) {
+      dlEl.href = src;
+      dlEl.setAttribute("download", altText ? `${altText.replace(/[^a-zA-Z0-9._-]+/g, "_")}` : "image");
+    }
+    modal.classList.remove("hidden");
+  }
+
+  function closeImageLightbox() {
+    const modal = byTestId("image-lightbox-modal");
+    const imgEl = byTestId("lightbox-image");
+    if (modal) modal.classList.add("hidden");
+    if (imgEl) {
+      imgEl.classList.add("hidden");
+      imgEl.removeAttribute("src");
+    }
+  }
+
+  async function loadResumeView() {
+    try {
+      clearGlobalError();
+      const incClosed = Boolean(byTestId("resume-include-closed")?.checked);
+      const incArch = Boolean(byTestId("resume-include-archived")?.checked);
+      const params = new URLSearchParams();
+      if (incClosed) params.set("include_closed", "true");
+      if (incArch) params.set("include_archived", "true");
+      const qsStr = params.toString();
+      const data = await apiFetch(`/api/resume${qsStr ? "?" + qsStr : ""}`);
+
+      const sumHost = byTestId("resume-summary");
+      if (sumHost) {
+        sumHost.innerHTML = `
+          <div class="resume-stat-pill" data-testid="resume-stat-total"><strong>Total Tracked:</strong> ${esc(data.total)}</div>
+          <div class="resume-stat-pill" data-testid="resume-stat-with-sp"><strong>With [SYNC-POINT]:</strong> ${esc(data.with_sync_point)}</div>
+          <div class="resume-stat-pill" data-testid="resume-stat-without-sp"><strong>Active Without Sync Point:</strong> ${esc(data.active_without_sync_point)}</div>
+          <div class="resume-stat-pill"><strong>Scanned:</strong> <span class="mono">${esc(fmtTsSec(data.generated_at))}</span></div>
+        `;
+      }
+
+      const host = byTestId("resume-list");
+      if (!host) return;
+      host.innerHTML = "";
+      const items = data.items || [];
+      if (!items.length) {
+        host.innerHTML = `<div class="empty-state" data-testid="resume-empty">No active issues or [SYNC-POINT] resume handoffs found.</div>`;
+        return;
+      }
+
+      for (const it of items) {
+        const card = document.createElement("div");
+        card.className = "resume-card";
+        card.setAttribute("data-testid", `resume-item-${it.number}`);
+        const cl = it.checklist_progress || { done: 0, total: 0 };
+        const latest = it.latest_sync_point;
+        let spHtml = `<div style="font-size:12px; color:var(--muted); margin-top:6px;">No [SYNC-POINT] comment recorded yet on this active issue.</div>`;
+        if (latest) {
+          const cUid = latest.display_id || `C-${latest.id}`;
+          const traceHtml = renderCommentTraceabilityHtml(latest, "resume-comment");
+          spHtml = `
+            <div class="sync-banner" style="margin-top:8px;" data-testid="resume-sync-point-${it.number}">
+              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:6px;">
+                <span style="display:inline-flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                  <span class="badge" style="background:#0f766e; color:#fff;">[SYNC-POINT]</span>
+                  <span class="comment-uid-badge" data-testid="resume-comment-uid-${latest.id}">${esc(cUid)}</span>
+                  <strong>${esc(latest.author)}</strong>
+                  <span class="mono" style="font-size:12px; color:var(--muted);">${esc(fmtTsSec(latest.updated_at || latest.created_at))}</span>
+                </span>
+                <button type="button" class="btn btn-sm" data-testid="btn-resume-jump-comment-${latest.id}">Jump to ${esc(cUid)}</button>
+              </div>
+              ${traceHtml}
+              <div class="rich-rendered" data-testid="resume-sync-body-${it.number}">${sanitizeClientHtml(latest.body || "")}</div>
+            </div>
+          `;
+        }
+        card.innerHTML = `
+          <div class="resume-card-header">
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <strong class="mono">${esc(it.display_id)}</strong>
+              <span class="badge status-${esc(it.status)}">${esc(it.status)}</span>
+              <span class="badge priority-${esc(it.priority)}">${esc(it.priority)}</span>
+              <span class="badge type-${esc(it.issue_type)}">${esc(it.issue_type)}</span>
+              <strong>${esc(it.summary)}</strong>
+            </div>
+            <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+              <span class="mono" style="font-size:12px; color:var(--muted);">Updated ${esc(fmtTsSec(it.updated_at))} &bull; Checklist ${cl.done}/${cl.total}</span>
+              <button type="button" class="btn btn-sm btn-primary" data-testid="btn-resume-open-${it.number}">Open ${esc(it.display_id)}</button>
+            </div>
+          </div>
+          ${spHtml}
+        `;
+        card.querySelector(`[data-testid="btn-resume-open-${it.number}"]`).addEventListener("click", () => {
+          openIssueDetail(it.number);
+        });
+        if (latest) {
+          const jumpBtn = card.querySelector(`[data-testid="btn-resume-jump-comment-${latest.id}"]`);
+          if (jumpBtn) {
+            jumpBtn.addEventListener("click", () => {
+              openIssueDetail(it.number, { highlightCommentId: latest.id });
+            });
+          }
+          const copyShaBtn = card.querySelector(`[data-testid="btn-copy-resume-comment-sha-${latest.id}"]`);
+          if (copyShaBtn && latest.commit_sha) {
+            copyShaBtn.addEventListener("click", () => copyCommentUidToClipboard(latest.commit_sha, copyShaBtn));
+          }
+        }
+        host.appendChild(card);
+      }
+    } catch (err) {
+      showGlobalError(err.message);
+    }
   }
 
   function copyCommentUidToClipboard(uid, btnEl) {
@@ -4071,6 +4272,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
     const cmds = [
       { label: "Go to Issues List", action: () => showListView() },
       { label: "Go to Kanban Board", action: () => showBoardView() },
+      { label: "Go to All Comments", action: () => showCommentsView() },
+      { label: "Go to Resume & [SYNC-POINT] Handoffs", action: () => showResumeView() },
       { label: "Go to Workspace Stats", action: () => showStatsView() },
       { label: "Create New Issue", action: () => byTestId("btn-new-issue").click() },
       { label: "Create New Todo", action: () => byTestId("btn-new-todo").click() },
@@ -4158,6 +4361,10 @@ _SPA_HTML = r"""<!DOCTYPE html>
       showCommentsView({ skipHash: true });
       return true;
     }
+    if (h === "#/resume") {
+      showResumeView({ skipHash: true });
+      return true;
+    }
     if (h === "#/stats") {
       showStatsView({ skipHash: true });
       return true;
@@ -4220,6 +4427,7 @@ _SPA_HTML = r"""<!DOCTYPE html>
         if (state.activeView === "list") loadIssues();
         else if (state.activeView === "board") loadBoard();
         else if (state.activeView === "comments") loadAllComments();
+        else if (state.activeView === "resume") loadResumeView();
         else if (state.activeView === "stats") loadStats();
         else if (state.activeView === "detail" && state.currentIssue) {
           const editIssueOpen = !byTestId("edit-issue-form").classList.contains("hidden");
@@ -4330,13 +4538,39 @@ _SPA_HTML = r"""<!DOCTYPE html>
     }
   }
 
+  function renderOnboardPanel(ob) {
+    const modeBadge = byTestId("onboard-mode-badge");
+    const summaryEl = byTestId("onboard-status-summary");
+    const snipEl = byTestId("onboard-snippet-preview");
+    const errEl = byTestId("onboard-error-banner");
+    if (errEl) {
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
+    }
+    if (!ob) return;
+    if (modeBadge) modeBadge.textContent = `Mode: ${ob.mode}`;
+    if (summaryEl) {
+      const filesHtml = (ob.files || []).map((f) => {
+        const st = f.up_to_date ? "up-to-date" : (f.has_fenced_block ? "outdated" : "not installed");
+        return `<span class="badge">${esc(f.file)}: ${esc(st)}</span>`;
+      }).join(" ");
+      summaryEl.innerHTML = `
+        <div><strong>Repo:</strong> <code class="mono">${esc(ob.repo_root)}</code> &bull; <strong>CLI:</strong> <code class="mono">${esc(ob.itrack_rel_path)}</code> &bull; <strong>Store:</strong> <code class="mono">${esc(ob.data_dir_rel_path)}/</code> (.gitignore: ${ob.data_dir_gitignore_present ? "present" : "missing"})</div>
+        <div style="margin-top:6px; display:flex; gap:6px; flex-wrap:wrap;">${filesHtml}</div>
+      `;
+    }
+    if (snipEl) snipEl.textContent = ob.snippet || "";
+  }
+
   async function loadFeaturesView() {
     try {
-      const [data, health, mcpData] = await Promise.all([
+      const [data, health, mcpData, onboardData] = await Promise.all([
         apiFetch("/api/features"),
         apiFetch("/api/health").catch(() => null),
         apiFetch("/api/mcp/tools").catch(() => null),
+        apiFetch("/api/onboard/status").catch(() => null),
       ]);
+      renderOnboardPanel(onboardData);
       const wsInfo = byTestId("features-workspace-info");
       if (wsInfo) {
         if (health && health.data_dir) {
@@ -4404,8 +4638,52 @@ _SPA_HTML = r"""<!DOCTYPE html>
     byTestId("nav-issues").addEventListener("click", () => showListView());
     byTestId("nav-board").addEventListener("click", () => showBoardView());
     byTestId("nav-comments").addEventListener("click", () => showCommentsView());
+    byTestId("nav-resume").addEventListener("click", () => showResumeView());
     byTestId("nav-stats").addEventListener("click", () => showStatsView());
     byTestId("btn-back-to-list").addEventListener("click", () => showListView());
+
+    byTestId("btn-resume-refresh").addEventListener("click", () => loadResumeView());
+    byTestId("resume-include-closed").addEventListener("change", () => loadResumeView());
+    byTestId("resume-include-archived").addEventListener("change", () => loadResumeView());
+
+    // Image lightbox delegation & controls
+    document.addEventListener("click", (e) => {
+      const target = e.target;
+      if (target && target.tagName === "IMG" && target.closest(".rich-rendered")) {
+        e.preventDefault();
+        openImageLightbox(target.getAttribute("src") || target.src, target.getAttribute("alt") || "");
+      }
+    });
+    byTestId("btn-close-lightbox").addEventListener("click", () => closeImageLightbox());
+    byTestId("image-lightbox-modal").addEventListener("click", (e) => {
+      if (e.target === byTestId("image-lightbox-modal")) closeImageLightbox();
+    });
+
+    // Two-Mode Repo Onboarding buttons inside Features / Help modal
+    byTestId("btn-onboard-install").addEventListener("click", async () => {
+      const errEl = byTestId("onboard-error-banner");
+      if (errEl) { errEl.textContent = ""; errEl.classList.add("hidden"); }
+      try {
+        const res = await apiFetch("/api/onboard/install", { method: "POST", body: JSON.stringify({}) });
+        renderOnboardPanel(res);
+      } catch (err) {
+        if (errEl) { errEl.textContent = err.message; errEl.classList.remove("hidden"); }
+      }
+    });
+    byTestId("btn-onboard-remove").addEventListener("click", async () => {
+      const errEl = byTestId("onboard-error-banner");
+      if (errEl) { errEl.textContent = ""; errEl.classList.add("hidden"); }
+      try {
+        const res = await apiFetch("/api/onboard", { method: "DELETE" });
+        renderOnboardPanel(res);
+      } catch (err) {
+        if (errEl) { errEl.textContent = err.message; errEl.classList.remove("hidden"); }
+      }
+    });
+    byTestId("btn-onboard-copy").addEventListener("click", () => {
+      const txt = byTestId("onboard-snippet-preview")?.textContent || "";
+      copyCommentUidToClipboard(txt, byTestId("btn-onboard-copy"));
+    });
 
     // Per-issue comment pagination controls
     byTestId("issue-comments-per-page").addEventListener("change", (e) => {
@@ -5540,6 +5818,8 @@ _SPA_HTML = r"""<!DOCTYPE html>
         return;
       }
       if (e.key === "Escape") {
+        const lb = byTestId("image-lightbox-modal");
+        if (lb && !lb.classList.contains("hidden")) closeImageLightbox();
         const cp = byTestId("command-palette-modal");
         if (cp && !cp.classList.contains("hidden")) cp.classList.add("hidden");
         const sv = byTestId("save-view-modal");

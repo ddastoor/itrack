@@ -1,0 +1,82 @@
+# iTrack — Self-Discoverable Drop-In Issue Tracker for AI Agents & Humans
+
+**iTrack** (`ddastoor/itrack`) is a self-contained, local-first SQLite + FTS5 + local-asset issue tracker built for **both AI coding agents and humans**, with **100% feature parity** between its headless CLI (`itrack.py`), built-in stdio MCP server (`itrack.py mcp`), REST API, and local Web UI (`itrack-server.py`).
+
+---
+
+## Core Philosophy: Two Modes (Bootstrap Mode & Continuation Mode)
+
+iTrack is designed to live **inside** your project's Git repository once dropped in, operating cleanly in two modes:
+
+### Mode 1 — Bootstrap Mode (First-Time Drop-In Into a Host Project)
+
+When a user tells an AI agent in a brand-new project:
+> *"From now on, use the issue tracker at `ddastoor/itrack`."*
+
+The agent executes **Bootstrap Mode** once:
+
+1. **Download and unpack the latest release bundle (`itrack-v1.6.0.zip`) into `./itrack/` at the host project root:**
+   ```bash
+   gh release download --repo ddastoor/itrack --pattern 'itrack-v*.zip' --dir .
+   unzip -o itrack-v*.zip
+   rm -f itrack-v*.zip
+   ```
+   *(Without `gh` CLI: download the latest `itrack-v*.zip` from `https://github.com/ddastoor/itrack/releases/latest` and `unzip` it so `./itrack/itrack.py` exists.)*
+
+2. **Bootstrap self-learning by running `itrack.py` with ZERO arguments FIRST (Mandatory):**
+   ```bash
+   python3 itrack/itrack.py
+   # -> Run:
+   #        itrack.py --help
+
+   python3 itrack/itrack.py --help
+   # -> Run
+   #        - itrack.py --options      ;; if you are a human
+   #        - itrack.py --self-learn   ;; if you are an agent.
+
+   python3 itrack/itrack.py --self-learn
+   ```
+   *(Zero `pip install` needed — self-discovery, full headless CLI, and stdio MCP run out-of-the-box on Python 3.10–3.13 stdlib.)*
+
+3. **Initialize the Git-safe project issue store (`./itrack-issues/`):**
+   ```bash
+   python3 itrack/itrack.py --init --json
+   ```
+   This creates `./itrack-issues/` with `.itrack-marker.json`, `itrack.db`, `assets/`, and a Git-safe `itrack-issues/.gitignore` that ignores **only** ephemeral server/WAL sidecar files (`server.pid`, `server.json`, `server.log`, `server.lock`, `itrack.db-wal`, `itrack.db-shm`, `itrack.db-journal`) while keeping `itrack.db`, `.itrack-marker.json`, and `assets/` cleanly tracked in Git.
+
+4. **Install Continuation Mode instructions in the host repository (`AGENTS.md` & `CLAUDE.md`):**
+   ```bash
+   python3 itrack/itrack.py onboard install --json
+   ```
+   This non-destructively adds a fenced Continuation Mode block (`<!-- BEGIN ITRACK CONTINUATION INSTRUCTIONS --> ... <!-- END ITRACK CONTINUATION INSTRUCTIONS -->`) into `AGENTS.md` and `CLAUDE.md` (configurable via `--files`).
+
+5. **Check the ENTIRE dropped-in iTrack system into the host project's Git repository:**
+   ```bash
+   git add itrack/ itrack-issues/ AGENTS.md CLAUDE.md
+   git commit -m "Bootstrap iTrack issue tracker and Continuation Mode instructions"
+   ```
+   Once dropped in, `itrack/` (`itrack.py`, `itrack-server.py`, `itrack_core-*.egg`, `itrack-requirements.txt`, `INSTALLATION-INSTRUCTIONS.md`) and `itrack-issues/` become a versioned part of the host project. **Do NOT add `itrack/` or `itrack-issues/` to the host repo's `.gitignore`** (only `.venv-itrack/` if you create a local venv for the Web UI).
+
+---
+
+### Mode 2 — Continuation Mode (Every New Agent, New Session, or New Machine)
+
+Whenever any new agent opens the host repository later — on a fresh session or a completely different machine — the checked-in `AGENTS.md` / `CLAUDE.md` instructions immediately tell it:
+
+1. **iTrack is already here:** `./itrack/itrack.py` and `./itrack-issues/` are already checked into the repo. Do **not** re-download iTrack and **never** modify any file inside `./itrack/`.
+2. **Always run `python3 itrack/itrack.py` with zero arguments first** (`itrack.py` -> `--help` -> `--self-learn`) to learn the exact commands, JSON contracts, and operating rules.
+3. **Run `python3 itrack/itrack.py resume --json` right after self-learning** to scan all active issues and surface any `[SYNC-POINT]` interruption/handoff resume instructions before continuing work.
+4. **Commit updated `itrack-issues/` state on every change:** Whenever issues, comments, checklists, attachments, or statuses are added, updated, or deleted, commit the updated `./itrack-issues/` files into the host repo so every session and machine stays in sync.
+5. **Post a chronological `[SYNC-POINT]` resume comment on pause/interruption** (with exact Git commit SHA via `--auto-git`, modified files, verification state, and next steps) and commit `itrack-issues/` before stopping.
+
+---
+
+## Optional Local Web UI (100% CLI ↔ Web UI Feature Parity)
+
+```bash
+python3 -m venv .venv-itrack
+.venv-itrack/bin/pip install -r itrack/itrack-requirements.txt
+.venv-itrack/bin/python itrack/itrack.py server start --host 127.0.0.1 --port 8000 --json
+```
+
+See [INSTALLATION-INSTRUCTIONS.md](INSTALLATION-INSTRUCTIONS.md) for the complete drop-in installation guide and [SPEC.md](SPEC.md) for the full technical specification.

@@ -306,6 +306,23 @@ def verify_release_bundle(zip_path: Path, egg_filename: str) -> None:
             r_init = subprocess.run([*runner, itrack_cli, "--init", "--json"], cwd=str(work_dir), capture_output=True, text=True, check=True)
             init_data = json.loads(r_init.stdout)
             assert init_data["ok"] is True and init_data["verified"] is True
+            assert (work_dir / "itrack-issues" / ".gitignore").is_file()
+
+            # Verify onboard install/status and resume scanner from compiled .egg
+            r_ob = subprocess.run(
+                [*runner, itrack_cli, "onboard", "install", "--repo", str(work_dir), "--json"],
+                cwd=str(work_dir),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            ob_data = json.loads(r_ob.stdout)
+            assert ob_data["installed"] is True
+            assert (work_dir / "AGENTS.md").is_file() and (work_dir / "CLAUDE.md").is_file()
+
+            r_res = subprocess.run([*runner, itrack_cli, "resume", "--json"], cwd=str(work_dir), capture_output=True, text=True, check=True)
+            res_data = json.loads(r_res.stdout)
+            assert res_data["ok"] is True and res_data["total"] == 0
 
             r_create = subprocess.run(
                 [
@@ -448,14 +465,17 @@ A self-contained, drop-in issue tracker designed for **both AI agents and humans
    ```
 
 ### What's New in v{version}
-- **Commit & GitHub Release Traceability on Comments with 100% CLI <-> Web UI Parity (Fixes #10):**
-  - Added optional structured traceability columns to comments (`commit_sha`, `git_branch`, `release_tag`, `release_status` in `local_only|pushed|tagged|released`, `commit_url`, `release_url`) with automatic SQLite migration, FTS5/comment search indexing, and lossless JSON/Markdown export & import.
-  - Added `inspect_git_head()`, `parse_github_repo_url()`, and `derive_github_traceability_urls()` in `itrack_core/git_tracker.py` (auto-deriving GitHub commit & release URLs when `origin` is GitHub and falling back cleanly for local-only repos).
-  - Exposed `--auto-git`, `--repo`, `--commit-sha`, `--git-branch`, `--release-tag`, `--release-status`, `--commit-url`, `--release-url` across CLI `comment add|edit|append|sync`, REST API (`GET /api/git-head` + comment endpoints), MCP (`itrack_git_head`, `itrack_add_comment`, `itrack_sync_comment`), and Web UI (`"Fill from Git"` button, traceability inputs in composer & edit boxes, and compact traceability badge row with copyable full SHA & clickable GitHub links in both Issue Detail and All Comments views).
-- **Second-Precision Timestamps Everywhere Across CLI & Web UI (Fixes #8):**
-  - Added canonical second-precision UTC display formatting (`YYYY-MM-DD HH:MM:SS UTC`) via `format_timestamp_seconds()` (Python) and `fmtTsSec()` (Web UI) across issues, comments, checklists (added/completed), attachments, relationships, git commits, activity history, and workspace events, while preserving full ISO-8601 UTC timestamps in JSON/API/SQLite.
-- **Triage-First & Wait-for-Go-Ahead + Host-Project Testing Setup in `--self-learn` (Fixes #9, Fixes #11):**
-  - Updated `itrack.py --self-learn`, `INSTALLATION-INSTRUCTIONS.md`, and `AGENTS.md` to require updating iTrack first, reporting added/updated issues on screen, and pausing for explicit user go-ahead before starting implementation; preserving chronological commit/release milestone comments with plain-English repo state; and inspecting/setting up host-project unit, UI, and platform testing tools (prompting before heavy browsers/SDKs/emulators or auto-installing when pre-authorized).
+- **Two-Mode Usage Philosophy (Bootstrap Mode vs. Continuation Mode) & Checked-In Host-Repo Onboarding (Fixes #12):**
+  - Added repo-root `README.md` as the `ddastoor/itrack` Bootstrap Mode entry point instructing fresh agents to unpack `itrack-v{version}.zip` into `./itrack/`, start with zero-argument `python3 itrack/itrack.py` -> `--help` -> `--self-learn`, run `--init --json`, wire Continuation Mode instructions via `onboard install --json`, and check BOTH `./itrack/` and `./itrack-issues/` into the host project's Git repository.
+  - Added Git-safe data-store hygiene: `--init` automatically creates `itrack-issues/.gitignore` (ignoring only ephemeral `server.*` & SQLite `-wal`/`-shm`/`-journal` files while keeping `itrack.db`, `.itrack-marker.json`, and `assets/` tracked) and `IssueStore.close()` runs `PRAGMA wal_checkpoint(TRUNCATE)` so `itrack.db` is always clean for `git commit`.
+  - Added non-destructive fenced Continuation Mode repo onboarding (`itrack.py onboard status|install|remove`, `GET /api/onboard/status`, `POST /api/onboard/install`, `DELETE /api/onboard`, MCP `itrack_onboard_*`, and Web UI Repo Onboarding panel inside Features / Help) managing `AGENTS.md` and `CLAUDE.md` by default (configurable via `--files`) with an upstream source-repo safety guard.
+- **Context-Aware Comment & Embedded-Image Viewing Across CLI, Agentic IDEs & Web UI (Fixes #13):**
+  - Enriched embedded images (`images`, `description_images`) and attachments across storage, CLI `--json`, REST API, and MCP with `local_path`, clickable `file_url` (`file:///...`), and live `http_url` (when local Web UI server is running).
+  - Added hybrid caller-surface detection (`detect_caller_surface()`) with explicit `--display auto|cli|markdown|ide` and `--open-images` on `show`, `context`, `resume`, `comment list`, and `comment show`, clickable OSC-8 / `file://` links in CLI output, and `itrack.py asset open|meta <ASSET_ID>` (plus `GET /api/assets/{{asset_id}}/meta` & MCP `itrack_get_asset_meta`).
+  - Added a click-to-zoom Image Lightbox modal (`Open in New Tab`, `Download`, `Esc`/backdrop close) in the Web UI for all embedded images in descriptions, comments, All Comments, and Resume views, and updated `--self-learn` with Agentic IDE visual comment-card & image-rendering guidance.
+- **Workspace-Wide Interruption `[SYNC-POINT]` & Next-Session Resume Scanner (Fixes #14):**
+  - Added `IssueStore.get_resume_briefing()` scanning all active issues (`in_progress`, `on_hold`, `blocked`, `in_review`) plus `open` issues with `[SYNC-POINT]` comments, exposed with 100% parity via `itrack.py resume`, `GET /api/resume`, MCP `itrack_resume`, and the Web UI **Resume** tab (`#/resume`).
+  - Encoded end-of-day / abrupt-interruption chronological `[SYNC-POINT]` handoff and next-session startup `resume --json` protocols across `--self-learn`, `INSTALLATION-INSTRUCTIONS.md`, `README.md`, and Continuation Mode `onboard` instructions.
 
 ### Highlights
 - **Precompiled `.egg` Core:** `itrack_core` is compiled to sourceless `.pyc` bytecode inside `{egg_filename}` and loaded automatically by `itrack.py` and `itrack-server.py` via `zipimport`.

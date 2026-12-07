@@ -13,6 +13,11 @@ from itrack_core.git_tracker import (
     resolve_comment_traceability_with_git,
     sync_repo_commits,
 )
+from itrack_core.onboarding import (
+    inspect_repo_onboarding,
+    install_repo_onboarding,
+    remove_repo_onboarding,
+)
 from itrack_core.models import (
     ITrackError,
     VALID_BOARD_GROUP_BY,
@@ -370,6 +375,64 @@ MCP_TOOLS_CATALOG: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "itrack_resume",
+        "description": "Scan all active/interrupted issues (in_progress, on_hold, blocked, in_review, plus open issues with [SYNC-POINT]) and return their latest [SYNC-POINT] resume handoff comments.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_closed": {"type": "boolean", "default": False},
+                "include_archived": {"type": "boolean", "default": False},
+                "statuses": {"type": "array", "items": {"type": "string"}},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50},
+            },
+        },
+    },
+    {
+        "name": "itrack_onboard_status",
+        "description": "Inspect Bootstrap vs. Continuation Mode readiness and checked-in host-repo instruction files (AGENTS.md, CLAUDE.md).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_path": {"type": "string"},
+                "files": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+    },
+    {
+        "name": "itrack_onboard_install",
+        "description": "Install or refresh the non-destructive fenced Continuation Mode instructions in host-repo instruction files (AGENTS.md, CLAUDE.md).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_path": {"type": "string"},
+                "files": {"type": "array", "items": {"type": "string"}},
+                "force": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "itrack_onboard_remove",
+        "description": "Remove only the fenced Continuation Mode instructions from host-repo instruction files while preserving user content.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_path": {"type": "string"},
+                "files": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+    },
+    {
+        "name": "itrack_get_asset_meta",
+        "description": "Return metadata, local_path, and file_url for an uploaded image/file asset.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["asset_id"],
+            "properties": {
+                "asset_id": {"type": "string"},
+            },
+        },
+    },
 ]
 
 
@@ -583,6 +646,35 @@ def _dispatch_tool(store: IssueStore, name: str, args: dict[str, Any]) -> Any:
             milestone=args.get("milestone"),
             include_archived=bool(args.get("include_archived", False)),
         )
+    if name == "itrack_resume":
+        return store.get_resume_briefing(
+            include_closed=bool(args.get("include_closed", False)),
+            include_archived=bool(args.get("include_archived", False)),
+            statuses=args.get("statuses"),
+            limit=int(args.get("limit", 50)),
+        )
+    if name == "itrack_onboard_status":
+        return inspect_repo_onboarding(
+            repo_path=args.get("repo_path"),
+            data_dir=store.data_dir,
+            files=args.get("files"),
+        )
+    if name == "itrack_onboard_install":
+        return install_repo_onboarding(
+            repo_path=args.get("repo_path"),
+            data_dir=store.data_dir,
+            files=args.get("files"),
+            force=bool(args.get("force", False)),
+        )
+    if name == "itrack_onboard_remove":
+        return remove_repo_onboarding(
+            repo_path=args.get("repo_path"),
+            data_dir=store.data_dir,
+            files=args.get("files"),
+        )
+    if name == "itrack_get_asset_meta":
+        _fp, meta = store.get_asset(args["asset_id"])
+        return {"ok": True, **meta}
     raise ValidationError(f"Unknown MCP tool '{name}'.", code="unknown_tool")
 
 

@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-VERSION: str = "1.5.0"
+VERSION: str = "1.6.0"
 MAX_SQLITE_INT: int = (1 << 63) - 1
 
 VALID_STATUSES: tuple[str, ...] = (
@@ -82,6 +82,10 @@ VALID_VIEW_MODES: tuple[str, ...] = ("table", "board")
 VALID_BOARD_GROUP_BY: tuple[str, ...] = ("priority", "milestone", "assignee")
 VALID_COMMIT_LINK_KINDS: tuple[str, ...] = ("refs", "fixes", "closes")
 VALID_RELEASE_STATUSES: tuple[str, ...] = ("local_only", "pushed", "tagged", "released")
+VALID_DISPLAY_MODES: tuple[str, ...] = ("auto", "cli", "markdown", "ide")
+DEFAULT_DISPLAY_MODE: str = "auto"
+DEFAULT_ONBOARD_FILES: tuple[str, ...] = ("AGENTS.md", "CLAUDE.md")
+RESUME_ACTIVE_STATUSES: tuple[str, ...] = ("in_progress", "on_hold", "blocked", "in_review")
 VALID_EVENT_TYPES: tuple[str, ...] = (
     "issue_created",
     "issue_updated",
@@ -545,10 +549,10 @@ FEATURES_CATALOG: list[dict[str, str]] = [
     },
     {
         "slug": "issue-detail-and-lookup",
-        "title": "Issue Selection, Lookup, Sub-Issues & Context",
-        "description": "Opens any issue by #number showing full rich-text description, metadata, parent/sub-issue rollups, acceptance checklists, linked commits, SVG dependency graph, chronological comments, [SYNC-POINT] handoff context, and activity audit log with explicit not-found errors.",
-        "ui_location": "Click any issue row, Jump to #N in header, or navigate via #/issues/<N>",
-        "cli_command": "itrack.py show <ISSUE_NUMBER> [--json] | itrack.py context <ISSUE_NUMBER> [--json] | itrack.py subissue list <N> | itrack.py graph <N>",
+        "title": "Issue Selection, Lookup, Sub-Issues, Context & Workspace Resume",
+        "description": "Opens any issue by #number showing full rich-text description, metadata, parent/sub-issue rollups, acceptance checklists, linked commits, SVG dependency graph, chronological comments, [SYNC-POINT] handoff context, workspace-wide active/interrupted resume scanner (`resume`), and activity audit log with explicit not-found errors.",
+        "ui_location": "Click any issue row, Jump to #N in header, Resume tab (nav-resume), or navigate via #/issues/<N> & #/resume",
+        "cli_command": "itrack.py show <ISSUE_NUMBER> [--display auto|cli|markdown|ide] [--open-images] [--json] | itrack.py context <N> | itrack.py resume [--all] | itrack.py subissue list <N> | itrack.py graph <N>",
     },
     {
         "slug": "edit-and-workflow",
@@ -587,10 +591,10 @@ FEATURES_CATALOG: list[dict[str, str]] = [
     },
     {
         "slug": "rich-text-and-images",
-        "title": "Rich-Text Formatting, Links, Embedded Images & XSS Sanitization",
-        "description": "Supports bold, italic, underline, strikethrough, inline/block code, headings, blockquotes, lists, http(s)/mailto links, uploaded/data-URI/URL images, and strict XSS sanitization.",
-        "ui_location": "WYSIWYG + HTML Rich-Text Editor toolbar in descriptions and comments",
-        "cli_command": "itrack.py create / edit / comment add / comment edit with HTML/Markdown, --image, --image-url",
+        "title": "Rich-Text Formatting, Context-Aware Media Links, Image Lightbox & XSS Sanitization",
+        "description": "Supports bold, italic, underline, strikethrough, inline/block code, headings, blockquotes, lists, http(s)/mailto links, uploaded/data-URI/URL images with local_path/file_url/http_url enrichment, caller-aware CLI links (`--display`, `--open-images`, `asset open`), click-to-zoom Web UI image lightbox, and strict XSS sanitization.",
+        "ui_location": "WYSIWYG + HTML Rich-Text Editor toolbar & click-to-zoom Image Lightbox modal on descriptions and comments",
+        "cli_command": "itrack.py create / edit / comment add / comment edit with --image, --image-url | itrack.py show|comment list|comment show --display auto|cli|markdown|ide --open-images | itrack.py asset open <ASSET_ID>",
     },
     {
         "slug": "rich-text-comments",
@@ -636,15 +640,15 @@ FEATURES_CATALOG: list[dict[str, str]] = [
     },
     {
         "slug": "cli-self-discovery-ladder",
-        "title": "CLI Self-Discovery Ladder (--options & --self-learn)",
-        "description": "Guides humans and AI agents from zero-argument invocation through --help to the exhaustive --options manual and --self-learn training prompt.",
-        "ui_location": "Top bar -> Features / Help button (features-view)",
-        "cli_command": "itrack.py | itrack.py --help | itrack.py --options [--json] | itrack.py --self-learn [--json]",
+        "title": "CLI Self-Discovery Ladder (--options, --self-learn & Two-Mode Repo Onboarding)",
+        "description": "Guides humans and AI agents from zero-argument invocation through --help to the exhaustive --options manual, --self-learn training prompt, and Bootstrap/Continuation Mode repo onboarding (`onboard status|install|remove`).",
+        "ui_location": "Top bar -> Features / Help button (features-view & Two-Mode Repo Onboarding panel)",
+        "cli_command": "itrack.py | itrack.py --help | itrack.py --options [--json] | itrack.py --self-learn [--json] | itrack.py onboard status|install|remove [--repo <PATH>] [--files AGENTS.md,CLAUDE.md]",
     },
     {
         "slug": "workspace-init-provenance",
-        "title": "Workspace Initialization & Ownership Provenance",
-        "description": "Initializes itrack-issues with explicit .itrack-marker.json and SQLite provenance metadata while rejecting unrelated non-empty directories safely.",
+        "title": "Workspace Initialization, Git-Safe Store & Ownership Provenance",
+        "description": "Initializes itrack-issues with .itrack-marker.json, SQLite provenance, Git-safe .gitignore (ignoring only ephemeral runtime/WAL files while keeping itrack.db & assets tracked), and safe WAL checkpointing while rejecting unrelated non-empty directories safely.",
         "ui_location": "Features / Help modal workspace provenance header & /api/health",
         "cli_command": "itrack.py --init [--data-dir <PATH>] [--json]",
     },

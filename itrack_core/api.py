@@ -38,7 +38,17 @@ from itrack_core.models import (
     validate_enum,
     validate_optional_text,
 )
-from itrack_core.storage import DEFAULT_REPO_ROOT, IssueStore, _UNSET as _STORE_UNSET
+from itrack_core.onboarding import (
+    inspect_repo_onboarding,
+    install_repo_onboarding,
+    remove_repo_onboarding,
+)
+from itrack_core.storage import (
+    DEFAULT_REPO_ROOT,
+    IssueStore,
+    _UNSET as _STORE_UNSET,
+    attach_http_urls_to_media,
+)
 from itrack_core.ui import render_spa_html
 
 _UNSET = object()
@@ -372,12 +382,12 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         raise ValidationError("Bulk action must be 'update' or 'delete'.")
 
     @app.get("/api/issues/{number}")
-    async def get_issue_endpoint(number: str) -> dict[str, Any]:
-        return store.get_issue(number)
+    async def get_issue_endpoint(number: str, request: Request) -> dict[str, Any]:
+        return attach_http_urls_to_media(store.get_issue(number), str(request.base_url))
 
     @app.get("/api/issues/{number}/context")
-    async def get_issue_context_endpoint(number: str) -> dict[str, Any]:
-        return store.get_issue_context(number)
+    async def get_issue_context_endpoint(number: str, request: Request) -> dict[str, Any]:
+        return attach_http_urls_to_media(store.get_issue_context(number), str(request.base_url))
 
     @app.patch("/api/issues/{number}")
     async def update_issue_endpoint(number: str, request: Request) -> dict[str, Any]:
@@ -616,6 +626,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
 
     @app.get("/api/comments")
     async def list_all_comments_endpoint(
+        request: Request,
         page: str = Query("1"),
         per_page: str = Query("10"),
         issue_number: str | None = Query(None),
@@ -625,7 +636,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         include_archived: bool = Query(False),
     ) -> dict[str, Any]:
         issue_arg = issue_number if (issue_number is not None and issue_number.strip() != "") else None
-        return store.list_comments_paginated(
+        res = store.list_comments_paginated(
             issue_number=issue_arg,
             page=page,
             per_page=per_page,
@@ -634,14 +645,16 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             sort_order=sort_order,
             include_archived=include_archived,
         )
+        return attach_http_urls_to_media(res, str(request.base_url))
 
     @app.get("/api/comments/{comment_id}")
-    async def get_comment_by_id_endpoint(comment_id: str) -> dict[str, Any]:
-        return store.get_comment_by_id(comment_id)
+    async def get_comment_by_id_endpoint(comment_id: str, request: Request) -> dict[str, Any]:
+        return attach_http_urls_to_media(store.get_comment_by_id(comment_id), str(request.base_url))
 
     @app.get("/api/issues/{number}/comments")
     async def list_comments_endpoint(
         number: str,
+        request: Request,
         page: str | None = Query(None),
         per_page: str | None = Query(None),
         author: str | None = Query(None),
@@ -650,7 +663,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         has_query = any(v is not None and v != "" for v in (page, per_page, author, search, sort_order))
         if has_query:
-            return store.list_comments_paginated(
+            res = store.list_comments_paginated(
                 issue_number=number,
                 page=page or "1",
                 per_page=per_page or "10",
@@ -658,10 +671,11 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
                 search=search,
                 sort_order=sort_order,
             )
+            return attach_http_urls_to_media(res, str(request.base_url))
         issue = store.get_issue(number)
         cmts = issue["comments"]
         total = len(cmts)
-        return {
+        res_all = {
             "issue_number": issue["number"],
             "items": cmts,
             "comments": cmts,
@@ -677,6 +691,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             "last_page": 1,
             "sort_order": "asc",
         }
+        return attach_http_urls_to_media(res_all, str(request.base_url))
 
     def _extract_comment_traceability(payload: dict[str, Any], *, partial: bool = False) -> tuple[dict[str, Any], bool]:
         auto_git = _opt_bool(payload, "auto_git", False)
@@ -743,8 +758,8 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         return JSONResponse(content=cmt, status_code=200 if cmt["is_edited"] else 201)
 
     @app.get("/api/issues/{number}/comments/{comment_id}")
-    async def get_comment_endpoint(number: str, comment_id: str) -> dict[str, Any]:
-        return store.get_comment(number, comment_id)
+    async def get_comment_endpoint(number: str, comment_id: str, request: Request) -> dict[str, Any]:
+        return attach_http_urls_to_media(store.get_comment(number, comment_id), str(request.base_url))
 
     @app.patch("/api/issues/{number}/comments/{comment_id}")
     async def update_comment_endpoint(number: str, comment_id: str, request: Request) -> dict[str, Any]:
@@ -1107,6 +1122,51 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         if act == "remove":
             return remove_git_hook(repo_path=repo_path)
         raise ValidationError("'action' must be 'install' or 'remove'.")
+
+    @app.get("/api/resume")
+    async def resume_briefing_endpoint(
+        request: Request,
+        include_closed: bool = Query(False),
+        include_archived: bool = Query(False),
+        status: list[str] | None = Query(None),
+        limit: int = Query(50),
+    ) -> dict[str, Any]:
+        res = store.get_resume_briefing(
+            include_closed=include_closed,
+            include_archived=include_archived,
+            statuses=status,
+            limit=limit,
+        )
+        return attach_http_urls_to_media(res, str(request.base_url))
+
+    @app.get("/api/assets/{asset_id}/meta")
+    async def asset_meta_endpoint(asset_id: str, request: Request) -> dict[str, Any]:
+        _fp, meta = store.get_asset(asset_id)
+        return attach_http_urls_to_media({"ok": True, **meta}, str(request.base_url))
+
+    @app.get("/api/onboard/status")
+    async def onboard_status_endpoint(
+        repo_path: str | None = Query(None),
+        files: str | None = Query(None),
+    ) -> dict[str, Any]:
+        return inspect_repo_onboarding(repo_path=repo_path, data_dir=store.data_dir, files=files)
+
+    @app.post("/api/onboard/install")
+    async def onboard_install_endpoint(request: Request) -> dict[str, Any]:
+        payload = await _read_json_dict(request, allow_empty=True)
+        return install_repo_onboarding(
+            repo_path=payload.get("repo_path"),
+            data_dir=store.data_dir,
+            files=payload.get("files"),
+            force=_opt_bool(payload, "force", False),
+        )
+
+    @app.delete("/api/onboard")
+    async def onboard_remove_endpoint(
+        repo_path: str | None = Query(None),
+        files: str | None = Query(None),
+    ) -> dict[str, Any]:
+        return remove_repo_onboarding(repo_path=repo_path, data_dir=store.data_dir, files=files)
 
     @app.get("/api/mcp/tools")
     async def mcp_tools_endpoint() -> dict[str, Any]:
